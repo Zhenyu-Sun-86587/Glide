@@ -142,6 +142,35 @@ final class TrackPointController {
         return false
     }
 
+    /// Whether TrackPoint currently owns or is actively arming on this touch session,
+    /// so discrete corner gestures should yield instead of firing alongside it.
+    var isClaimingSession: Bool {
+        switch state {
+        case .engaged, .twoFingerArming, .twoFingerArmed:
+            return true
+        case .arming:
+            return Settings.shared.trackPoint.activationMode != .anywhere
+        case .idle, .firstTapDown, .awaitingSecondTap, .rejected:
+            return false
+        }
+    }
+
+    /// Anywhere mode competes with a stationary Hold, but a short tap can
+    /// finish before the stick engages.
+    var reservesHold: Bool {
+        if case .arming = state { return true }
+        return false
+    }
+
+    /// A short first tap opens TrackPoint's double-tap window. A stationary
+    /// first contact can still be a corner Hold without engaging TrackPoint.
+    var reservesFirstTap: Bool {
+        switch state {
+        case .firstTapDown, .awaitingSecondTap: return true
+        default: return false
+        }
+    }
+
     /// One finger drives the pointer; a second resting finger turns the stick into
     /// a scroller, the way a TrackPoint's middle button does. Three or more is a
     /// gesture and never reaches here.
@@ -433,6 +462,9 @@ final class TrackPointController {
         let anchor = CGPoint(x: CGFloat(sample.x), y: CGFloat(sample.y))
         lastSample = sample
         state = .engaged(id: sample.id, anchor: anchor, mode: startMode)
+        // The next raw frame might already be the release. Latch ownership
+        // now, while the arm timer is committing this contact.
+        GestureEngine.shared.cancelDiscreteCandidate()
         offset = .zero
         smoothedOffset = .zero
 

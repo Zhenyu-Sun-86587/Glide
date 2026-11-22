@@ -5,6 +5,7 @@ import Cocoa
 // ─────────────────────────────────────────────
 
 enum GestureDirection: String, Codable, CaseIterable {
+    case tap             = "Tap"
     case click           = "Click"
     case forceClick      = "Force Click"
     case tapHold         = "Tap & Hold"
@@ -15,12 +16,55 @@ enum GestureDirection: String, Codable, CaseIterable {
     case swipeUp         = "Swipe Up"
     case swipeDown       = "Swipe Down"
 
-    /// True for tap-style gestures (normal click, force click, tap & hold) that
+    /// True for tap-style gestures (tap, normal click, force click, tap & hold) that
     /// have no axis, speed, reciprocal or continuous behaviour.
-    var isClickLike: Bool { self == .click || self == .forceClick || self == .tapHold }
+    var isClickLike: Bool { self == .tap || self == .click || self == .forceClick || self == .tapHold }
 
     /// Directions with a movement axis — the only ones with speed tiers.
     var hasSpeed: Bool { !isClickLike }
+
+    /// Legal finger counts for this gesture type.
+    var supportedFingers: [Int] {
+        switch self {
+        case .tap:
+            return [1]
+        case .tapHold:
+            return [1, 3, 4, 5]
+        case .click, .forceClick,
+             .swipeLeftRight, .swipeUpDown,
+             .swipeLeft, .swipeRight, .swipeUp, .swipeDown:
+            return [3, 4, 5]
+        }
+    }
+
+    /// Legal gesture types for a given finger count.
+    static func supportedDirections(forFingers fingers: Int) -> [GestureDirection] {
+        allCases.filter { $0.supportedFingers.contains(fingers) }
+    }
+
+    /// Whether this gesture + finger count uses a `TrackpadZone`.
+    func supportsZone(forFingers fingers: Int) -> Bool {
+        switch self {
+        case .forceClick:
+            return true
+        case .tap, .tapHold:
+            return fingers == 1
+        default:
+            return false
+        }
+    }
+
+    /// Zones offered in the rule editor for this gesture + finger count.
+    func availableZones(forFingers fingers: Int) -> [TrackpadZone] {
+        switch self {
+        case .forceClick:
+            return TrackpadZone.allCases
+        case .tap, .tapHold:
+            return fingers == 1 ? TrackpadZone.cornerCases : [.any]
+        default:
+            return [.any]
+        }
+    }
 }
 
 enum GestureSpeed: String, Codable, CaseIterable {
@@ -303,8 +347,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
     var name:      String?
     var fingers:   Int              = 3
     var direction: GestureDirection = .click
-    /// Trackpad corner a force-click must land in. Only meaningful when
-    /// `direction == .forceClick`; `.any` for every other gesture.
+    /// Force Click may use any zone. Single-finger Tap and Hold require a corner.
     var zone:      TrackpadZone     = .any
     var speed:     GestureSpeed     = .normal
     var action:    GestureAction    = .doNothing
@@ -377,6 +420,10 @@ struct GestureRule: Codable, Identifiable, Equatable {
     var isActive: Bool {
         if !isEnabled || isDraft { return false }
         if isKeyboardBinding && !triggerIsRegisterable { return false }
+        if !isKeyboardBinding {
+            guard direction.supportedFingers.contains(fingers),
+                  direction.availableZones(forFingers: fingers).contains(zone) else { return false }
+        }
         if continuous {
             return Self.actionIsConfigured(action, shortcut: customShortcut, keyboard: advancedKeyboard)
                 || Self.actionIsConfigured(continuousNegativeAction, shortcut: continuousNegativeShortcut, keyboard: continuousNegativeKeyboard)
@@ -424,7 +471,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         GestureMatchSignature(
             fingers: fingers,
             direction: direction,
-            zone: direction == .forceClick ? zone : .any,
+            zone: direction.supportsZone(forFingers: fingers) ? zone : .any,
             speed: (speed == .any || !direction.hasSpeed) ? .normal : speed,
             appFilter: appFilter,
             windowStateFilter: windowStateFilter,
@@ -446,7 +493,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
     }
 
     init(name: String? = nil,
-         fingers: Int, direction: GestureDirection, speed: GestureSpeed = .normal,
+         fingers: Int, direction: GestureDirection, zone: TrackpadZone = .any, speed: GestureSpeed = .normal,
          action: GestureAction, appPath: String? = nil, appFilter: String? = nil,
          windowStateFilter: WindowStateFilter = .any,
          modifierFilter: ModifierFilter = .any,
@@ -471,6 +518,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         self.name                = name
         self.fingers             = fingers
         self.direction           = direction
+        self.zone                = zone
         self.speed               = speed
         self.action              = action
         self.appPath             = appPath
@@ -508,6 +556,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         name      = try? c.decodeIfPresent(String.self,         forKey: .name)
         fingers   = (try? c.decode(Int.self,                    forKey: .fingers))   ?? 3
         direction = (try? c.decode(GestureDirection.self,       forKey: .direction)) ?? .click
+        zone      = (try? c.decodeIfPresent(TrackpadZone.self,  forKey: .zone))      ?? .any
         speed     = (try? c.decodeIfPresent(GestureSpeed.self,  forKey: .speed))     ?? .normal
         action    = (try? c.decode(GestureAction.self,          forKey: .action))    ?? .doNothing
         appPath   = try? c.decodeIfPresent(String.self,         forKey: .appPath)
@@ -950,7 +999,11 @@ final class Settings {
 
     var rules: [GestureRule] {
         get { _rules }
-        set { _rules = Self.normalizeRules(newValue, appSwitcher: _appSwitcher); GlideConfigStore.shared.scheduleSave() }
+        set {
+            _rules = Self.normalizeRules(newValue, appSwitcher: _appSwitcher)
+            GestureEngine.shared.syncDiscreteGestureSettings()
+            GlideConfigStore.shared.scheduleSave()
+        }
     }
 
     var appSwitcher: AppSwitcherSettings {
@@ -973,6 +1026,7 @@ final class Settings {
         set {
             let normalized = Self.normalizedTuning(newValue)
             tuningLock.lock(); _tuning = normalized; tuningLock.unlock()
+            GestureEngine.shared.syncDiscreteGestureSettings()
             GlideConfigStore.shared.scheduleSave()
         }
     }
@@ -1096,6 +1150,7 @@ final class Settings {
         _surfaceFeel = SurfaceFeelSettings.normalized(config.toSurfaceFeel())
         surfaceFeelLock.unlock()
         SurfaceFeelEngine.settingsDidChange()
+        GestureEngine.shared.syncDiscreteGestureSettings()
     }
 
     // MARK: App Switcher ↔ gesture rules
@@ -1134,7 +1189,11 @@ final class Settings {
 
     static func normalizedRule(_ rule: GestureRule) -> GestureRule {
         var r = GestureRule.migratingLegacyAppFilter(rule)
-        r.fingers = min(max(r.fingers, 2), 5)
+        // Preserve unsupported bindings for editing. Remapping the count could
+        // activate an imported action on a different physical gesture.
+        if !r.direction.supportsZone(forFingers: r.fingers) {
+            r.zone = .any
+        }
         r.speed   = (r.speed == .any || !r.direction.hasSpeed) ? .normal : r.speed
         if r.direction.isClickLike {
             r.reciprocalEnabled = false
@@ -1223,8 +1282,6 @@ final class Settings {
     /// later one wins, so a broad rule is listed first and its window-state
     /// override follows.
     static let defaultRules: [GestureRule] = {
-        /// `zone` and `hapticPattern` aren't initializer parameters, so the
-        /// helpers set them afterwards.
         func swipe(_ fingers: Int,
                    _ direction: GestureDirection,
                    _ action: GestureAction,

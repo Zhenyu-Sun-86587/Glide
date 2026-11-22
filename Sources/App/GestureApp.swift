@@ -665,6 +665,449 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         print("[TEST-EDGE] ✅ Trackpad Edge Controls verification PASSED.")
     }
+
+    @MainActor
+    fileprivate static func runDiscreteGestureVerification() {
+        print("[TEST-DISCRETE] Running Stage 1 discrete gesture verification suite...")
+
+        func check(_ condition: Bool, _ message: String) {
+            if !condition {
+                fputs("[TEST-DISCRETE] ❌ FAIL: \(message)\n", stderr)
+                exit(1)
+            }
+        }
+
+        var activeStart: TimeInterval?
+        func frame(
+            gen: UInt64 = 1,
+            t: TimeInterval,
+            start: TimeInterval? = nil,
+            rawCount: Int? = nil,
+            contacts: [(id: Int32, x: Float, y: Float, size: Float)]
+        ) -> ContactFrameSnapshot {
+            let snaps = contacts.map {
+                ContactSnapshot(id: $0.id, state: 4, x: $0.x, y: $0.y, vx: 0, vy: 0, size: $0.size)
+            }
+            let sessionStart = start ?? activeStart ?? t
+            activeStart = snaps.isEmpty ? nil : sessionStart
+            return ContactFrameSnapshot(
+                bridgeGeneration: gen,
+                timestamp: t, sessionStartUptime: sessionStart,
+                rawActiveCount: rawCount ?? snaps.count,
+                contacts: snaps
+            )
+        }
+
+        let allCorners = Set(TrackpadZone.cornerCases)
+        var config = DiscreteGestureConfiguration()
+        config.cornerMargin = EdgeMargin(left: 0.35, right: 0.35, top: 0.35, bottom: 0.35)
+        config.holdDuration = 0.50
+
+        // 1. Tap normal trigger across all 4 corners + duplicate terminal one-shot
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(tapZones: allCorners, holdZones: []),
+                configuration: config
+            )
+            let cornerPoints: [(TrackpadZone, Float, Float)] = [
+                (.topLeft,     0.10, 0.90),
+                (.topRight,    0.90, 0.90),
+                (.bottomLeft,  0.10, 0.10), // also inside default edgeMargin.bottom = 0.19
+                (.bottomRight, 0.90, 0.10),
+            ]
+            var t: TimeInterval = 10.0
+            for (idx, item) in cornerPoints.enumerated() {
+                let id = Int32(idx + 1)
+                let r1 = rec.ingest(frame: frame(t: t, contacts: [(id, item.1, item.2, 1.0)]))
+                check(r1.trigger == nil && r1.scheduleHold == nil, "\(item.0.rawValue) down must not fire early")
+                let r2 = rec.ingest(frame: frame(t: t + 0.08, contacts: []))
+                check(r2.trigger == .tap(fingers: 1, zone: item.0), "\(item.0.rawValue) lift must fire 1-finger tap")
+                // Duplicate terminal frame must not double-fire
+                let r3 = rec.ingest(frame: frame(t: t + 0.09, contacts: []))
+                check(r3.trigger == nil, "Duplicate terminal frame must be a no-op")
+                t += 1.0
+            }
+            print("[TEST-DISCRETE] 4-corner Tap & duplicate terminal one-shot passed.")
+        }
+
+        // 2. Tap cancellation: excessive displacement, loop path returning to start, duration > max, physical press
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(tapZones: [.topLeft], holdZones: []),
+                configuration: config
+            )
+            // 2a. Move past displacement threshold
+            _ = rec.ingest(frame: frame(t: 1.0, contacts: [(1, 0.10, 0.90, 1.0)]))
+            _ = rec.ingest(frame: frame(t: 1.05, contacts: [(1, 0.15, 0.90, 1.0)]))
+            let moveLift = rec.ingest(frame: frame(t: 1.10, contacts: []))
+            check(moveLift.trigger == nil, "Tap moving past displacement threshold must cancel")
+
+            // 2b. Move out and back to start (net displacement == 0, path length > limit)
+            _ = rec.ingest(frame: frame(t: 2.0, contacts: [(2, 0.10, 0.90, 1.0)]))
+            _ = rec.ingest(frame: frame(t: 2.03, contacts: [(2, 0.125, 0.90, 1.0)]))
+            _ = rec.ingest(frame: frame(t: 2.06, contacts: [(2, 0.10, 0.90, 1.0)]))
+            let loopLift = rec.ingest(frame: frame(t: 2.10, contacts: []))
+            check(loopLift.trigger == nil, "Loop returning to start exceeding path length must cancel")
+
+            // 2c. Exceed tapMaxDuration
+            _ = rec.ingest(frame: frame(t: 3.0, contacts: [(3, 0.10, 0.90, 1.0)]))
+            let slowLift = rec.ingest(frame: frame(t: 3.30, contacts: []))
+            check(slowLift.trigger == nil, "Contact longer than tapMaxDuration must not fire Tap")
+
+            // 2d. Verified physical press (stage >= 1) cancels Tap
+            _ = rec.ingest(frame: frame(t: 4.0, contacts: [(4, 0.10, 0.90, 1.0)]))
+            let cancelled = rec.notePhysicalPress(stage: 1, bridgeGeneration: 1, sessionStartUptime: 4.0)
+            check(cancelled, "Physical press stage 1 must cancel active candidate")
+            let pressedLift = rec.ingest(frame: frame(t: 4.08, contacts: []))
+            check(pressedLift.trigger == nil, "Tap must not fire after physical press")
+
+            // 2e. Timestamp regression cancels cleanly
+            _ = rec.ingest(frame: frame(t: 5.0, contacts: [(5, 0.10, 0.90, 1.0)]))
+            _ = rec.ingest(frame: frame(t: 4.95, contacts: [(5, 0.10, 0.90, 1.0)]))
+            let regressedLift = rec.ingest(frame: frame(t: 5.05, contacts: []))
+            check(regressedLift.trigger == nil, "Non-monotonic timestamp regression must cancel Tap")
+
+            print("[TEST-DISCRETE] Tap cancellation cases passed.")
+        }
+
+        // 3. Stationary Hold: triggers without extra frames, one-shot (lift does NOT also fire Tap),
+        //    and cancels on early lift, movement, external ownership, stale generation, or physical press
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(tapZones: [.bottomRight], holdZones: [.bottomRight]),
+                configuration: config
+            )
+            // 3a. Normal stationary hold (zero frames between down and timer fire)
+            rec.reset(newBridgeGeneration: 2)
+            let down = rec.ingest(frame: frame(gen: 2, t: 10.0, contacts: [(10, 0.90, 0.10, 1.0)]))
+            check(down.scheduleHold != nil, "Corner with Hold rule must request hold timer")
+            let sched = down.scheduleHold!
+            // Premature timer check must not fire
+            let tooEarly = rec.evaluateHoldTimer(
+                sessionID: sched.sessionID, bridgeGeneration: sched.bridgeGeneration, now: 10.20
+            )
+            check(tooEarly == nil, "Hold must not fire before holdDuration")
+            // Valid timer check fires Hold
+            let fired = rec.evaluateHoldTimer(
+                sessionID: sched.sessionID, bridgeGeneration: sched.bridgeGeneration, now: 10.50
+            )
+            check(fired == .tapHold(fingers: 1, zone: .bottomRight), "Hold must fire after stationary duration")
+            // Duplicate timer evaluation must not fire again
+            let secondFire = rec.evaluateHoldTimer(
+                sessionID: sched.sessionID, bridgeGeneration: sched.bridgeGeneration, now: 10.60
+            )
+            check(secondFire == nil, "Hold must be one-shot per session")
+            // Subsequent lift must NOT fire Tap
+            let liftAfterHold = rec.ingest(frame: frame(gen: 2, t: 10.70, contacts: []))
+            check(liftAfterHold.trigger == nil, "Lift after Hold fired must not also fire Tap")
+
+            // 3b. Early lift cancels Hold
+            let d2 = rec.ingest(frame: frame(gen: 2, t: 20.0, contacts: [(11, 0.90, 0.10, 1.0)]))
+            let s2 = d2.scheduleHold!
+            let earlyLift = rec.ingest(frame: frame(gen: 2, t: 20.10, contacts: []))
+            check(earlyLift.cancelHold, "Lift must request hold timer cancellation")
+            check(earlyLift.trigger == .tap(fingers: 1, zone: .bottomRight), "Quick lift on corner with both Tap & Hold fires Tap")
+            let lateTimer = rec.evaluateHoldTimer(sessionID: s2.sessionID, bridgeGeneration: s2.bridgeGeneration, now: 20.60)
+            check(lateTimer == nil, "Stale hold timer after lift must not fire")
+
+            // 3c. Movement cancels Hold
+            let d3 = rec.ingest(frame: frame(gen: 2, t: 30.0, contacts: [(12, 0.90, 0.10, 1.0)]))
+            let s3 = d3.scheduleHold!
+            let moved = rec.ingest(frame: frame(gen: 2, t: 30.10, contacts: [(12, 0.87, 0.10, 1.0)]))
+            check(moved.cancelHold, "Movement past hold threshold must cancel hold timer")
+            check(rec.evaluateHoldTimer(sessionID: s3.sessionID, bridgeGeneration: s3.bridgeGeneration, now: 30.60) == nil,
+                  "Moved session must not fire Hold")
+            _ = rec.ingest(frame: frame(gen: 2, t: 30.70, contacts: []))
+
+            // 3d. A pressure stage of zero supplies no physical press evidence.
+            let d4 = rec.ingest(frame: frame(gen: 2, t: 40.0, contacts: [(13, 0.90, 0.10, 1.0)]))
+            let s4 = d4.scheduleHold!
+            check(!rec.notePhysicalPress(stage: 0, bridgeGeneration: 2, sessionStartUptime: 40),
+                  "Stage zero must leave Hold armed")
+            check(rec.evaluateHoldTimer(sessionID: s4.sessionID, bridgeGeneration: 2, now: 40.5) != nil,
+                  "Stationary Hold requires no mouse-button evidence")
+            _ = rec.ingest(frame: frame(gen: 2, t: 40.65, contacts: []))
+
+            // 3e. Bridge generation rebuild invalidates old hold timer
+            let d5 = rec.ingest(frame: frame(gen: 2, t: 50.0, contacts: [(14, 0.90, 0.10, 1.0)]))
+            let s5 = d5.scheduleHold!
+            rec.reset(newBridgeGeneration: 3)
+            activeStart = nil
+            let staleGen = rec.evaluateHoldTimer(sessionID: s5.sessionID, bridgeGeneration: s5.bridgeGeneration, now: 50.55)
+            check(staleGen == nil, "Timer from prior bridge generation must never fire")
+
+            print("[TEST-DISCRETE] Stationary Hold & one-shot lifecycle passed.")
+        }
+
+        // 4. Corner boundaries, ID changes, finger count changes, truncation, and external owner arbitration
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(tapZones: allCorners, holdZones: allCorners),
+                configuration: config
+            )
+            // 4a. Exact TrackpadZone.at boundary (strict `<` / `>`): x == 0.35 is NOT inside bottomLeft
+            _ = rec.ingest(frame: frame(t: 1.0, contacts: [(20, 0.35, 0.10, 1.0)]))
+            check(rec.ingest(frame: frame(t: 1.08, contacts: [])).trigger == nil,
+                  "Exact margin boundary x == margin.left must not trigger corner Tap")
+            // Center and edge strip must not trigger
+            _ = rec.ingest(frame: frame(t: 2.0, contacts: [(21, 0.50, 0.50, 1.0)]))
+            check(rec.ingest(frame: frame(t: 2.08, contacts: [])).trigger == nil,
+                  "Center touch must not trigger corner Tap")
+            _ = rec.ingest(frame: frame(t: 3.0, contacts: [(22, 0.10, 0.50, 1.0)]))
+            check(rec.ingest(frame: frame(t: 3.08, contacts: [])).trigger == nil,
+                  "Left edge strip must not trigger corner Tap")
+
+            // 4b. Contact ID change mid-session cancels
+            let dID = rec.ingest(frame: frame(t: 4.0, contacts: [(23, 0.10, 0.90, 1.0)]))
+            check(dID.scheduleHold != nil, "Initial valid corner touch schedules Hold")
+            let swapped = rec.ingest(frame: frame(t: 4.04, contacts: [(24, 0.10, 0.90, 1.0)]))
+            check(swapped.cancelHold, "Contact ID swap must cancel Hold")
+            check(rec.ingest(frame: frame(t: 4.08, contacts: [])).trigger == nil,
+                  "Contact ID swap must prevent Tap on lift")
+
+            // 4c. Finger count change (1 -> 2 -> 1 -> 0) and (2 -> 1 -> 0) must never fire 1-finger Tap
+            _ = rec.ingest(frame: frame(t: 5.0, contacts: [(25, 0.10, 0.90, 1.0)]))
+            let addedSecond = rec.ingest(frame: frame(t: 5.03, contacts: [(25, 0.10, 0.90, 1.0), (26, 0.50, 0.50, 1.0)]))
+            check(addedSecond.cancelHold, "Adding 2nd finger must cancel 1-finger candidate")
+            _ = rec.ingest(frame: frame(t: 5.06, contacts: [(25, 0.10, 0.90, 1.0)]))
+            check(rec.ingest(frame: frame(t: 5.09, contacts: [])).trigger == nil,
+                  "1->2->1->0 must not fire 1-finger Tap")
+
+            _ = rec.ingest(frame: frame(t: 6.0, contacts: [(27, 0.10, 0.90, 1.0), (28, 0.50, 0.50, 1.0)]))
+            _ = rec.ingest(frame: frame(t: 6.04, contacts: [(27, 0.10, 0.90, 1.0)]))
+            check(rec.ingest(frame: frame(t: 6.08, contacts: [])).trigger == nil,
+                  "2->1->0 must not start a fresh 1-finger Tap")
+
+            // 4d. Truncated rawActiveCount > contacts.count rejected
+            let trunc = rec.ingest(frame: frame(t: 7.0, rawCount: 6, contacts: [(29, 0.10, 0.90, 1.0)]))
+            check(trunc.scheduleHold == nil, "Truncated frame with extra contacts must be rejected")
+            check(rec.ingest(frame: frame(t: 7.05, contacts: [])).trigger == nil,
+                  "Truncated frame must never fire Tap")
+
+            // 4e. External owner (TrackPoint / Edge Controls) blocks and cancels
+            let extStart = rec.ingest(frame: frame(t: 8.0, contacts: [(30, 0.90, 0.10, 1.0)]), externalOwnerActive: true)
+            check(extStart.scheduleHold == nil, "TrackPoint/Edge owner at start must block Hold")
+            check(rec.ingest(frame: frame(t: 8.08, contacts: []), externalOwnerActive: false).trigger == nil,
+                  "Externally owned session must not fire Tap on lift")
+
+            let midStart = rec.ingest(frame: frame(t: 9.0, contacts: [(31, 0.90, 0.10, 1.0)]), externalOwnerActive: false)
+            let midSched = midStart.scheduleHold!
+            let midClaim = rec.ingest(frame: frame(t: 9.05, contacts: [(31, 0.90, 0.10, 1.0)]), externalOwnerActive: true)
+            check(midClaim.cancelHold, "External owner taking control mid-session must cancel Hold")
+            check(rec.evaluateHoldTimer(sessionID: midSched.sessionID, bridgeGeneration: midSched.bridgeGeneration, now: 9.60) == nil,
+                  "Externally claimed session must not fire Hold")
+            check(rec.ingest(frame: frame(t: 9.65, contacts: [])).trigger == nil,
+                  "Externally claimed session must not fire Tap")
+
+            print("[TEST-DISCRETE] Corner boundaries, ID/count changes & TrackPoint/Edge arbitration passed.")
+        }
+
+        // Cross-queue order, reused IDs, and independent source/host clocks.
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(tapZones: allCorners, holdZones: allCorners),
+                configuration: config
+            )
+            let point: [(id: Int32, x: Float, y: Float, size: Float)] = [(5, 0.10, 0.90, 1)]
+            let old = rec.ingest(frame: frame(t: 1000, start: 2, contacts: point)).scheduleHold!
+            rec.reset(newBridgeGeneration: 2)
+            let down = frame(gen: 2, t: 2000, start: 3, contacts: point)
+            let live = rec.ingest(frame: down).scheduleHold!
+            let oldDown = frame(t: 1000, start: 2, contacts: point)
+            check(rec.ingest(frame: oldDown) == DiscreteRecognitionResult(), "Queued old down must be ignored after restart")
+            check(rec.ingest(frame: frame(t: 1000.1, start: 2, contacts: [])).trigger == nil, "Old lift must not fire")
+            check(rec.evaluateHoldTimer(sessionID: old.sessionID, bridgeGeneration: 1, now: 3.6) == nil, "Old timer after new down")
+            check(!rec.notePhysicalPress(stage: 2, bridgeGeneration: 1, sessionStartUptime: 2), "Old pressure after restart")
+            check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 3.499) == nil, "Hold cannot fire early")
+            check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 3.5) != nil,
+                  "Stale frames must leave the new Hold intact; use host uptime for its deadline")
+
+            _ = rec.ingest(frame: frame(gen: 2, t: 2001, start: 3, contacts: []))
+            let next = rec.ingest(frame: frame(gen: 2, t: 2002, start: 4, contacts: point)).scheduleHold!
+            check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 4.6) == nil,
+                  "Stale timer in same generation with reused contact ID")
+            check(!rec.notePhysicalPress(stage: 1, bridgeGeneration: 2, sessionStartUptime: 3), "Stale press with reused ID")
+            _ = rec.ingest(frame: frame(gen: 2, t: 2002.10, start: 4, contacts: point))
+            check(rec.ingest(frame: frame(gen: 2, t: 2002.05, start: 4, contacts: [])).trigger == nil,
+                  "Lift older than last move must not fire Tap")
+            check(rec.evaluateHoldTimer(sessionID: next.sessionID, bridgeGeneration: 2, now: 4.6) == nil, "Regressed lift cancels Hold")
+            _ = rec.notePhysicalPress(stage: 1, bridgeGeneration: 2, sessionStartUptime: 5)
+            check(rec.ingest(frame: frame(gen: 2, t: 2003, start: 5, contacts: point)).scheduleHold == nil, "Press before queued down")
+            check(rec.ingest(frame: frame(gen: 2, t: 2003.1, start: 5, contacts: [])).trigger == nil, "Pressed session cannot Tap")
+            let first = rec.ingest(frame: frame(gen: 2, t: 2004, start: 6, contacts: point), reserveTap: true)
+            check(first.scheduleHold != nil, "TrackPoint's first tap permits a stationary Hold")
+            check(rec.ingest(frame: frame(gen: 2, t: 2004.1, start: 6, contacts: [])).trigger == nil,
+                  "TrackPoint's first tap cannot fire a discrete Tap")
+            let arming = rec.ingest(frame: frame(gen: 2, t: 2005, start: 7, contacts: point), reserveHold: true)
+            check(arming.scheduleHold == nil, "Anywhere TrackPoint arming reserves Hold")
+            check(rec.ingest(frame: frame(gen: 2, t: 2005.1, start: 7, contacts: [])).trigger != nil,
+                  "A quick tap can finish before Anywhere TrackPoint engages")
+            _ = rec.ingest(frame: frame(gen: 2, t: 2006, start: 8, contacts: point), reserveHold: true)
+            rec.cancelCandidate()
+            check(rec.ingest(frame: frame(gen: 2, t: 2006.1, start: 8, contacts: [])).trigger == nil,
+                  "An owner committing from its timer remains exclusive through lift")
+            print("[TEST-DISCRETE] Stale frames, session timers, pressure ordering and double-tap reservation passed.")
+        }
+
+        // Replay at the actual Swift bridge entry, including the legacy palm filter.
+        do {
+            TouchTracker.resetGlobalMTState()
+            let gen = TouchTracker.currentBridgeGeneration()
+            let context = UnsafeMutableRawPointer(bitPattern: UInt(gen))
+            TouchTracker.updateTuningCache(edgeMarginEnabled: true, edgeMargin: config.cornerMargin)
+            TouchTracker.updateDiscreteGestureCache(enabled: true, since: 1)
+            var point = GLDTouchPoint()
+            point.identifier = 17
+            point.state = 4
+            point.x = 0.05
+            point.y = 0.05
+            let hold = DiscreteHoldSchedule(sessionID: 1, bridgeGeneration: gen, sessionStartUptime: 2,
+                                            contactID: point.identifier, deadlineUptime: 2.5)
+            glideMTCallback(&point, 1, 100, 2, context)
+            check(TouchTracker.glideActiveTouches == 0 && TouchTracker.isLiveHold(hold),
+                  "A raw corner contact must survive only on the discrete path")
+            check(TouchTracker.discreteSession(at: 1.99) == nil && TouchTracker.discreteSession(at: 2.05)?.start == 2,
+                  "Pressure must fall inside the current session in host uptime")
+            var second = point
+            second.identifier = 18
+            [point, second].withUnsafeBufferPointer { buffer in
+                glideMTCallback(buffer.baseAddress, 2, 100.1, 2, context)
+            }
+            check(!TouchTracker.isLiveHold(hold), "A queued second contact must block the old Hold")
+            TouchTracker.updateDiscreteGestureCache(enabled: true, since: 3)
+            glideMTCallback(&point, 1, 100.2, 2, context)
+            check(TouchTracker.discreteSession(at: 3.1) == nil, "Rules edited mid-touch must wait for a new session")
+            glideMTCallback(nil, 0, 100.3, 2, context)
+            glideMTCallback(&point, 1, 101, 4, context)
+            check(TouchTracker.discreteSession(at: 4.1)?.start == 4, "New session after editing must be observed")
+            glideMTCallback(nil, 0, 101.1, 4, context)
+            TouchTracker.updateDiscreteGestureCache(enabled: false, since: 5)
+            print("[TEST-DISCRETE] Raw frame bypass, live contact count and rule-edit boundary passed.")
+        }
+
+        // 5. Rules, matchSignature, YAML round-trip, legacy config preservation & disable fallback
+        do {
+            // 5a. Default rules must stay unchanged (no injected 1-finger rules)
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: Settings.defaultRules) == nil,
+                  "Default rules must not inject any enabled <3 finger rules")
+            check(!GestureRuleResolver.discreteGestureCapabilities(in: Settings.defaultRules).isActive,
+                  "Default rules must keep discrete low-finger recognizer inactive")
+
+            // 5b. Distinct corners produce distinct matchSignatures (no false shadowing)
+            let tapTL = GestureRule(fingers: 1, direction: .tap, zone: .topLeft, action: .missionControl)
+            let tapBR = GestureRule(fingers: 1, direction: .tap, zone: .bottomRight, action: .showDesktop)
+            let holdTL = GestureRule(fingers: 1, direction: .tapHold, zone: .topLeft, action: .lockScreen)
+            let hold3 = GestureRule(fingers: 3, direction: .tapHold, zone: .any, action: .spotlight)
+            let badTapNoZone = GestureRule(fingers: 1, direction: .tap, zone: .any, action: .missionControl)
+
+            check(tapTL.matchSignature != tapBR.matchSignature, "1-finger Tap rules in different corners must have distinct matchSignatures")
+            check(tapTL.matchSignature != holdTL.matchSignature, "1-finger Tap and Hold in same corner must have distinct matchSignatures")
+            check(tapTL.isActive && tapBR.isActive && holdTL.isActive && hold3.isActive, "Valid rules must be active")
+            check(!badTapNoZone.isActive, "1-finger Tap without a corner zone must stay inactive")
+            check(Settings.normalizedRule(tapTL).fingers == 1 && Settings.normalizedRule(tapTL).zone == .topLeft,
+                  "Normalization must preserve 1-finger corner Tap")
+            check(Settings.normalizedRule(hold3).fingers == 3 && Settings.normalizedRule(hold3).zone == .any,
+                  "Normalization must preserve legacy 3-finger Hold with .any zone")
+
+            for (count, direction) in [(2, GestureDirection.click), (1, .swipeUp), (2, .tapHold), (5, .tap), (Int.min, .forceClick)] {
+                let rule = Settings.normalizedRule(GestureRule(fingers: count, direction: direction, zone: .topRight, action: .lockScreen))
+                check(rule.fingers == count && !rule.isActive && GestureRuleResolver.minimumDiscreteRuleFingers(in: [rule]) == nil,
+                      "Unsupported binding must stay inert without changing its finger count")
+            }
+            var edgeTap = tapTL
+            edgeTap.zone = .leftEdge
+            check(!edgeTap.isActive, "Edge strip is not a valid corner Tap")
+            check(Settings.normalizedRule(hold3).matchSignature == GestureRule(fingers: 3, direction: .tapHold, zone: .topLeft, action: .spotlight).matchSignature,
+                  "Legacy Hold signature ignores the zone")
+            // 5c. YAML round-trip for legacy + new 1-finger corner rules
+            let sampleYAML = """
+            touchpad:
+              gestures:
+                - type: swipe
+                  direction: up
+                  fingers: 3
+                  speed: normal
+                  enabled: true
+                  action: "Mission Control"
+                  app_filter: null
+                  reciprocal: true
+                - type: hold
+                  fingers: 3
+                  enabled: true
+                  action: "Spotlight"
+                  app_filter: null
+                - fingers: 1
+                  type: "tap"
+                  enabled: true
+                  action: "Show Desktop"
+                  zone: top_left
+                  modifier_filter: shift_held
+                  window_state: fullscreen
+                  app_filter: "com.apple.Safari"
+                - zone: bottom_right
+                  fingers: 1
+                  type: hold
+                  enabled: true
+                  action: "Lock Screen"
+                  app_filter: null
+            """
+            guard let parsed = GlideConfigParser.parse(yaml: sampleYAML) else {
+                check(false, "Sample YAML with legacy + Stage 1 rules failed to parse")
+                return
+            }
+            let rules = parsed.toRules().map(Settings.normalizedRule)
+            check(rules.count == 4, "Expected 4 parsed rules, got \(rules.count)")
+            check(rules[0].fingers == 3 && rules[0].direction == .swipeUp && rules[0].zone == .any,
+                  "Legacy 3-finger swipe must remain intact")
+            check(rules[1].fingers == 3 && rules[1].direction == .tapHold && rules[1].zone == .any,
+                  "Legacy 3-finger hold must keep .any zone")
+            check(rules[2].fingers == 1 && rules[2].direction == .tap && rules[2].zone == .topLeft
+                  && rules[2].modifierFilter == .shiftHeld && rules[2].appFilter == "com.apple.Safari",
+                  "1-finger corner Tap must preserve zone, modifier, and app filter")
+            check(rules[3].fingers == 1 && rules[3].direction == .tapHold && rules[3].zone == .bottomRight,
+                  "1-finger corner Hold must preserve corner zone")
+
+            // Serialize via production GlideConfig.gestures(from:) without mutating live disk config
+            var roundTripCfg = GlideConfig()
+            roundTripCfg.gestures = GlideConfig.gestures(from: rules)
+            let serialized = GlideConfigSerializer.serialize(roundTripCfg)
+            guard let reparsed = GlideConfigParser.parse(yaml: serialized) else {
+                check(false, "Serialized YAML failed to re-parse")
+                return
+            }
+            let reparsedRules = reparsed.toRules().map(Settings.normalizedRule)
+            check(reparsedRules.count == 4, "Round-trip must preserve all 4 rules")
+            let rtTap = reparsedRules.first { $0.fingers == 1 && $0.direction == .tap }
+            let rtHold = reparsedRules.first { $0.fingers == 1 && $0.direction == .tapHold }
+            let rtLegacyHold = reparsedRules.first { $0.fingers == 3 && $0.direction == .tapHold }
+            check(rtTap?.matchSignature == rules[2].matchSignature && rtTap?.windowStateFilter == .fullscreen,
+                  "YAML must retain app, modifiers, window condition and corner")
+            check(rtTap?.zone == .topLeft, "Serialized 1-finger Tap must keep zone: top_left")
+            check(rtHold?.zone == .bottomRight, "Serialized 1-finger Hold must keep zone: bottom_right")
+            check(rtLegacyHold?.zone == .any, "Serialized 3-finger Hold must keep .any zone")
+
+            // 5d. Capabilities & minimum contact floor turn off cleanly when new rules are disabled
+            let activeCaps = GestureRuleResolver.discreteGestureCapabilities(in: reparsedRules)
+            check(activeCaps.tapZones == [.topLeft] && activeCaps.holdZones == [.bottomRight],
+                  "Active capabilities must reflect configured corners")
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: reparsedRules) == 1,
+                  "Active 1-finger rules must request minimum contact count 1")
+
+            let disabledRules = reparsedRules.map { rule -> GestureRule in
+                var copy = rule
+                if copy.fingers == 1 { copy.isEnabled = false }
+                return copy
+            }
+            check(!GestureRuleResolver.discreteGestureCapabilities(in: disabledRules).isActive,
+                  "Disabling 1-finger rules must deactivate discrete recognizer")
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: disabledRules) == nil,
+                  "Disabling 1-finger rules must return minimum contact floor to legacy 3-finger logic")
+
+            print("[TEST-DISCRETE] Legacy config, zone round-trip & disable fallback passed.")
+        }
+
+        print("[TEST-DISCRETE] ✅ Stage 1 discrete gesture verification PASSED.")
+    }
 }
 
 @main
@@ -672,6 +1115,10 @@ struct GestureApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     init() {
+        if CommandLine.arguments.contains("--test-discrete-gestures") {
+            AppDelegate.runDiscreteGestureVerification()
+            exit(0)
+        }
         GlideConfigStore.shared.load()
     }
 

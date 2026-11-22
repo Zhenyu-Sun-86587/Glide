@@ -131,7 +131,7 @@ extension GestureDirection {
             return self == .swipeLeft || self == .swipeRight
         case .swipeUp, .swipeDown, .swipeUpDown:
             return self == .swipeUp || self == .swipeDown
-        case .click, .forceClick, .tapHold:
+        case .tap, .click, .forceClick, .tapHold:
             return false
         }
     }

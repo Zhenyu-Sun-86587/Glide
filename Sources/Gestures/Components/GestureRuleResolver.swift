@@ -73,8 +73,47 @@ final class GestureRuleResolver {
 
     static func hasHoldRule(fingers: Int) -> Bool {
         Settings.shared.rules.contains {
-            $0.isActive && $0.fingers == fingers && $0.direction == .tapHold
+            $0.isActive && !$0.isKeyboardBinding && $0.fingers == fingers && $0.direction == .tapHold
         }
+    }
+
+    /// Resolves a corner-scoped discrete gesture (e.g. 1-finger corner Tap or Hold).
+    /// Requires an exact corner match; does not fall back to `.any`.
+    static func discreteCornerRule(
+        fingers: Int,
+        direction: GestureDirection,
+        zone: TrackpadZone,
+        modifiers: CapturedModifiers
+    ) -> GestureRule? {
+        guard fingers == 1, direction == .tap || direction == .tapHold,
+              TrackpadZone.cornerCases.contains(zone) else { return nil }
+        let matching = matchingRules(fingers: fingers, direction: direction, modifiers: modifiers)
+        return matching.last(where: { $0.zone == zone })
+    }
+
+    /// Summarizes which discrete gesture rules are currently active so the recognizer
+    /// and multitouch bridge only process low-finger frames when needed.
+    static func discreteGestureCapabilities(in rules: [GestureRule] = Settings.shared.rules) -> DiscreteGestureCapabilities {
+        var capabilities = DiscreteGestureCapabilities()
+        for rule in rules where rule.isActive && !rule.isKeyboardBinding {
+            if rule.fingers == 1, TrackpadZone.cornerCases.contains(rule.zone) {
+                switch rule.direction {
+                case .tap:
+                    capabilities.tapZones.insert(rule.zone)
+                case .tapHold:
+                    capabilities.holdZones.insert(rule.zone)
+                default:
+                    break
+                }
+            }
+        }
+        return capabilities
+    }
+
+    /// Fewest simultaneous contacts required by any active low-finger gesture rule,
+    /// or `nil` when all active rules require 3+ fingers.
+    static func minimumDiscreteRuleFingers(in rules: [GestureRule] = Settings.shared.rules) -> Int? {
+        discreteGestureCapabilities(in: rules).needsOneFinger ? 1 : nil
     }
 
     static func hasAnySwipeRule(fingers: Int) -> Bool {

@@ -259,9 +259,15 @@ extension GlideConfig {
         cfg.tuning.edgeMarginTop             = t.edgeMargin.top
         cfg.tuning.edgeMarginBottom          = t.edgeMargin.bottom
 
-        cfg.gestures = s.rules.map { rule in
+        cfg.gestures = Self.gestures(from: s.rules)
+        return cfg
+    }
+
+    static func gestures(from rules: [GestureRule]) -> [GlideConfig.Gesture] {
+        rules.map { rule in
             let typeStr: String
             switch rule.direction {
+            case .tap:                  typeStr = "tap"
             case .forceClick:           typeStr = "force_click"
             case .click:                typeStr = "click"
             case .tapHold:              typeStr = "hold"
@@ -279,7 +285,7 @@ extension GlideConfig {
                 appFilter:      normalized.appFilter,
                 windowState:    normalized.windowStateFilter.yamlValue,
                 modifierFilter: normalized.modifierFilter.yamlValue,
-                zone:           rule.direction == .forceClick ? rule.zone.yamlValue : nil,
+                zone:           rule.direction.supportsZone(forFingers: rule.fingers) ? rule.zone.yamlValue : nil,
                 appPath:        rule.appPath,
                 menuPath:       rule.menuItemPath,
                 shortcutKeyCode: rule.customShortcut.map { Int($0.keyCode) },
@@ -314,7 +320,6 @@ extension GlideConfig {
             }
             return gesture
         }
-        return cfg
     }
 
     // ── Convert to Settings-domain types (used by Settings.apply(_:)) ──
@@ -422,7 +427,9 @@ extension GlideConfig {
             guard !g.action.isEmpty, let action = GestureAction(rawValue: g.action) else { return nil }
 
             let direction: GestureDirection
-            if g.type == "click" {
+            if g.type == "tap" {
+                direction = .tap
+            } else if g.type == "click" {
                 direction = .click
             } else if g.type == "force_click" {
                 direction = .forceClick
@@ -480,7 +487,9 @@ extension GlideConfig {
                                                     modifiers: g.triggerShortcutModifiers)
             )
             rule.hapticPattern = g.haptic.flatMap(HapticPattern.init(rawValue:))
-            if direction == .forceClick { rule.zone = TrackpadZone(yamlValue: g.zone) ?? .any }
+            if direction.supportsZone(forFingers: g.fingers) {
+                rule.zone = TrackpadZone(yamlValue: g.zone) ?? .any
+            }
             return GestureRule.migratingLegacyAppFilter(rule)
         }
     }
@@ -495,6 +504,7 @@ extension GlideConfig {
         case .swipeRight: return "right"
         case .swipeUp:    return "up"
         case .swipeDown:  return "down"
+        case .tap:        return "none"
         case .click:      return "none"
         case .forceClick: return "none"
         case .tapHold:    return "none"
@@ -1164,24 +1174,19 @@ enum GlideConfigParser {
                                     continuousPositiveKeyboard: nil,
                                     continuousEndKeyboard: nil,
                                     draft: false)
-        let firstLine = lines[i].trimmingCharacters(in: .whitespaces).dropFirst()
-        if let colon = firstLine.firstIndex(of: ":") {
-            let k = String(firstLine[..<colon]).trimmingCharacters(in: .whitespaces)
-            let v = String(firstLine[firstLine.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if k == "type" { g.type = v }
-        }
-        i += 1
+        let itemStart = i
         while i < lines.count {
-            let line = lines[i]
+            var line = lines[i]
+            if i == itemStart {
+                // The inline mapping key after the dash can be any gesture field.
+                line = String(repeating: " ", count: blockIndent + 1) + line.dropFirst(blockIndent + 1)
+            }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { i += 1; continue }
-            
-            let ind = leadingSpaces(line)
+            let (ind, key, val) = tokenize(line)
             if ind <= blockIndent { return g }
-            
-            let (_, key, val) = tokenize(line)
             switch key {
-            case "type":       g.type      = val ?? g.type
+            case "type":       g.type      = stringVal(val) ?? g.type
             case "name":       g.name      = stringVal(val)
             case "direction":  g.direction = val
             case "fingers":    g.fingers   = intVal(val) ?? g.fingers

@@ -369,6 +369,26 @@ struct GestureAnimationView: View {
         let verticalSpan: CGFloat = isZoned ? 10.0 : 22.0
 
         switch direction {
+        case .tap:
+            if progress < 0.14 {
+                let p = progress / 0.14
+                state.opacity = p
+                state.dotScale = 0.85 + 0.15 * p
+            } else if progress < 0.30 {
+                let p = (progress - 0.14) / 0.16
+                state.opacity = 1.0 - p
+                state.dotScale = 1.0 + 0.08 * p
+                state.rippleRadius = 10 + 22 * CGFloat(p)
+                state.rippleOpacity = 0.55 * (1.0 - p)
+            } else if progress < 0.52 {
+                let p = (progress - 0.30) / 0.22
+                state.opacity = 0
+                state.rippleRadius = 32 + 12 * CGFloat(p)
+                state.rippleOpacity = 0.25 * (1.0 - p)
+            } else {
+                state.opacity = 0
+            }
+
         case .click:
             if progress < 0.15 {
                 let p = progress / 0.15
@@ -646,6 +666,13 @@ struct GestureAnimationView: View {
     /// Ergonomic finger placement arcs resembling natural hand postures
     private func fingerOffsets(count: Int) -> [CGPoint] {
         switch count {
+        case 1:
+            return [CGPoint(x: 0, y: 0)]
+        case 2:
+            return [
+                CGPoint(x: -10, y: 0),
+                CGPoint(x: 10, y: 0)
+            ]
         case 3:
             return [
                 CGPoint(x: -18, y: 2),   // Index

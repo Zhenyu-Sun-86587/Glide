@@ -32,6 +32,7 @@ final class GestureInputManager {
     }
 
     var interactionMonitors: [Any] = []
+    private var localDiscretePressureMonitor: Any?
     var pressureMonitor: Any?
     var lastForceClickTime: TimeInterval = 0
     let forceCooldown: TimeInterval = 0.4
@@ -274,11 +275,26 @@ final class GestureInputManager {
 
         // Fallback path only — while 3+ fingers are down the suppression tap consumes
         // pressure events before they reach this monitor, and calls handleDeepPress itself.
+        // Stage >= 1 pressure also cancels active 1-finger light-Tap / stationary-Hold
+        // candidates without mistaking Tap-to-Click synthetic mouseDown for a press.
         let pressureMask = NSEvent.EventTypeMask(rawValue: 1 << NSEvent.EventType.pressure.rawValue)
         pressureMonitor = NSEvent.addGlobalMonitorForEvents(matching: pressureMask) { [weak self] event in
+            self?.engine?.noteDiscretePhysicalPress(stage: event.stage, uptime: event.timestamp)
             self?.handleDeepPress(stage: event.stage)
         }
         if let pm = pressureMonitor { interactionMonitors.append(pm) }
+    }
+
+    func setDiscretePressureObservation(_ enabled: Bool) {
+        if enabled, localDiscretePressureMonitor == nil {
+            localDiscretePressureMonitor = NSEvent.addLocalMonitorForEvents(matching: .pressure) { [weak self] event in
+                self?.engine?.noteDiscretePhysicalPress(stage: event.stage, uptime: event.timestamp)
+                return event
+            }
+        } else if !enabled, let monitor = localDiscretePressureMonitor {
+            NSEvent.removeMonitor(monitor)
+            localDiscretePressureMonitor = nil
+        }
     }
 
     /// Deep-press (stage 2) → force click. Called from both the suppression tap and the
@@ -298,6 +314,7 @@ final class GestureInputManager {
         interactionMonitors.forEach { NSEvent.removeMonitor($0) }
         interactionMonitors.removeAll()
         pressureMonitor = nil
+        setDiscretePressureObservation(false)
     }
 
     func checkHealth() {

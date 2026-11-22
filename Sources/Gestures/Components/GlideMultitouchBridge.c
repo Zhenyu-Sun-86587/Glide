@@ -4,6 +4,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <time.h>
 
 typedef void *MTDeviceRef;
 
@@ -75,6 +76,10 @@ static GLDTStatus last_start_status = GLDTStatusStartFailed;
 // frames never reach Swift. GLDTSetMinimumContactCount lowers it for features
 // that read fewer fingers (the corner TrackPoint).
 static int32_t minimum_contact_count = 3;
+static bool discrete_enabled = false;
+// Track the physical session even below the forwarding floor. Enabling a rule
+// halfway through a contact must not turn the next movement into a new down.
+static double session_start_uptime = 0;
 
 // MultitouchSupport can deliver substantially faster than the app can display or act on.
 // A 60 Hz ceiling preserves one update per display frame and prevents raw input from
@@ -149,7 +154,6 @@ static int contact_frame_callback(
     double timestamp,
     int32_t frame
 ) {
-    (void)callback_device;
     (void)frame;
 
     if (count < 0 || count > 32 || (count > 0 && touches == NULL)) {
@@ -170,6 +174,15 @@ static int contact_frame_callback(
     }
 
     pthread_mutex_lock(&state_lock);
+    if (callback_device != device || client_callback == NULL) {
+        pthread_mutex_unlock(&state_lock);
+        return 0;
+    }
+    if (active_count > 0 && session_start_uptime == 0) {
+        session_start_uptime = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    }
+    double start_uptime = session_start_uptime;
+    if (active_count == 0) session_start_uptime = 0;
     GLDTFrameCallback callback = client_callback;
     void *context = client_context;
     bool should_forward = false;
@@ -195,7 +208,9 @@ static int contact_frame_callback(
             minimum_position_delta
         );
         forwarding_gesture = true;
-        should_forward = started || contact_count_changed || (interval_elapsed && moved);
+        bool single_id_changed = discrete_enabled && active_count == 1 &&
+            last_forwarded_active_count == 1 && active_identifiers[0] != last_forwarded_identifiers[0];
+        should_forward = started || contact_count_changed || single_id_changed || (interval_elapsed && moved);
         if (should_forward) {
             last_forwarded_timestamp = timestamp;
             remember_forwarded_contacts(
@@ -229,7 +244,7 @@ static int contact_frame_callback(
             points[output_index].size = touches[index].size;
             output_index++;
         }
-        callback(points, output_index, timestamp, context);
+        callback(points, output_index, timestamp, start_uptime, context);
     }
     return 0;
 }
@@ -278,19 +293,18 @@ bool GLDTIsDeviceRunning(void) {
     return current_is_running(current_device);
 }
 
-void GLDTSetMinimumContactCount(int32_t count) {
+void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
     if (count < 1) {
         count = 1;
     } else if (count > 32) {
         count = 32;
     }
     pthread_mutex_lock(&state_lock);
+    discrete_enabled = discrete;
     if (minimum_contact_count != count) {
         minimum_contact_count = count;
-        // The forwarding window is keyed to the old threshold. Reset it so the
-        // next frame is treated as a fresh start rather than diffed against
-        // contacts that were captured under different gating.
-        forwarding_gesture = false;
+        // Refresh the sample baseline, but keep an open stream open: the
+        // next frame may be its only terminal after the floor changes.
         last_forwarded_timestamp = 0;
         last_forwarded_active_count = 0;
     }
@@ -426,6 +440,7 @@ void GLDTStop(void) {
 
     client_callback = NULL;
     client_context = NULL;
+    session_start_uptime = 0;
     forwarding_gesture = false;
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;

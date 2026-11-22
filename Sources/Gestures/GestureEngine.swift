@@ -54,6 +54,11 @@ final class GestureEngine {
     private var holdStartCentroid: (x: Float, y: Float)?
     private var holdMaxMovement: Float = 0
 
+    /// Discrete low-finger recognizer (Stage 1: 1-finger corner Tap & stationary Hold).
+    private let discreteRecognizer = DiscreteGestureRecognizer()
+    private var discreteSettingsUptime: TimeInterval = 0
+    private var discreteHoldWorkItem: DispatchWorkItem?
+
     // MARK: - Observable state
     private(set) var currentPhaseName: String = "Idle"
     private(set) var currentFingerCount: Int = 0
@@ -85,6 +90,7 @@ final class GestureEngine {
         lastFiredSwipe = nil
         pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
         cancelHoldTimer()
+        cancelDiscreteHoldTimer()
         touchSessionStart = nil; touchSessionMovement = 0
         lastThreeFingerTapEnd = 0; isSystemZoomSession = false
 
@@ -92,9 +98,11 @@ final class GestureEngine {
                                         edgeMargin: Settings.shared.tuning.edgeMargin)
         TrackPointController.shared.applySettings()
         EdgeControlsController.shared.applySettings()
+        syncDiscreteGestureSettings()
         inputManager.setupTaps()
         MultitouchBridge.shared.start(callback: glideMTCallback)
         inputManager.installMonitors()
+        inputManager.setDiscretePressureObservation(discreteRecognizer.capabilities.isActive)
         AppSwitcherState.shared.startMRUTracking()
 
         isRunning = true
@@ -110,6 +118,11 @@ final class GestureEngine {
         inputManager.checkHealth()
         guard !MultitouchBridge.shared.isDeviceRunning else { return }
         AppLogger.debug("[Engine] Multitouch device not running — rebuilding")
+        let nextGeneration = TouchTracker.advanceBridgeGeneration()
+        TrackPointController.shared.reset()
+        EdgeControlsController.shared.reset()
+        cancelDiscreteHoldTimer()
+        discreteRecognizer.reset(newBridgeGeneration: nextGeneration)
         MultitouchBridge.shared.restart(callback: glideMTCallback)
     }
 
@@ -129,6 +142,8 @@ final class GestureEngine {
         lastStepTime = 0
         pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
         cancelHoldTimer()
+        cancelDiscreteHoldTimer()
+        discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         isRunning = false
         AppSwitcherState.shared.stopMRUTracking()
         updateObservableState()
@@ -252,6 +267,132 @@ final class GestureEngine {
         fireClickRule(rule, label: "Hold", fingerCount: n)
     }
 
+    // MARK: - Discrete low-finger gestures
+
+    /// Syncs discrete gesture rule capabilities, tuning, TouchTracker gating, and
+    /// MultitouchBridge minimum contact count whenever rules or tuning change.
+    func syncDiscreteGestureSettings() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.syncDiscreteGestureSettings() }
+            return
+        }
+        let capabilities = GestureRuleResolver.discreteGestureCapabilities()
+        let tuning = Settings.shared.tuning
+        // An edit may change only the action or a context filter, leaving the
+        // zone sets identical. Require a fresh physical session for every edit.
+        discreteSettingsUptime = ProcessInfo.processInfo.systemUptime
+        cancelDiscreteHoldTimer()
+        discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
+        discreteRecognizer.capabilities = capabilities
+        discreteRecognizer.configuration.cornerMargin = tuning.forceClickMargin
+        discreteRecognizer.configuration.holdDuration = tuning.tapHoldDuration
+        if isRunning { inputManager.setDiscretePressureObservation(capabilities.isActive) }
+        TouchTracker.updateDiscreteGestureCache(enabled: capabilities.isActive, since: discreteSettingsUptime)
+        MultitouchBridge.shared.updateMinimumContactCount()
+    }
+
+    /// Consumes a raw-contact snapshot copied ahead of the 3+ finger edge filter.
+    func onDiscreteTouchFrame(_ snapshot: ContactFrameSnapshot) {
+        guard isRunning, discreteRecognizer.capabilities.isActive,
+              snapshot.sessionStartUptime >= discreteSettingsUptime else { return }
+        let result = discreteRecognizer.ingest(frame: snapshot, externalOwnerActive: isExternalDiscreteOwnerActive,
+                                               reserveTap: TrackPointController.shared.reservesFirstTap,
+                                               reserveHold: TrackPointController.shared.reservesHold)
+        if result.cancelHold {
+            cancelDiscreteHoldTimer()
+        }
+        if let hold = result.scheduleHold {
+            scheduleDiscreteHoldTimer(hold)
+        }
+        if let trigger = result.trigger {
+            handleDiscreteTrigger(trigger)
+        }
+    }
+
+    /// Cancels an active light-Tap or stationary-Hold candidate when a verified
+    /// hardware pressure event (`NSEvent.type == .pressure`, `stage >= 1`) arrives.
+    func noteDiscretePhysicalPress(stage: Int, uptime: TimeInterval) {
+        guard isRunning, stage >= 1, discreteRecognizer.capabilities.isActive,
+              let session = TouchTracker.discreteSession(at: uptime),
+              discreteRecognizer.notePhysicalPress(stage: stage, bridgeGeneration: session.generation,
+                                                   sessionStartUptime: session.start) else { return }
+        cancelDiscreteHoldTimer()
+    }
+
+    func cancelDiscreteCandidate() {
+        discreteRecognizer.cancelCandidate()
+        cancelDiscreteHoldTimer()
+    }
+
+    private var isExternalDiscreteOwnerActive: Bool {
+        TrackPointController.shared.isClaimingSession ||
+        EdgeControlsController.shared.hasCommittedGesture || EdgeControlsController.shared.isSuppressingPointer
+    }
+
+    private func scheduleDiscreteHoldTimer(_ schedule: DiscreteHoldSchedule) {
+        cancelDiscreteHoldTimer()
+        let work = DispatchWorkItem { [weak self] in
+            // Drain touch updates already queued when the deadline became ready.
+            DispatchQueue.main.async { self?.fireDiscreteHoldIfStillValid(schedule) }
+        }
+        discreteHoldWorkItem = work
+        let remaining = max(0, schedule.deadlineUptime - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    private func cancelDiscreteHoldTimer() {
+        discreteHoldWorkItem?.cancel()
+        discreteHoldWorkItem = nil
+    }
+
+    private func fireDiscreteHoldIfStillValid(_ schedule: DiscreteHoldSchedule) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard isRunning, TouchTracker.isLiveHold(schedule),
+              let trigger = discreteRecognizer.evaluateHoldTimer(
+                sessionID: schedule.sessionID, bridgeGeneration: schedule.bridgeGeneration, now: now,
+                externalOwnerActive: isExternalDiscreteOwnerActive || TrackPointController.shared.reservesHold
+              ) else { return }
+        discreteHoldWorkItem = nil
+        handleDiscreteTrigger(trigger)
+    }
+
+    private func handleDiscreteTrigger(_ trigger: DiscreteGestureTrigger) {
+        guard isRunning, AXIsProcessTrusted() else { return }
+        if case .switchingApps = phase { return }
+        let modifiers = captureModifiers()
+        switch trigger {
+        case .tap(let fingers, let zone):
+            guard let rule = GestureRuleResolver.discreteCornerRule(
+                fingers: fingers, direction: .tap, zone: zone, modifiers: modifiers
+            ) else { return }
+            Haptic.forRule(rule)
+            executeClickLikeRule(rule, label: "Tap (\(zone.rawValue))", fingerCount: fingers)
+        case .tapHold(let fingers, let zone):
+            guard let rule = GestureRuleResolver.discreteCornerRule(
+                fingers: fingers, direction: .tapHold, zone: zone, modifiers: modifiers
+            ) else { return }
+            Haptic.forRule(rule)
+            executeClickLikeRule(rule, label: "Hold (\(zone.rawValue))", fingerCount: fingers)
+        }
+    }
+
+    /// Dispatches the action; each recognizer owns its own one-shot state.
+    private func executeClickLikeRule(_ rule: GestureRule, label: String, fingerCount n: Int) {
+        AppLogger.debug("[Engine] \(label) — \(n) finger(s) → \(rule.action.rawValue)")
+        clearReciprocalToken()
+
+        if rule.action == .quitApp {
+            WindowTargeting.shared.quitAppAtCursor(NSEvent.mouseLocation)
+        } else {
+            ActionExecutor.shared.execute(rule.action, appPath: rule.appPath,
+                                          menuItemPath: rule.menuItemPath, menuTargetBundleID: rule.appFilter,
+                                          customShortcut: rule.customShortcut,
+                                          advancedKeyboard: rule.advancedKeyboard,
+                                          shortcutName: rule.shortcutName, script: rule.script)
+        }
+        updateObservableState()
+    }
+
     // MARK: - Actions
 
     func processClick(fingerCount n: Int) {
@@ -332,20 +473,8 @@ final class GestureEngine {
     }
 
     private func fireClickRule(_ rule: GestureRule, label: String, fingerCount n: Int) {
-        AppLogger.debug("[Engine] \(label) — \(n) fingers → \(rule.action.rawValue)")
-        clearReciprocalToken()
         phase = .fired
-
-        if rule.action == .quitApp {
-            WindowTargeting.shared.quitAppAtCursor(NSEvent.mouseLocation)
-        } else {
-            ActionExecutor.shared.execute(rule.action, appPath: rule.appPath,
-                                          menuItemPath: rule.menuItemPath, menuTargetBundleID: rule.appFilter,
-                                          customShortcut: rule.customShortcut,
-                                          advancedKeyboard: rule.advancedKeyboard,
-                                          shortcutName: rule.shortcutName, script: rule.script)
-        }
-        updateObservableState()
+        executeClickLikeRule(rule, label: label, fingerCount: n)
     }
 
     func handleExternalInteraction() {

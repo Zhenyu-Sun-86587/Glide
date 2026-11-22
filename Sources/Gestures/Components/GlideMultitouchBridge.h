@@ -18,6 +18,7 @@ typedef void (*GLDTFrameCallback)(
     const GLDTouchPoint *points,
     int32_t count,
     double timestamp,
+    double session_start_uptime,
     void *context
 );
 
@@ -50,7 +51,7 @@ void GLDTStop(void);
 /// two-finger cursor work entirely out of the app. Features that need sparser
 /// contact (the corner TrackPoint reads a single finger) lower it to 1 while
 /// they are enabled. Clamped to 1...32; safe to call from any thread.
-void GLDTSetMinimumContactCount(int32_t count);
+void GLDTSetMinimumContactCount(int32_t count, bool discrete);
 
 /// Physical size of the sensor surface in millimetres, or false when the device or
 /// the symbol is unavailable.

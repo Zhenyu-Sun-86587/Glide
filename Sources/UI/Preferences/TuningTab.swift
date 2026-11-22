@@ -109,18 +109,18 @@ struct TuningTab: View {
                     Divider().padding(.horizontal, 12).padding(.vertical, 4)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Force-Click Zones")
+                        Text("Gesture Zones")
                             .font(.body.weight(.medium))
-                        Text("Define the size of the corner/edge zones for zoned force-clicks.")
+                        Text("Set the corner reach for one-finger taps and holds, and the corner and edge reach for force-clicks.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
 
-                    marginSlider(label: "Left Zone",   keyPath: \.forceClickMargin.left, range: 15...45, hint: "Left force-click zone reach.")
-                    marginSlider(label: "Right Zone",  keyPath: \.forceClickMargin.right, range: 15...45, hint: "Right force-click zone reach.")
-                    marginSlider(label: "Top Zone",    keyPath: \.forceClickMargin.top, range: 15...45, hint: "Top force-click zone reach.")
-                    marginSlider(label: "Bottom Zone", keyPath: \.forceClickMargin.bottom, range: 15...45, hint: "Bottom force-click zone reach.")
+                    marginSlider(label: "Left Zone",   keyPath: \.forceClickMargin.left, range: 15...45, hint: "Left gesture zone reach.")
+                    marginSlider(label: "Right Zone",  keyPath: \.forceClickMargin.right, range: 15...45, hint: "Right gesture zone reach.")
+                    marginSlider(label: "Top Zone",    keyPath: \.forceClickMargin.top, range: 15...45, hint: "Top gesture zone reach.")
+                    marginSlider(label: "Bottom Zone", keyPath: \.forceClickMargin.bottom, range: 15...45, hint: "Bottom gesture zone reach.")
 
                     TrackpadPreview(
                         edgeLeft:   store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.left) : 0,

@@ -120,6 +120,9 @@ final class EdgeControlsController: ObservableObject {
     /// Exposed so `--diag-edges` can observe the live pipeline rather than a copy.
     var isSuppressingPointer: Bool { engine.isSuppressingPointer }
 
+    /// Whether an edge gesture has committed on the current touch session.
+    var hasCommittedGesture: Bool { engine.hasCommittedGesture }
+
     /// How much of each axis the TrackPoint's corner zone occupies, or 0 when it
     /// isn't corner-activated. Edge gestures steer clear of it so a corner touch
     /// can't be claimed by both features at once.

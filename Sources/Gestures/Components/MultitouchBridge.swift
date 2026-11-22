@@ -15,7 +15,10 @@ final class MultitouchBridge {
 
     func start(callback: @escaping GLDTFrameCallback) {
         guard !isRunning else { return }
-        if GLDTStart(callback, nil) {
+        // An opaque value copied by the C callback before it releases its lock.
+        // An in-flight callback keeps its original generation across a restart.
+        let context = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
+        if GLDTStart(callback, context) {
             isRunning = true
             AppLogger.debug("[MT] Started C-Bridge")
         } else {
@@ -49,15 +52,8 @@ final class MultitouchBridge {
 
     // MARK: Frame gating
 
-    /// Fewest contacts a frame must carry to reach Swift. Defaults to 3 — every
-    /// gesture rule's floor — so one- and two-finger cursor work never crosses
-    /// the bridge. The corner TrackPoint and Edge Controls lower it to 1 while enabled.
-    func setMinimumContactCount(_ count: Int) {
-        GLDTSetMinimumContactCount(Int32(count))
-    }
-
-    /// Coordinates TrackPoint, Edge Controls, and surface-feel requirements so
-    /// none overrides the other.
+    /// Coordinates TrackPoint, Edge Controls, surface-feel, and active low-finger
+    /// discrete gesture rule requirements so none overrides the other.
     func updateMinimumContactCount() {
         let trackPointActive = Settings.shared.trackPoint.enabled
         let edgeControlsActive = Settings.shared.edgeControls.enabled && (
@@ -67,6 +63,8 @@ final class MultitouchBridge {
             Settings.shared.edgeControls.rightEdge != .none
         )
         let surfaceFeelActive = Settings.shared.surfaceFeel.enabled
-        setMinimumContactCount((trackPointActive || edgeControlsActive || surfaceFeelActive) ? 1 : 3)
+        let existingFloor = (trackPointActive || edgeControlsActive || surfaceFeelActive) ? 1 : 3
+        let discreteFloor = GestureRuleResolver.minimumDiscreteRuleFingers()
+        GLDTSetMinimumContactCount(Int32(min(existingFloor, discreteFloor ?? 3)), discreteFloor != nil)
     }
 }

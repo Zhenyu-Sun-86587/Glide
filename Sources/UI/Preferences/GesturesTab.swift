@@ -53,7 +53,7 @@ struct GesturesTab: View {
                                     }
                             }
                         } header: {
-                            Label("\(group.fingers) Fingers", systemImage: "hand.raised")
+                            Label(group.fingers == 1 ? "1 Finger" : "\(group.fingers) Fingers", systemImage: "hand.raised")
                                 .font(.caption.bold())
                         }
                     }
@@ -148,6 +148,7 @@ struct GesturesTab: View {
 
             Picker("", selection: $fingerFilter) {
                 Text("All").tag(Int?.none)
+                Text("1").tag(Int?.some(1))
                 Text("3").tag(Int?.some(3))
                 Text("4").tag(Int?.some(4))
                 Text("5").tag(Int?.some(5))
@@ -252,7 +253,7 @@ struct RuleRow: View {
 
     private var subtitle: String {
         var parts: [String] = []
-        if rule.direction == .forceClick && rule.zone != .any {
+        if rule.direction.supportsZone(forFingers: rule.fingers) && rule.zone != .any {
             parts.append(rule.zone.rawValue)
         }
         if rule.direction.hasSpeed && rule.speed != .any {
@@ -370,6 +371,17 @@ struct RuleEditor: View {
         return "Plain 3-finger swipes left/right are reserved for App Switcher. Use a modifier key (e.g. Shift) here to assign a different action on the same swipe."
     }
 
+    private static func reconcileZone(on rule: inout GestureRule) {
+        if !rule.direction.supportsZone(forFingers: rule.fingers) {
+            rule.zone = .any
+        } else {
+            let zones = rule.direction.availableZones(forFingers: rule.fingers)
+            if !zones.contains(rule.zone), let fallback = zones.first {
+                rule.zone = fallback
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
 
@@ -476,22 +488,52 @@ struct RuleEditor: View {
                             }
                         }
                     } else {
-                        let availableDirections = GestureDirection.allCases.filter {
+                        let availableDirections = GestureDirection.supportedDirections(forFingers: rule.fingers).filter {
                             !store.isDirectionReservedByAppSwitcher(fingers: rule.fingers, direction: $0,
                                                                     modifierFilter: rule.modifierFilter)
                         }
 
-                        Picker("Fingers", selection: $rule.fingers) {
-                            ForEach(3...5, id: \.self) { f in Text("\(f)").tag(f) }
+                        Picker("Fingers", selection: Binding(
+                            get: { rule.fingers },
+                            set: { newFingers in
+                                var updated = rule
+                                updated.fingers = newFingers
+                                let validDirections = GestureDirection.supportedDirections(forFingers: newFingers).filter {
+                                    !store.isDirectionReservedByAppSwitcher(fingers: newFingers, direction: $0,
+                                                                            modifierFilter: updated.modifierFilter)
+                                }
+                                if !validDirections.contains(updated.direction), let fallback = validDirections.first {
+                                    updated.direction = fallback
+                                }
+                                Self.reconcileZone(on: &updated)
+                                if !(updated.direction == .swipeLeftRight || updated.direction == .swipeUpDown) {
+                                    updated.continuous = false
+                                }
+                                rule = updated
+                            }
+                        )) {
+                            if ![1, 3, 4, 5].contains(rule.fingers) {
+                                Text("\(rule.fingers) (unsupported)").tag(rule.fingers).disabled(true)
+                            }
+                            ForEach([1, 3, 4, 5], id: \.self) { f in Text("\(f)").tag(f) }
                         }
                         .pickerStyle(.segmented)
-                        .onChange(of: rule.fingers) { _ in
-                            if store.isDirectionReservedByAppSwitcher(fingers: rule.fingers, direction: rule.direction,
-                                                                      modifierFilter: rule.modifierFilter),
-                               let fallback = availableDirections.first { rule.direction = fallback }
-                        }
 
-                        Picker("Gesture", selection: $rule.direction) {
+                        Picker("Gesture", selection: Binding(
+                            get: { rule.direction },
+                            set: { newDirection in
+                                var updated = rule
+                                updated.direction = newDirection
+                                if !(newDirection == .swipeLeftRight || newDirection == .swipeUpDown) {
+                                    updated.continuous = false
+                                }
+                                Self.reconcileZone(on: &updated)
+                                rule = updated
+                            }
+                        )) {
+                            if !availableDirections.contains(rule.direction) {
+                                Text("\(rule.direction.rawValue) (unavailable)").tag(rule.direction).disabled(true)
+                            }
                             ForEach(availableDirections, id: \.self) { dir in
                                 Label(dir.rawValue, systemImage: dir.iconName).tag(dir)
                             }
@@ -499,10 +541,12 @@ struct RuleEditor: View {
                         .onChange(of: rule.modifierFilter) { _ in
                             if store.isDirectionReservedByAppSwitcher(fingers: rule.fingers, direction: rule.direction,
                                                                       modifierFilter: rule.modifierFilter),
-                               let fallback = availableDirections.first { rule.direction = fallback }
-                        }
-                        .onChange(of: rule.direction) { _ in
-                            if !supportsContinuousGestures { rule.continuous = false }
+                               let fallback = availableDirections.first {
+                                var updated = rule
+                                updated.direction = fallback
+                                Self.reconcileZone(on: &updated)
+                                rule = updated
+                            }
                         }
 
                         Picker("Modifier", selection: $rule.modifierFilter) {
@@ -520,10 +564,26 @@ struct RuleEditor: View {
                             .pickerStyle(.segmented)
                         }
 
-                        if rule.direction == .forceClick {
-                            Picker("Trackpad Zone", selection: $rule.zone) {
-                                ForEach(TrackpadZone.allCases, id: \.self) { z in
+                        if rule.direction.supportsZone(forFingers: rule.fingers) {
+                            let zones = rule.direction.availableZones(forFingers: rule.fingers)
+                            Picker(rule.fingers == 1 ? "Trackpad Corner" : "Trackpad Zone", selection: $rule.zone) {
+                                if !zones.contains(rule.zone) {
+                                    Text("Choose a corner").tag(rule.zone).disabled(true)
+                                }
+                                ForEach(zones, id: \.self) { z in
                                     Text(z.rawValue).tag(z)
+                                }
+                            }
+                            if rule.fingers == 1 {
+                                Text(rule.direction == .tap
+                                     ? "Lightly touch and lift in this corner. Native clicks still pass through. Adjust Gesture Zones in Tuning."
+                                     : "Rest one finger lightly in this corner. Adjust Tap & Hold Duration and Gesture Zones in Tuning.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if store.trackPoint.enabled && store.trackPoint.activationMode == .doubleTapHold && rule.direction == .tap {
+                                    Text("TrackPoint’s Double Tap & Hold reserves the first tap. Choose another TrackPoint activation mode to use this binding.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -1032,6 +1092,7 @@ extension GestureAction {
 extension GestureDirection {
     var iconName: String {
         switch self {
+        case .tap: return "hand.tap"
         case .click: return "hand.point.up.left"
         case .forceClick: return "hand.point.up.left.fill"
         case .tapHold: return "hand.tap.fill"
