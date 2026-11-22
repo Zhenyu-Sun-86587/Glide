@@ -33,7 +33,7 @@ enum Haptic {
         case .forceDetent:
             HapticEngine.shared.playForceDetent()
         case .pattern(let pattern):
-            HapticEngine.shared.play(pattern)
+            HapticEngine.shared.playDeviceBound(pattern)
         }
     }
 

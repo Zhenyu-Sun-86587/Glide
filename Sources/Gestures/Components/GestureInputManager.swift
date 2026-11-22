@@ -318,9 +318,17 @@ final class GestureInputManager {
                     // No app haptic here: a physical click already gives native
                     // down/up feedback — adding one reads as a triple "crunch".
                     let sample = eventUptime.flatMap { TouchTracker.discreteFrame(at: $0)?.frame }
+                    let downTime = eventUptime ?? receipt
                     DispatchQueue.main.async {
                         let engine = GestureEngine.shared
-                        if engine.allowsLegacyPress(for: sample) { engine.processClick(fingerCount: count) }
+                        if engine.allowsLegacyPress(for: sample) {
+                            engine.processClick(
+                                fingerCount: count,
+                                downUptime: downTime,
+                                sessionBridgeGeneration: sample?.bridgeGeneration,
+                                sessionStartUptime: sample?.sessionStartUptime
+                            )
+                        }
                     }
                 }
                 return Unmanaged.passUnretained(event)
@@ -438,7 +446,15 @@ final class GestureInputManager {
                 }
             }
             if event.type == .leftMouseUp {
-                DispatchQueue.main.async { self.engine?.flushPendingClick() }
+                let upTime = EventClock.uptime(for: event, received: receipt) ?? receipt
+                let sample = TouchTracker.discreteFrame(at: upTime)?.frame
+                DispatchQueue.main.async {
+                    self.engine?.flushPendingClick(
+                        at: upTime,
+                        sessionBridgeGeneration: sample?.bridgeGeneration,
+                        sessionStartUptime: sample?.sessionStartUptime
+                    )
+                }
             }
         }) { interactionMonitors.append(up) }
 

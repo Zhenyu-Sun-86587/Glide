@@ -38,6 +38,9 @@ final class GestureEngine {
     private var touchSessionMovement: Float = 0
     private var touchSessionSpreadDelta: Float = 0
     private var touchSessionHadDiscreteAction = false
+    /// Set when raw count drops below 3 mid-session. A monotonic staggered lift (3->2->0)
+    /// stays eligible as a brief 3-finger zoom tap; a rebound (3->2->3 without all-up) disqualifies it (M5).
+    private var touchSessionDroppedBelowThree = false
     private var lastThreeFingerTapEnd: TimeInterval = 0
     private var lastThreeFingerTapSessionKey: PhysicalSessionKey?
     private var isSystemZoomSession = false
@@ -51,12 +54,19 @@ final class GestureEngine {
     /// Max gap between tap release and the zoom drag's re-touch.
     private let doubleTapWindow: TimeInterval = 0.4
 
-    /// A normal click deferred until we know whether it's actually a force click.
-    /// Carries its originating `sessionKey` so an async release flush from session A
-    /// can never claim or cancel a newer session B.
-    private var pendingClick: (rule: GestureRule, fingers: Int, sessionKey: PhysicalSessionKey?)?
-    /// Safety net that flushes a pending click if a mouse-up event is ever missed.
-    private var pendingClickTimeout: DispatchWorkItem?
+    private struct PendingLegacyClick {
+        let cycleID: UInt64
+        let rule: GestureRule
+        let fingers: Int
+        let sessionKey: PhysicalSessionKey?
+        let downUptime: TimeInterval
+        var timeout: DispatchWorkItem?
+    }
+
+    /// Deferred normal clicks keyed by originating session & press-cycle identity so
+    /// an async release from session A can never overwrite, flush, or claim session B.
+    private var pendingClicks: [PendingLegacyClick] = []
+    private var nextLegacyClickCycleID: UInt64 = 0
     /// Upper bound before a deferred click is force-flushed as a normal click.
     private let pendingClickSafetyTimeout: TimeInterval = 0.7
 
@@ -151,7 +161,7 @@ final class GestureEngine {
         reciprocalToken = nil
         removeEscapeMonitors()
         lastFiredSwipe = nil
-        pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
+        clearAllPendingClicks()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -159,6 +169,7 @@ final class GestureEngine {
         touchSessionMovement = 0
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
+        touchSessionDroppedBelowThree = false
         lastThreeFingerTapEnd = 0
         lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
@@ -219,7 +230,7 @@ final class GestureEngine {
         phase = .idle
         reciprocalToken = nil
         lastFiredSwipe = nil
-        pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
+        clearAllPendingClicks()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -228,6 +239,7 @@ final class GestureEngine {
         touchSessionMovement = 0
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
+        touchSessionDroppedBelowThree = false
         lastThreeFingerTapEnd = 0
         lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
@@ -245,7 +257,7 @@ final class GestureEngine {
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
-        pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
+        clearAllPendingClicks()
         resetDiscreteInput()
         TouchTracker.resetGlobalMTState()
         phase = .idle
@@ -255,6 +267,7 @@ final class GestureEngine {
         touchSessionMovement = 0
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
+        touchSessionDroppedBelowThree = false
         lastThreeFingerTapEnd = 0
         lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
@@ -284,7 +297,7 @@ final class GestureEngine {
         reciprocalToken = nil
         removeEscapeMonitors()
         lastStepTime = 0
-        pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
+        clearAllPendingClicks()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -299,18 +312,30 @@ final class GestureEngine {
 
     // MARK: - Touch update
 
-    /// Called by `TouchTracker` if pathological queue saturation (>512 boundary packets)
-    /// forced dropping boundary history; cancels in-flight candidates so truncated history
-    /// can never fabricate a false gesture (H3).
-    func handleQueueOverflowResync() {
+    /// Called by `TouchTracker` when queue saturation (>512 packets) forced evicting
+    /// history. Always cancels un-committed candidates so dropped excursions cannot
+    /// fabricate false matches; when a boundary/terminal was evicted (`droppedBoundary`),
+    /// also finishes any displaced active owner (continuous swipe / App Switcher) cleanly (H3).
+    func handleQueueOverflowResync(droppedBoundary: Bool = false) {
         guard isRunning else { return }
         cancelHoldTimer()
         cancelDiscreteCandidate()
-        switch phase {
-        case .candidate, .lockedSwipe:
-            phase = .ignored
-        default:
-            break
+        if droppedBoundary {
+            finishIfNeeded()
+            discreteClaimedThreeFingerSession = nil
+            legacyClaimedThreeFingerSession = nil
+            holdDisqualifiedSession = nil
+            holdDisqualifiedFallback = false
+            touchSessionStart = nil
+            touchSessionDroppedBelowThree = false
+            isSystemZoomSession = false
+        } else {
+            switch phase {
+            case .candidate, .lockedSwipe:
+                phase = .ignored
+            default:
+                break
+            }
         }
         updateObservableState()
     }
@@ -371,6 +396,7 @@ final class GestureEngine {
                 touchSessionMovement = 0
                 touchSessionSpreadDelta = 0
                 touchSessionHadDiscreteAction = claimedByDiscrete
+                touchSessionDroppedBelowThree = false
                 // Re-touch right after a genuine prior-session 3-finger tap → system zoom drag.
                 // Never invent a zoom retouch within the same physical session (M5).
                 let isDifferentSession = (frameKey == nil || frameKey != lastThreeFingerTapSessionKey)
@@ -385,6 +411,10 @@ final class GestureEngine {
                     discreteRecognizer.cancelThreeFingerPinch(reason: "system zoom session")
                 }
             } else if let start = touchSessionStart {
+                if touchSessionDroppedBelowThree {
+                    // A 3 -> 2 -> 3 rebound without full lift is NOT a 3-finger tap (M5).
+                    touchSessionHadDiscreteAction = true
+                }
                 let dx = frame.cx - start.cx, dy = frame.cy - start.cy
                 touchSessionMovement = max(touchSessionMovement, (dx * dx + dy * dy).squareRoot())
                 touchSessionSpreadDelta = max(touchSessionSpreadDelta, abs(frame.spread - start.spread))
@@ -392,7 +422,7 @@ final class GestureEngine {
             }
         } else if let start = touchSessionStart {
             if frame.rawActiveCount == 0 {
-                // Genuine raw release — was it a brief motionless 3-finger tap?
+                // Genuine raw release (including brief staggered 3->2->0 lift) — was it a motionless 3-finger tap?
                 let motionless = touchSessionMovement < tapMaxMovement
                     && touchSessionSpreadDelta < tapMaxSpreadDelta
                     && !touchSessionHadDiscreteAction
@@ -405,11 +435,12 @@ final class GestureEngine {
                 touchSessionMovement = 0
                 touchSessionSpreadDelta = 0
                 touchSessionHadDiscreteAction = false
+                touchSessionDroppedBelowThree = false
                 isSystemZoomSession = false
             } else if frame.rawActiveCount < 3 {
-                // Physical contact count dropped below 3 without full lift — disqualify tap
-                // without inventing a zoom retouch.
-                touchSessionHadDiscreteAction = true
+                // Monotonic staggered lift (3->2->0) stays eligible until all-up;
+                // a rebound back to 3 without all-up will disqualify tap above (M5).
+                touchSessionDroppedBelowThree = true
             }
             // Note: if `frame.rawActiveCount >= 3` and only filtered `frame.count < 3`
             // (a finger crossed an edge margin), keep `touchSessionStart` intact so
@@ -1043,10 +1074,29 @@ final class GestureEngine {
         return discreteRecognizer.allowsLegacyPress(for: frame)
     }
 
-    func processClick(fingerCount n: Int) {
+    private func clearAllPendingClicks() {
+        for item in pendingClicks { item.timeout?.cancel() }
+        pendingClicks.removeAll()
+    }
+
+    func processClick(fingerCount n: Int,
+                      downUptime: TimeInterval? = nil,
+                      sessionBridgeGeneration: UInt64? = nil,
+                      sessionStartUptime: TimeInterval? = nil) {
         if case .switchingApps = phase { return }
-        guard discreteClaimedThreeFingerSession == nil,
-              legacyClaimedThreeFingerSession == nil else { return }
+        let resolvedKey: PhysicalSessionKey?
+        if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
+            resolvedKey = PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
+        } else {
+            resolvedKey = currentActiveSessionKey
+        }
+        if let key = resolvedKey {
+            guard discreteClaimedThreeFingerSession != key,
+                  legacyClaimedThreeFingerSession != key else { return }
+        } else {
+            guard discreteClaimedThreeFingerSession == nil,
+                  legacyClaimedThreeFingerSession == nil else { return }
+        }
         guard TouchTracker.areClickTouchesSimultaneous() else { return }
 
         let modifiers = captureModifiers()
@@ -1055,52 +1105,92 @@ final class GestureEngine {
         // A Force Touch trackpad emits this normal click (stage 1) *before* the deep
         // press (stage 2). If a force-click rule is also configured for this finger
         // count, we can't yet tell whether this is a normal or force click. Defer it
-        // and resolve on whichever happens first:
-        //   • mouse-up  → it was a normal click  (flushPendingClick)
-        //   • deep press → it was a force click  (processForceClick cancels this)
-        // With no force rule, fire instantly (no added latency).
+        // keyed by originating session & cycle identity so a late release from session A
+        // can never overwrite, flush, or claim a newer session B (Defect #2).
         let hasForceRule = GestureRuleResolver.bestRule(fingers: n, direction: .forceClick, modifiers: modifiers) != nil
-        // Haptic at the moment the click is recognized (mouse-down), even when the
-        // action itself is deferred until force-click resolution — feedback should
-        // track the gesture, not the outcome.
         if testActionObserver == nil { Haptic.forRule(rule) }
-        let sessionKey = currentActiveSessionKey
-        if n >= 3 {
+        if n >= 3 && (resolvedKey == nil || resolvedKey == currentActiveSessionKey) {
             touchSessionHadDiscreteAction = true
         }
         if hasForceRule {
-            pendingClickTimeout?.cancel()
-            pendingClick = (rule: rule, fingers: n, sessionKey: sessionKey)
-            armPendingClickSafetyTimeout()
+            nextLegacyClickCycleID &+= 1
+            let cycleID = nextLegacyClickCycleID
+            let pressTime = downUptime ?? ProcessInfo.processInfo.systemUptime
+            // Replace any stale pending entry belonging to the exact same session only;
+            // keep an earlier session's un-flushed entry intact so its late mouse-up matches it.
+            if let key = resolvedKey {
+                for existing in pendingClicks where existing.sessionKey == key {
+                    existing.timeout?.cancel()
+                }
+                pendingClicks.removeAll { $0.sessionKey == key }
+            }
+            if pendingClicks.count >= 4 {
+                pendingClicks.first?.timeout?.cancel()
+                pendingClicks.removeFirst()
+            }
+            let entry = PendingLegacyClick(
+                cycleID: cycleID,
+                rule: rule,
+                fingers: n,
+                sessionKey: resolvedKey,
+                downUptime: pressTime,
+                timeout: nil
+            )
+            pendingClicks.append(entry)
+            armPendingClickSafetyTimeout(forCycleID: cycleID)
         } else {
-            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: sessionKey)
+            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey)
         }
     }
 
-    /// Safety net for a missed mouse-up. While the left button is still physically
-    /// held, resolving now would fire a click mid-hold (the user may still be heading
-    /// for a force click) — so keep re-arming until the button is actually released.
-    private func armPendingClickSafetyTimeout() {
-        pendingClickTimeout?.cancel()
+    /// Safety net for a missed mouse-up, scoped strictly to `cycleID`.
+    private func armPendingClickSafetyTimeout(forCycleID cycleID: UInt64) {
+        guard let idx = pendingClicks.firstIndex(where: { $0.cycleID == cycleID }) else { return }
+        pendingClicks[idx].timeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingClick != nil else { return }
+            guard let self,
+                  self.pendingClicks.contains(where: { $0.cycleID == cycleID }) else { return }
             if NSEvent.pressedMouseButtons & 1 != 0 {
-                self.armPendingClickSafetyTimeout()
+                self.armPendingClickSafetyTimeout(forCycleID: cycleID)
             } else {
-                self.flushPendingClick()
+                self.flushPendingClick(cycleID: cycleID)
             }
         }
-        pendingClickTimeout = timeout
+        pendingClicks[idx].timeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingClickSafetyTimeout, execute: timeout)
     }
 
-    /// Called when a left mouse-up is observed. If a click is pending (no deep press
-    /// arrived before release), it was a normal click — fire it now.
-    func flushPendingClick() {
-        pendingClickTimeout?.cancel()
-        pendingClickTimeout = nil
-        guard let pc = pendingClick else { return }
-        pendingClick = nil
+    /// Resolves a deferred click on left mouse-up or cycle timeout.
+    /// Matches by `cycleID`, or by originating `sessionKey` / `upUptime >= downUptime`,
+    /// so a delayed release from session A can NEVER flush or claim session B (Defect #2).
+    func flushPendingClick(at upUptime: TimeInterval? = nil,
+                           sessionBridgeGeneration: UInt64? = nil,
+                           sessionStartUptime: TimeInterval? = nil,
+                           cycleID: UInt64? = nil) {
+        guard !pendingClicks.isEmpty else { return }
+        let matchedIndex: Int?
+        if let cycleID {
+            matchedIndex = pendingClicks.firstIndex(where: { $0.cycleID == cycleID })
+        } else if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
+            let upKey = PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
+            if let exact = pendingClicks.lastIndex(where: {
+                $0.sessionKey == upKey && (upUptime == nil || $0.downUptime <= upUptime!)
+            }) {
+                matchedIndex = exact
+            } else if let upUptime {
+                matchedIndex = pendingClicks.lastIndex(where: { $0.downUptime <= upUptime })
+            } else {
+                matchedIndex = nil
+            }
+        } else if let upUptime {
+            matchedIndex = pendingClicks.lastIndex(where: { $0.downUptime <= upUptime })
+        } else {
+            // Unkeyed legacy flush resolves FIFO (oldest pending press first).
+            matchedIndex = 0
+        }
+        guard let idx = matchedIndex else { return }
+        let pc = pendingClicks.remove(at: idx)
+        pc.timeout?.cancel()
         // Never allow a discrete claim from the SAME session to also fire Click,
         // and never let a late flush from session A claim or cancel a newer session B.
         if let key = pc.sessionKey, discreteClaimedThreeFingerSession == key { return }
@@ -1123,13 +1213,15 @@ final class GestureEngine {
                 fingers: n, cx: currentCentroidX, cy: currentCentroidY,
                 margin: Settings.shared.tuning.forceClickMargin, modifiers: modifiers) else { return }
 
-        // Matched — the deep press supersedes any pending normal click.
-        pendingClickTimeout?.cancel()
-        pendingClickTimeout = nil
-        pendingClick = nil
+        // Matched — supersede only the pending click belonging to this active session.
+        let activeKey = currentActiveSessionKey
+        for item in pendingClicks where (activeKey == nil || item.sessionKey == activeKey || item.sessionKey == nil) {
+            item.timeout?.cancel()
+        }
+        pendingClicks.removeAll { activeKey == nil || $0.sessionKey == activeKey || $0.sessionKey == nil }
 
         if testActionObserver == nil { Haptic.forRule(rule) }   // at the deep press itself
-        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: currentActiveSessionKey)
+        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: activeKey)
     }
 
     private func fireClickRule(_ rule: GestureRule, label: String, fingerCount n: Int, sessionKey: PhysicalSessionKey? = nil) {

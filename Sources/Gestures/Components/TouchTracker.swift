@@ -90,8 +90,12 @@ enum TouchTracker {
         /// True on session onset, terminal all-up, contact count changes, ID changes,
         /// or >3 excursions so queue overflow never silently erases ownership-critical boundaries (H3).
         let isSemanticBoundary: Bool
-        /// Set if extreme queue saturation forced truncating boundary history so main resyncs cleanly.
-        let requiresOverflowCancel: Bool
+        /// Set when any interior motion packet was evicted under saturation so un-committed
+        /// candidates are explicitly invalidated rather than deciding on missing history (H3).
+        let overflowTruncatedCandidate: Bool
+        /// Set when a boundary/terminal packet had to be evicted under extreme 512+ boundary
+        /// overload so an active continuous swipe / App Switcher owner finishes cleanly (H3).
+        let overflowDroppedBoundary: Bool
     }
 
     static let stateLock = NSLock()
@@ -133,7 +137,8 @@ enum TouchTracker {
             discrete: discrete,
             legacy: legacy,
             isSemanticBoundary: isBoundary,
-            requiresOverflowCancel: false
+            overflowTruncatedCandidate: false,
+            overflowDroppedBoundary: false
         )
         // When discrete gestures are inactive, preserve legacy backpressure coalescing
         // for consecutive 3+ finger non-terminal frames within the same physical session.
@@ -154,15 +159,29 @@ enum TouchTracker {
         } else {
             if pendingEnginePackets.count >= maxPendingEnginePackets {
                 // First prefer evicting an interior steady-state motion packet with no
-                // semantic boundary and no attached HID observations.
+                // semantic boundary and no attached HID observations, marking the next
+                // surviving packet so un-committed candidates reject cleanly instead of
+                // misclassifying missing motion history (e.g. a dropped 2F centroid excursion).
                 if let dropIndex = pendingEnginePackets.firstIndex(where: {
                     !$0.isSemanticBoundary && ($0.discrete?.hasPendingInputs != true)
                 }) {
                     pendingEnginePackets.remove(at: dropIndex)
+                    let markIndex = min(dropIndex, pendingEnginePackets.count - 1)
+                    if markIndex >= 0 {
+                        let target = pendingEnginePackets[markIndex]
+                        pendingEnginePackets[markIndex] = EngineFramePacket(
+                            generation: target.generation,
+                            discrete: target.discrete,
+                            legacy: target.legacy,
+                            isSemanticBoundary: target.isSemanticBoundary,
+                            overflowTruncatedCandidate: true,
+                            overflowDroppedBoundary: target.overflowDroppedBoundary
+                        )
+                    }
                 } else {
                     // Pathological saturation of 512+ boundary/input packets: enforce the
-                    // hard cap and inject a resync/cancel marker so truncated history can
-                    // never fabricate a false match (H3).
+                    // hard cap and flag boundary eviction so any displaced active owner
+                    // (e.g. continuous swipe or App Switcher) executes its release cleanly (H3).
                     pendingEnginePackets.removeFirst()
                     if let first = pendingEnginePackets.first {
                         pendingEnginePackets[0] = EngineFramePacket(
@@ -170,7 +189,8 @@ enum TouchTracker {
                             discrete: first.discrete,
                             legacy: first.legacy,
                             isSemanticBoundary: true,
-                            requiresOverflowCancel: true
+                            overflowTruncatedCandidate: true,
+                            overflowDroppedBoundary: true
                         )
                     }
                 }
@@ -199,8 +219,8 @@ enum TouchTracker {
 
             guard packet.generation == currentBridgeGeneration() else { continue }
             let engine = GestureEngine.shared
-            if packet.requiresOverflowCancel {
-                engine.handleQueueOverflowResync()
+            if packet.overflowTruncatedCandidate || packet.overflowDroppedBoundary {
+                engine.handleQueueOverflowResync(droppedBoundary: packet.overflowDroppedBoundary)
             }
             if let delivery = packet.discrete {
                 engine.onDiscreteTouchFrame(delivery.frame)
@@ -344,10 +364,15 @@ enum TouchTracker {
 
     static func finishDiscreteMotion(for frame: ContactFrameSnapshot) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard frame.bridgeGeneration == _bridgeGeneration,
-              discreteFrames.last?.frame.sessionStartUptime == frame.sessionStartUptime else { return }
-        finishedDiscreteSession = frame.sessionStartUptime
+        let matches = frame.bridgeGeneration == _bridgeGeneration
+            && discreteFrames.last?.frame.sessionStartUptime == frame.sessionStartUptime
+        if matches {
+            finishedDiscreteSession = frame.sessionStartUptime
+        }
+        stateLock.unlock()
+        if matches {
+            GLDTMarkDiscreteSessionFinished(frame.sessionStartUptime)
+        }
     }
 
     /// AppKit timestamps and these contact bounds use host uptime. Keep the

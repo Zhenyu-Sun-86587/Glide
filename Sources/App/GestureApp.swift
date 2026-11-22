@@ -2241,6 +2241,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(slowSpreadTriggered, "H4: hovering at 0.18315 before nudging to 0.18330 must NOT exhaust budget and must trigger 2F Spread")
 
+            // H4 Final #3a: Interrupted force crossing (baseline 400 -> 1x 621 -> 10x 619 -> 8x 620) must still forward 620 and trigger!
+            box.frames.removeAll()
+            inject(213.600, [pt(1, 0.45, 0.50, pressure: 200), pt(2, 0.55, 0.50, pressure: 200)]) // baseline 400
+            inject(213.624, [pt(1, 0.45, 0.50, pressure: 310.5), pt(2, 0.55, 0.50, pressure: 310.5)]) // 621 (1 sample)
+            for step in 2...11 {
+                inject(213.600 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 309.5), pt(2, 0.55, 0.50, pressure: 309.5)]) // 619 x 10
+            }
+            for step in 12...19 {
+                inject(213.600 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 310.0), pt(2, 0.55, 0.50, pressure: 310.0)]) // 620 x 8
+            }
+            inject(214.200, [])
+            let interrupted620 = box.frames.filter { $0.contacts.count == 2 && abs(($0.contacts[0].pressure + $0.contacts[1].pressure) - 620.0) < 0.1 }
+            check(interrupted620.count >= 2,
+                  "H4 #3a: interrupted force crossing 621->619x10->620x8 must forward >=2 samples at 620 (got \(interrupted620.count))")
+            var interruptedForceTriggered = false
+            for (idx, f) in box.frames.enumerated() {
+                if idx == 1 {
+                    _ = recH4.noteSecondaryDown(bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.01)
+                    _ = recH4.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.011)
+                }
+                if case .forceClick(fingers: 2, _, _, _) = recH4.ingest(frame: f).trigger {
+                    interruptedForceTriggered = true
+                }
+            }
+            check(interruptedForceTriggered, "H4 #3a: interrupted 621->619x10->620x8 must confirm and trigger 2F Force Click")
+
+            // H4 Final #3b: Asymmetric single-finger move (0.35/0.65 -> 0.27/0.65 x10) then symmetric settle (0.31/0.69 x8) must trigger 2F Spread!
+            box.frames.removeAll()
+            inject(214.400, [pt(1, 0.35, 0.50), pt(2, 0.65, 0.50)])
+            for step in 1...10 {
+                inject(214.400 + Double(step) * 0.024, [pt(1, 0.27, 0.50), pt(2, 0.65, 0.50)])
+            }
+            for step in 11...18 {
+                inject(214.400 + Double(step) * 0.024, [pt(1, 0.31, 0.50), pt(2, 0.69, 0.50)])
+            }
+            inject(214.950, [])
+            let symmetricSamples = box.frames.filter { $0.contacts.count == 2 && abs($0.contacts[0].x - 0.31) < 0.001 && abs($0.contacts[1].x - 0.69) < 0.001 }
+            check(symmetricSamples.count >= 3,
+                  "H4 #3b: symmetric settle 0.31/0.69 after asymmetric 0.27/0.65 must forward >=3 samples (got \(symmetricSamples.count))")
+            var asymThenSymTriggered = false
+            for f in box.frames {
+                if recH4.ingest(frame: f).trigger == .spread(fingers: 2) { asymThenSymTriggered = true }
+            }
+            check(asymThenSymTriggered, "H4 #3b: asymmetric-then-symmetric 2F Spread must trigger cleanly")
+
             // M6: Unmeasured built-in trackpad family (0x99 != 0x72) must report calibrated secondary force as false!
             GLDTTestDetach()
             check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x99, 150.0, 93.75), "Attach unmeasured built-in family")
@@ -2363,6 +2408,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(rec.ingest(frame: f2(13.66, start: 13.50, p0: 350, p1: 350)).trigger == nil,
                   "H5: stale rightDown from prior completed cycle must never pair with next press cycle")
             _ = rec.ingest(frame: up(13.70, start: 13.50))
+
+            // 4d) H5 Final #4 (Post-release Force Click regression): stage 1 (.unknown, 13.830) -> right-up (13.840) -> delayed rightDown (13.825) -> force 600, 650 MUST produce 0 actions!
+            _ = rec.ingest(frame: f2(13.80, start: 13.80, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.80, eventUptime: 13.830)
+            _ = rec.noteMouseUp(secondary: true, bridgeGeneration: 950, sessionStartUptime: 13.80, eventUptime: 13.840)
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.80, eventUptime: 13.825)
+            check(rec.ingest(frame: f2(13.85, start: 13.80, p0: 300, p1: 300)).trigger == nil,
+                  "H5 #4: post-release force sample 1 must never trigger")
+            check(rec.ingest(frame: f2(13.87, start: 13.80, p0: 325, p1: 325)).trigger == nil,
+                  "H5 #4: delayed rightDown after observed right-up must NEVER authorize post-release Force Click")
+            _ = rec.ingest(frame: up(13.90, start: 13.80))
 
             // 5) M6: External / unknown trackpad profile (secondaryForceProfileSupported = false) stays native-stage-only
             _ = rec.ingest(frame: f2(14.00, start: 14.00, p0: 80, p1: 80, builtInProfile: false))
@@ -2854,6 +2910,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             drainMain()
             check(actions.isEmpty, "M5: reserved system zoom session must block Glide 3F Spread")
 
+            // M5 Final #5: Genuine brief staggered 3->2->0 tap lift (~37ms) + retouch (~50ms) MUST still reserve system zoom!
+            setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true)
+            inject(322.000, [pt(56, 0.42, 0.50), pt(57, 0.50, 0.50), pt(58, 0.58, 0.50)])
+            drainMain()
+            inject(322.020, [pt(56, 0.42, 0.50), pt(57, 0.50, 0.50)]) // staggered 3 -> 2 lift
+            drainMain()
+            inject(322.037, []) // complete 2 -> 0 all-up
+            drainMain()
+            inject(322.087, [pt(59, 0.42, 0.50), pt(60, 0.50, 0.50), pt(61, 0.58, 0.50)])
+            drainMain()
+            check(engine.testIsSystemZoomSession,
+                  "M5 #5: brief monotonic staggered 3->2->0 lift followed by retouch must reserve system zoom")
+            inject(322.120, [])
+            drainMain()
+            // Rebound 3->2->3->0 without lifting all fingers must NOT reserve system zoom!
+            setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true)
+            inject(323.000, [pt(62, 0.42, 0.50), pt(63, 0.50, 0.50), pt(64, 0.58, 0.50)])
+            drainMain()
+            inject(323.015, [pt(62, 0.42, 0.50), pt(63, 0.50, 0.50)]) // drop to 2
+            drainMain()
+            inject(323.030, [pt(62, 0.42, 0.50), pt(63, 0.50, 0.50), pt(65, 0.58, 0.50)]) // rebound to 3
+            drainMain()
+            inject(323.045, [])
+            drainMain()
+            inject(323.090, [pt(66, 0.42, 0.50), pt(67, 0.50, 0.50), pt(68, 0.58, 0.50)])
+            drainMain()
+            check(!engine.testIsSystemZoomSession,
+                  "M5 #5: 3->2->3 rebound without full lift must NOT reserve system zoom")
+            inject(323.120, [])
+            drainMain()
+
             // M1: App-filtered & modifier-filtered 3F Pinch in App B must NOT consume/block 3F Swipe in App A!
             let appBPinch = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop,
                                         appFilter: "com.example.AppB", modifierFilter: .commandHeld)
@@ -2982,7 +3069,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(actions.count == 2 && actions[1].rule.direction == .spread,
                   "Defect #2: Session B's 3F Spread must still succeed after Session A's late Click flush")
 
-            // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary and keep queue bounded <= 512!
+            // Defect #2b: Session A pending Click + Session B ALSO pending Click -> A's late release flushes ONLY A, then B's Force Click succeeds!
+            setupEngine(rules: [click3, force3, spread3], edgeMarginEnabled: false)
+            inject(346.000, [pt(96, 0.42, 0.50), pt(97, 0.50, 0.50), pt(98, 0.58, 0.50)])
+            drainMain()
+            engine.processClick(fingerCount: 3, downUptime: 346.010)
+            inject(346.040, [])
+            drainMain()
+            // Session B lands AND also presses down (queues its own pending Click!) before A's mouse-up arrives
+            inject(346.100, [pt(99, 0.42, 0.50), pt(100, 0.50, 0.50), pt(101, 0.58, 0.50)])
+            drainMain()
+            engine.processClick(fingerCount: 3, downUptime: 346.120)
+            // Session A's late mouse-up (timestamped 346.050 < B's down 346.120) arrives!
+            engine.flushPendingClick(at: 346.050)
+            check(actions.count == 1 && actions[0].rule.direction == .click,
+                  "Defect #2b: Session A's late release must fire A's Click")
+            check(!engine.testHasLegacyThreeFingerClaim,
+                  "Defect #2b: Session A's late release must NOT claim Session B or flush B's Click")
+            // Session B escalates to Force Click -> MUST fire Force Click!
+            engine.processForceClick(fingerCount: 3)
+            check(actions.count == 2 && actions[1].rule.direction == .forceClick,
+                  "Defect #2b: Session B's Force Click must succeed after A's late Click flush (got \(actions.map(\.rule.direction.rawValue)))")
+            inject(346.200, [])
+            drainMain()
+
+            // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary AND reject truncated 2F excursion AND never strand continuous swipe!
             setupEngine(rules: [spread3], edgeMarginEnabled: false)
             inject(350.000, [pt(100, 0.42, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58, 0.50)])
             // Queue 260 steady interior frames, then a brief disqualifying 4-finger excursion, then 270 more frames + spread!
@@ -3010,7 +3121,55 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(actions.isEmpty,
                   "Defect #6: >512 packet overflow must preserve disqualifying 3->4->3 excursion boundary (got \(actions.count))")
 
-            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7 + Re-verify #1-#10) passed.")
+            // Defect #6b: 2F overflow with an interior centroid excursion (> 0.09) must NOT turn a rejected 2F gesture into a false 2F Spread!
+            let spread2RuleTest = GestureRule(fingers: 2, direction: .spread, action: .maximizeWindow)
+            setupEngine(rules: [spread2RuleTest], edgeMarginEnabled: false)
+            inject(365.000, [pt(110, 0.45, 0.50), pt(111, 0.55, 0.50)])
+            // Interior centroid excursion (+0.15 > 0.09) followed by 520 interior frames + symmetric spread!
+            inject(365.010, [pt(110, 0.60, 0.50), pt(111, 0.70, 0.50)])
+            for step in 1...520 {
+                let jitter: Float = (step % 2 == 0) ? 0.002 : -0.002
+                inject(365.020 + Double(step) * 0.01, [pt(110, 0.45 + jitter, 0.50), pt(111, 0.55 - jitter, 0.50)])
+            }
+            inject(371.000, [pt(110, 0.30, 0.50), pt(111, 0.70, 0.50)])
+            inject(371.015, [pt(110, 0.28, 0.50), pt(111, 0.72, 0.50)])
+            inject(371.030, [pt(110, 0.26, 0.50), pt(111, 0.74, 0.50)])
+            inject(371.060, [])
+            drainMain()
+            check(actions.isEmpty,
+                  "Defect #6b: >512 packet eviction of 2F centroid excursion must reject candidate and emit 0 false Spreads (got \(actions.count))")
+
+            // Defect #6c: Active Continuous Swipe whose terminal [] is displaced by 512 4-finger boundary packets MUST still run continuousEndAction and NOT strand!
+            setupEngine(rules: [contRule, spread3], edgeMarginEnabled: false, continuousDebounce: 0)
+            var overflowContUpdates: [GestureAction] = []
+            engine.testContinuousActionObserver = { action in overflowContUpdates.append(action) }
+            for step in 0...8 {
+                let y = Float(0.20) + Float(step) * 0.03
+                inject(375.000 + Double(step) * 0.025, [
+                    pt(120, 0.40, y, vx: 0, vy: 1.0),
+                    pt(121, 0.50, y, vx: 0, vy: 1.0),
+                    pt(122, 0.60, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            check(engine.currentPhaseName == "Continuous", "Defect #6c: setup must enter Continuous phase")
+            // Queue A's terminal [], then saturate with 520 4-finger boundary packets from B before draining!
+            inject(375.500, [])
+            for step in 1...520 {
+                let jitter: Float = (step % 2 == 0) ? 0.003 : -0.003
+                inject(375.600 + Double(step) * 0.02, [
+                    pt(130, 0.30 + jitter, 0.50), pt(131, 0.40, 0.50), pt(132, 0.50, 0.50), pt(133, 0.60, 0.50),
+                ])
+            }
+            drainMain()
+            check(engine.currentPhaseName != "Continuous",
+                  "Defect #6c: boundary overflow must finish displaced Continuous owner cleanly (got \(engine.currentPhaseName))")
+            check(overflowContUpdates.last == .spotlight,
+                  "Defect #6c: boundary overflow must still execute displaced continuousEndAction (got \(overflowContUpdates.map(\.rawValue)))")
+            inject(390.000, [])
+            drainMain()
+
+            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7 + Re-verify #1-#10 + Final) passed.")
         }
     }
 

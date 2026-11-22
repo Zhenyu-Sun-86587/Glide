@@ -55,6 +55,11 @@ void GLDTStop(void);
 /// they are enabled. Clamped to 1...32; safe to call from any thread.
 void GLDTSetMinimumContactCount(int32_t count, bool discrete);
 
+/// Notifies the bridge that Swift's discrete recognizer has finished (committed or
+/// rejected) the physical session anchored at `session_start_uptime`, allowing
+/// stationary confirmation forwarding to return to idle immediately.
+void GLDTMarkDiscreteSessionFinished(double session_start_uptime);
+
 /// Physical size of the sensor surface in millimetres, or false when the device or
 /// the symbol is unavailable.
 ///

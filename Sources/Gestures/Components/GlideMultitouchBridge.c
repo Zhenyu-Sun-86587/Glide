@@ -96,12 +96,13 @@ static int32_t last_forwarded_identifiers[32];
 static float last_forwarded_x[32];
 static float last_forwarded_y[32];
 static float last_forwarded_force_sum = 0;
-static float force_elevated_peak = 0.0f;
+static double force_elevated_start_timestamp = 0.0;
 static float pinch_initial_radius = 0.0f;
 static float last_forwarded_pinch_radius = 0.0f;
 static bool last_radial_qualified = false;
 static int32_t pinch_confirm_forwarded = 0;
 static int32_t force_confirm_forwarded = 0;
+static double finished_discrete_session_uptime = 0.0;
 static GLDTStatus last_start_status = GLDTStatusStartFailed;
 // Three contacts is the legacy gesture floor. Low-finger bindings, TrackPoint,
 // Edge Controls and Surface Feel can request a lower floor.
@@ -250,7 +251,7 @@ static void reset_forwarding_state_locked(void) {
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;
     last_forwarded_force_sum = 0.0f;
-    force_elevated_peak = 0.0f;
+    force_elevated_start_timestamp = 0.0;
     pinch_initial_radius = 0.0f;
     last_forwarded_pinch_radius = 0.0f;
     last_radial_qualified = false;
@@ -263,6 +264,7 @@ static void reset_session_state_locked(void) {
     session_start_uptime = 0;
     session_start_timestamp = 0;
     last_all_up_uptime = 0;
+    finished_discrete_session_uptime = 0.0;
     landing_id_count = 0;
     landing_peak_count = 0;
     landing_valid = false;
@@ -389,7 +391,7 @@ static int contact_frame_callback(
             pinch_initial_radius = current_radius;
             last_forwarded_pinch_radius = current_radius;
             last_radial_qualified = false;
-            force_elevated_peak = 0.0f;
+            force_elevated_start_timestamp = 0.0;
             pinch_confirm_forwarded = 0;
             force_confirm_forwarded = 0;
         }
@@ -407,39 +409,45 @@ static int contact_frame_callback(
         );
         forwarding_gesture = true;
 
+        bool session_finished = (start_uptime > 0.0 && finished_discrete_session_uptime == start_uptime);
+
         // Forward rising force AND a bounded stream of real stationary sensor ticks
-        // near/above the secondary Force Click threshold. Comparing against `force_elevated_peak`
-        // guarantees any new high (even +1 unit from 619->620 at a 400 baseline) resets the
-        // confirmation budget and never starves Swift, while oscillation or long stationary holds
-        // stay silent after `max_confirm_frames` (H4).
+        // near/above the secondary Force Click threshold. Comparing against the last
+        // forwarded force (`active_force_sum >= last_forwarded_force_sum + 0.5f`) inside
+        // the bounded 1.6s squeeze window handles both direct and interrupted crossings
+        // (e.g. 621 -> 619x10 -> 620x8) without starving Swift, while staying silent once
+        // confirmed/finished or past the press deadline (H4).
         int32_t max_confirm_frames = sparse ? 6 : 4;
         bool force_changed = false;
-        bool force_new_high = false;
+        bool force_rose = false;
         bool force_confirm = false;
-        if (discrete_enabled && active_count == 2 && calibrated_secondary_force) {
+        if (discrete_enabled && !session_finished && active_count == 2 && calibrated_secondary_force) {
             bool force_elevated = active_force_sum >= 450.0f;
             if (!force_elevated) {
                 force_confirm_forwarded = 0;
-                force_elevated_peak = 0.0f;
-            } else if (force_elevated_peak > 0.0f && active_force_sum <= force_elevated_peak - 30.0f) {
-                // Force relaxed significantly within the elevated band; re-arm peak tracking.
-                force_elevated_peak = active_force_sum;
-                force_confirm_forwarded = 0;
+                force_elevated_start_timestamp = 0.0;
+            } else if (force_elevated_start_timestamp <= 0.0) {
+                force_elevated_start_timestamp = timestamp;
             }
+            bool within_press_window = force_elevated
+                && isfinite(timestamp)
+                && timestamp >= force_elevated_start_timestamp
+                && (timestamp - force_elevated_start_timestamp) <= 1.6;
             force_changed =
                 (active_force_sum >= 80.0f || last_forwarded_force_sum >= 80.0f) &&
                 fabsf(active_force_sum - last_forwarded_force_sum) >= 15.0f;
-            force_new_high = force_elevated && (active_force_sum > force_elevated_peak);
-            force_confirm = force_elevated && (force_confirm_forwarded < max_confirm_frames);
+            force_rose = within_press_window && (active_force_sum >= last_forwarded_force_sum + 0.5f);
+            force_confirm = within_press_window && (force_confirm_forwarded < max_confirm_frames);
         }
 
         // Match Swift's exact radial trigger predicate (`abs(log(r/r0)) >= 0.20` AND
-        // `abs(r - r0) >= 0.018`) so hovering just below threshold (e.g. 0.18315 on r0=0.15)
-        // never burns the confirmation budget before crossing to 0.18330 (H4).
+        // `abs(r - r0) >= 0.018`) AND re-arm confirmation on any meaningful contact motion
+        // (`moved`), so both hovering below threshold (`0.18315 -> 0.18330`) and re-centering
+        // after an asymmetric move (`0.27/0.65 -> 0.31/0.69`) receive full confirmation ticks (H4).
         bool radial_qualifies = false;
         bool radial_entered = false;
         bool radial_confirm = false;
-        if (discrete_enabled && (active_count == 2 || active_count == 3) && pinch_initial_radius >= 0.015f) {
+        if (discrete_enabled && !session_finished && (active_count == 2 || active_count == 3) && pinch_initial_radius >= 0.015f) {
             float radial_delta = fabsf(current_radius - pinch_initial_radius);
             if (current_radius > 0.0005f) {
                 float log_scale = fabsf(logf(current_radius / pinch_initial_radius));
@@ -455,28 +463,22 @@ static int contact_frame_callback(
         }
 
         should_forward = boundary || (interval_elapsed && (
-            moved || force_changed || force_new_high || force_confirm || radial_entered || radial_confirm
+            moved || force_changed || force_rose || force_confirm || radial_entered || radial_confirm
         ));
         if (should_forward) {
             if (!boundary) {
-                if (moved || force_changed || force_new_high) {
+                if (moved || force_changed || force_rose) {
                     force_confirm_forwarded = 0;
                 } else if (force_confirm) {
                     force_confirm_forwarded++;
                 }
-                if (radial_entered) {
+                if (radial_entered || moved) {
                     pinch_confirm_forwarded = 0;
-                } else if (radial_qualifies) {
-                    if (!moved && radial_confirm) {
-                        pinch_confirm_forwarded++;
-                    }
-                } else {
+                } else if (radial_qualifies && radial_confirm) {
+                    pinch_confirm_forwarded++;
+                } else if (!radial_qualifies) {
                     pinch_confirm_forwarded = 0;
                 }
-            }
-            if (active_count == 2 && calibrated_secondary_force && active_force_sum >= 450.0f &&
-                active_force_sum > force_elevated_peak) {
-                force_elevated_peak = active_force_sum;
             }
             last_radial_qualified = radial_qualifies;
             last_forwarded_timestamp = timestamp;
@@ -496,8 +498,9 @@ static int contact_frame_callback(
     if (active_count == 0) {
         should_forward = should_forward || (discrete_enabled && discrete_session_open);
         discrete_session_open = false;
+        finished_discrete_session_uptime = 0.0;
         last_forwarded_force_sum = 0.0f;
-        force_elevated_peak = 0.0f;
+        force_elevated_start_timestamp = 0.0;
         pinch_initial_radius = 0.0f;
         last_forwarded_pinch_radius = 0.0f;
         last_radial_qualified = false;
@@ -590,8 +593,17 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
         last_forwarded_timestamp = 0;
         last_forwarded_active_count = 0;
         last_forwarded_force_sum = 0.0f;
+        force_elevated_start_timestamp = 0.0;
         pinch_confirm_forwarded = 0;
         force_confirm_forwarded = 0;
+    }
+    pthread_mutex_unlock(&state_lock);
+}
+
+void GLDTMarkDiscreteSessionFinished(double session_start_uptime_val) {
+    pthread_mutex_lock(&state_lock);
+    if (session_start_uptime > 0.0 && session_start_uptime == session_start_uptime_val) {
+        finished_discrete_session_uptime = session_start_uptime_val;
     }
     pthread_mutex_unlock(&state_lock);
 }

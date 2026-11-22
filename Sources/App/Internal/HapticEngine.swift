@@ -268,18 +268,48 @@ final class HapticEngine {
     /// could not be bound cleanly (L2).
     func playForceDetent() {
         guard Settings.shared.hapticFeedbackEnabled else { return }
+        let ok = pulseDeviceBound(.strong)
+        AppLogger.diagnostic("[Haptic] Synthetic force detent (ok=\(ok))")
+    }
+
+    /// Plays a multi-step pattern strictly bound to the originating input trackpad's
+    /// actuator. If the binding is absent or disappears before a delayed step fires,
+    /// that step is skipped rather than falling back to another pad or untargeted performer (L2).
+    func playDeviceBound(_ pattern: HapticPattern) {
+        guard Settings.shared.hapticFeedbackEnabled, pattern != .none else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.playDeviceBound(pattern) }
+            return
+        }
         pulseLock.lock()
-        let bound = actuator != nil && hasStrictActuatorBinding
-        let boundActuator = actuator
-        let actuate = fnActuate
+        let boundDeviceID = hasStrictActuatorBinding ? actuatorDeviceID : 0
+        pulseLock.unlock()
+        guard boundDeviceID != 0 else { return }
+        for step in pattern.steps {
+            if step.ms == 0 {
+                _ = pulseDeviceBound(step.strength, expectedDeviceID: boundDeviceID)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(step.ms)) { [weak self] in
+                    _ = self?.pulseDeviceBound(step.strength, expectedDeviceID: boundDeviceID)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func pulseDeviceBound(_ strength: HapticStrength, expectedDeviceID: UInt64 = 0) -> Bool {
+        pulseLock.lock()
         let ok: Bool
-        if bound, let boundActuator, let actuate {
-            ok = actuate(boundActuator, HapticStrength.strong.actuationID, 0, 0, 0) == KERN_SUCCESS
+        if hasStrictActuatorBinding,
+           let actuator,
+           let actuate = fnActuate,
+           (expectedDeviceID == 0 || actuatorDeviceID == expectedDeviceID) {
+            ok = actuate(actuator, strength.actuationID, 0, 0, 0) == KERN_SUCCESS
         } else {
             ok = false
         }
         pulseLock.unlock()
-        AppLogger.diagnostic("[Haptic] Synthetic force detent (bound=\(bound), ok=\(ok))")
+        return ok
     }
 
     func play(_ pattern: HapticPattern) {

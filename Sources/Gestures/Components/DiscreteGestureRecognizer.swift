@@ -372,6 +372,7 @@ final class DiscreteGestureRecognizer {
         var prePressForce: Float
         var latestPairForce: Float
         var secondaryDownUptime: TimeInterval?
+        var lastSecondaryUpUptime: TimeInterval
         var lastCompletedCycleReleaseUptime: TimeInterval
         var everPhysicalPress: Bool
         var requiresStage1ForNextForce: Bool
@@ -1253,8 +1254,9 @@ final class DiscreteGestureRecognizer {
               eventUptime >= sessionStartUptime else { return .init() }
         if externalOwnerActive { return cancelCandidate() }
         guard case .twoFingerForceCandidate(var session) = phase else { return .init() }
+        let releaseFloor = max(session.lastCompletedCycleReleaseUptime, session.lastSecondaryUpUptime)
         guard eventUptime >= session.pairStartUptime,
-              eventUptime > session.lastCompletedCycleReleaseUptime else { return .init() }
+              eventUptime > releaseFloor else { return .init() }
         switch session.pressState {
         case .pressed(let cycleID, let pressedAt, behavior: .unknown, secondaryConfirmed: false, var baseline, let peak, let highFrames):
             // Allow late-delivered rightDown whose acquisition timestamp slightly precedes
@@ -1545,11 +1547,22 @@ final class DiscreteGestureRecognizer {
             case .ready:
                 if secondary == true {
                     session.secondaryDownUptime = nil
+                    session.lastSecondaryUpUptime = max(session.lastSecondaryUpUptime, uptime)
                     phase = .twoFingerForceCandidate(session)
                 }
                 return result
             case .pressed(_, _, let pressBehavior, let secondaryConfirmed, let baseline, let peak, _):
-                if let secondary, secondary != (pressBehavior == .unknown && secondaryConfirmed) { return result }
+                if let secondary {
+                    if pressBehavior == .unknown {
+                        // A secondary right-up ALWAYS closes an `.unknown` press cycle — even if
+                        // the delayed `rightDown` has not yet arrived — so a late `rightDown`
+                        // can never authorize a Force Click after release (H5).
+                        guard secondary == true else { return result }
+                    } else {
+                        // Confirmed primary press ignores unrelated external-mouse right-up.
+                        guard secondary == false else { return result }
+                    }
+                }
                 if pressBehavior == .unknown {
                     AppLogger.diagnostic(String(
                         format: "[Discrete] 2F secondary cycle release confirmed=%@ baseline=%.1f peak=%.1f",
@@ -1558,9 +1571,16 @@ final class DiscreteGestureRecognizer {
                 }
                 lastInputUptime = uptime
                 result.cancelPressTimeout = true
+                if secondary == true {
+                    session.lastSecondaryUpUptime = max(session.lastSecondaryUpUptime, uptime)
+                }
                 rearmTwoFinger(&session, releasedAt: uptime)
                 phase = .twoFingerForceCandidate(session)
             case .deepAwaitingRelease:
+                if secondary == true {
+                    session.lastSecondaryUpUptime = max(session.lastSecondaryUpUptime, uptime)
+                    phase = .twoFingerForceCandidate(session)
+                }
                 guard isStage0 else { return result }
                 lastInputUptime = uptime
                 rearmTwoFinger(&session, releasedAt: uptime)
@@ -1617,6 +1637,10 @@ final class DiscreteGestureRecognizer {
         let zone = matchedTwoFingerForceZone(cx: cx, cy: cy)
         result.claimsPhysicalPress = zone != nil
         if let zone {
+            AppLogger.diagnostic(String(
+                format: "[Discrete] 2F native stage 2 onset pairForce=%.1f prePressForce=%.1f zone=%@",
+                session.latestPairForce, session.prePressForce, zone.rawValue
+            ))
             result.trigger = .forceClick(fingers: 2, zone: zone, cx: cx, cy: cy)
             result.forceSource = .nativeStage2
         } else {
@@ -1819,6 +1843,7 @@ final class DiscreteGestureRecognizer {
             prePressForce: initialForce,
             latestPairForce: initialForce,
             secondaryDownUptime: nil,
+            lastSecondaryUpUptime: -.infinity,
             lastCompletedCycleReleaseUptime: -.infinity,
             everPhysicalPress: false,
             requiresStage1ForNextForce: false,
