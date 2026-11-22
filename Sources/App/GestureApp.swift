@@ -2039,7 +2039,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // H1 across floors 1, 2, and 3:
             for floor: Int32 in [1, 2, 3] {
                 box.generation += 1
-                check(GLDTTestAttach(captureCallback, rawBox, true, true, 142.67, 85.09), "GLDTTestAttach must succeed")
+                check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x72, 142.67, 85.09), "GLDTTestAttach must succeed")
                 GLDTSetMinimumContactCount(floor, true)
 
                 var cfg = DiscreteGestureConfiguration()
@@ -2137,9 +2137,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 GLDTTestDetach()
             }
 
-            // H4: Stationary confirmation plateaus (2F Spread, 3F Pinch, 2F Force plateau & small <15 force crossing)
+            // H4: Stationary confirmation plateaus (2F Spread, 3F Pinch, 2F Force plateau & slow threshold crossings)
             box.generation += 1
-            check(GLDTTestAttach(captureCallback, rawBox, true, true, 150.0, 93.75), "GLDTTestAttach for H4")
+            check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x72, 150.0, 93.75), "GLDTTestAttach for H4")
             GLDTSetMinimumContactCount(2, true)
             box.frames.removeAll()
             // 2F Spread baseline + 12 identical stationary spread samples 24ms apart
@@ -2200,6 +2200,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             check(smallCrossingTriggered, "H4: small <15-unit force crossing across 550 must be forwarded and trigger Force Click")
+
+            // H4 Defect #3a: Elevated baseline 400 (Swift threshold = 620): 10 ticks at 619 then 8 ticks at 620 must still forward & trigger!
+            box.frames.removeAll()
+            inject(211.000, [pt(1, 0.45, 0.50, pressure: 200), pt(2, 0.55, 0.50, pressure: 200)]) // baseline 400
+            for step in 1...10 {
+                inject(211.000 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 309.5), pt(2, 0.55, 0.50, pressure: 309.5)]) // 619
+            }
+            for step in 11...18 {
+                inject(211.000 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 310.0), pt(2, 0.55, 0.50, pressure: 310.0)]) // 620
+            }
+            inject(211.500, [])
+            let delivered620 = box.frames.filter { $0.contacts.count == 2 && ($0.contacts[0].pressure + $0.contacts[1].pressure) >= 620 }
+            check(delivered620.count >= 2, "H4: 619->620 crossing after 10 ticks at 619 must forward >=2 ticks at 620 (got \(delivered620.count))")
+            var triggered620 = false
+            for (idx, f) in box.frames.enumerated() {
+                if idx == 1 {
+                    _ = recH4.noteSecondaryDown(bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.01)
+                    _ = recH4.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.011)
+                }
+                if case .forceClick(fingers: 2, _, _, _) = recH4.ingest(frame: f).trigger {
+                    triggered620 = true
+                }
+            }
+            check(triggered620, "H4: baseline-400 crossing 619->620 must trigger 2F Force Click")
+
+            // H4 Defect #3b: 2F Spread r0 = 0.15000 (log threshold ~0.18321): 10 ticks at 0.18315 then 8 ticks at 0.18330 must forward & trigger!
+            box.frames.removeAll()
+            inject(213.000, [pt(1, 0.35000, 0.50), pt(2, 0.65000, 0.50)]) // r0 = 0.15000
+            for step in 1...10 {
+                inject(213.000 + Double(step) * 0.024, [pt(1, 0.50 - 0.18315, 0.50), pt(2, 0.50 + 0.18315, 0.50)])
+            }
+            for step in 11...18 {
+                inject(213.000 + Double(step) * 0.024, [pt(1, 0.50 - 0.18330, 0.50), pt(2, 0.50 + 0.18330, 0.50)])
+            }
+            inject(213.500, [])
+            var slowSpreadTriggered = false
+            for f in box.frames {
+                if recH4.ingest(frame: f).trigger == .spread(fingers: 2) { slowSpreadTriggered = true }
+            }
+            check(slowSpreadTriggered, "H4: hovering at 0.18315 before nudging to 0.18330 must NOT exhaust budget and must trigger 2F Spread")
+
+            // M6: Unmeasured built-in trackpad family (0x99 != 0x72) must report calibrated secondary force as false!
+            GLDTTestDetach()
+            check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x99, 150.0, 93.75), "Attach unmeasured built-in family")
+            check(!GLDTDeviceSupportsCalibratedSecondaryForce(),
+                  "M6: unmeasured built-in Force Touch family must stay native-stage-only")
+            GLDTTestDetach()
+            check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x72, 150.0, 93.75), "Re-attach calibrated family 0x72")
+            check(GLDTDeviceSupportsCalibratedSecondaryForce(),
+                  "M6: measured built-in family 0x72 must enable calibrated secondary force")
 
             // Stationary 3F Pinch plateau at floor 3
             GLDTSetMinimumContactCount(3, true)
@@ -2280,12 +2330,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // 4) Legitimate Order B: stage 1 (.unknown) BEFORE rightDown (within 80ms) -> fires .hardwareForceThreshold
             _ = rec.ingest(frame: f2(13.00, start: 13.00, p0: 80, p1: 80))
             _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.00, eventUptime: 13.020)
-            _ = rec.noteSecondaryDown(bridgeGeneration: 950, sessionStartUptime: 13.00, eventUptime: 13.025)
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.00, eventUptime: 13.025)
             _ = rec.ingest(frame: f2(13.04, start: 13.00, p0: 300, p1: 300))
             let orderB = rec.ingest(frame: f2(13.06, start: 13.00, p0: 330, p1: 330))
             check(orderB.trigger != nil && orderB.forceSource == .hardwareForceThreshold,
                   "H5: legitimate stage 1 (.unknown) followed by rightDown within 80ms must fire hardware force click")
             _ = rec.ingest(frame: up(13.10, start: 13.00))
+
+            // 4b) H5 Defect #4a: External mouse rightDown (associatedPressure == false) within 80ms of .unknown stage 1 stays native-only!
+            _ = rec.ingest(frame: f2(13.20, start: 13.20, p0: 80, p1: 80))
+            _ = rec.noteSecondaryDown(associatedPressure: false, bridgeGeneration: 950, sessionStartUptime: 13.20, eventUptime: 13.215)
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.20, eventUptime: 13.220)
+            _ = rec.ingest(frame: f2(13.24, start: 13.20, p0: 320, p1: 320))
+            check(rec.ingest(frame: f2(13.26, start: 13.20, p0: 350, p1: 350)).trigger == nil,
+                  "H5: external mouse rightDown (associatedPressure=false) must NEVER confirm secondary trackpad force")
+            _ = rec.ingest(frame: up(13.30, start: 13.20))
+
+            // 4c) H5 Defect #4b: Out-of-order late-delivered trackpad rightDown (t=13.525) AFTER stage 1 (.unknown, t=13.530) MUST pair!
+            _ = rec.ingest(frame: f2(13.50, start: 13.50, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.50, eventUptime: 13.530)
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.50, eventUptime: 13.525)
+            _ = rec.ingest(frame: f2(13.55, start: 13.50, p0: 300, p1: 300))
+            let reorderedSec = rec.ingest(frame: f2(13.57, start: 13.50, p0: 330, p1: 330))
+            check(reorderedSec.trigger != nil && reorderedSec.forceSource == .hardwareForceThreshold,
+                  "H5: late-delivered rightDown (9.025) after stage 1 (.unknown, 9.030) must pair cleanly")
+            // Stage 0 release at 13.60 -> Cycle 2 stage 1 at 13.62 -> stale Cycle 1 rightDown (13.59 <= 13.60) must NOT pair!
+            _ = rec.notePressure(stage: 0, bridgeGeneration: 950, sessionStartUptime: 13.50, eventUptime: 13.60)
+            _ = rec.ingest(frame: f2(13.61, start: 13.50, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.50, eventUptime: 13.62)
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.50, eventUptime: 13.59)
+            _ = rec.ingest(frame: f2(13.64, start: 13.50, p0: 320, p1: 320))
+            check(rec.ingest(frame: f2(13.66, start: 13.50, p0: 350, p1: 350)).trigger == nil,
+                  "H5: stale rightDown from prior completed cycle must never pair with next press cycle")
+            _ = rec.ingest(frame: up(13.70, start: 13.50))
 
             // 5) M6: External / unknown trackpad profile (secondaryForceProfileSupported = false) stays native-stage-only
             _ = rec.ingest(frame: f2(14.00, start: 14.00, p0: 80, p1: 80, builtInProfile: false))
@@ -2333,7 +2410,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 capabilities: DiscreteGestureCapabilities(twoFingerPinch: true, twoFingerSpread: true, threeFingerPinch: true, threeFingerSpread: true)
             )
             mixedRec.reset(newBridgeGeneration: 961)
-            // Case 4a: Tight pair (0.450, 0.451 => r0 = 0.0005 < 0.015) followed by 3rd finger at 100ms -> 3F Spread
+            // Case 4a: Tight pair (0.450, 0.451 => r0 = 0.0005 < 0.015) stays near landing as 3rd finger joins at 100ms -> 3F Spread
             _ = mixedRec.ingest(frame: ContactFrameSnapshot(
                 bridgeGeneration: 961, timestamp: 20.00, sessionStartUptime: 20.00, hostUptime: 20.00, landingInterval: 0,
                 rawActiveCount: 2, contacts: [
@@ -2343,9 +2420,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = mixedRec.ingest(frame: ContactFrameSnapshot(
                 bridgeGeneration: 961, timestamp: 20.10, sessionStartUptime: 20.00, hostUptime: 20.10, landingInterval: 0.10,
                 rawActiveCount: 3, contacts: [
-                    ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
-                    ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
-                    ContactSnapshot(id: 3, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 1, state: 4, x: 0.450, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.451, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 3, state: 4, x: 0.580, y: 0.50, vx: 0, vy: 0, size: 1),
                 ]))
             var m4TightTriggered = false
             for step in 1...4 {
@@ -2353,8 +2430,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let r = mixedRec.ingest(frame: ContactFrameSnapshot(
                     bridgeGeneration: 961, timestamp: t, sessionStartUptime: 20.00, hostUptime: t, landingInterval: t - 20.00,
                     rawActiveCount: 3, contacts: [
-                        ContactSnapshot(id: 1, state: 4, x: 0.30, y: 0.50, vx: 0, vy: 0, size: 1),
-                        ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 1, state: 4, x: 0.34, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 2, state: 4, x: 0.451, y: 0.50, vx: 0, vy: 0, size: 1),
                         ContactSnapshot(id: 3, state: 4, x: 0.70, y: 0.50, vx: 0, vy: 0, size: 1),
                     ]))
                 if r.trigger == .spread(fingers: 3) { m4TightTriggered = true }
@@ -2390,6 +2467,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(m4GapTriggered, "M4: pair landing at 160ms with 2F+3F caps must promote to 3F Spread at 170ms")
             _ = mixedRec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 961, timestamp: 21.40, sessionStartUptime: 21.00, hostUptime: 21.40, landingInterval: 0.40, rawActiveCount: 0, contacts: []))
+
+            // M4 Defect #7: Pair starts at 0.300/0.301, next frame retained IDs jump to 0.450/0.550 as 3rd finger lands at 0.650 -> MUST REJECT!
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 22.00, sessionStartUptime: 22.00, hostUptime: 22.00, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 7, state: 4, x: 0.300, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 8, state: 4, x: 0.301, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 22.02, sessionStartUptime: 22.00, hostUptime: 22.02, landingInterval: 0.02,
+                rawActiveCount: 3, contacts: [
+                    ContactSnapshot(id: 7, state: 4, x: 0.450, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 8, state: 4, x: 0.550, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 9, state: 4, x: 0.650, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            for step in 1...4 {
+                let t = 22.02 + Double(step) * 0.02
+                let r = mixedRec.ingest(frame: ContactFrameSnapshot(
+                    bridgeGeneration: 961, timestamp: t, sessionStartUptime: 22.00, hostUptime: t, landingInterval: t - 22.00,
+                    rawActiveCount: 3, contacts: [
+                        ContactSnapshot(id: 7, state: 4, x: 0.320, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 8, state: 4, x: 0.550, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 9, state: 4, x: 0.780, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ]))
+                check(r.trigger == nil, "M4: pair jumping >0.04 on the 3-finger landing frame itself must NOT promote to 3F Spread")
+            }
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 961, timestamp: 22.20, sessionStartUptime: 22.00, hostUptime: 22.20, landingInterval: 0.20, rawActiveCount: 0, contacts: []))
 
             // M7: Vertical physical travel parity (dy = 0.048 at vScale = 0.625 => 0.030 physical <= 0.040 promotion guard)
             var m7Cfg = DiscreteGestureConfiguration()
@@ -2501,8 +2605,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(Haptic.resolveHardwareForceFeedback(for: ruleSilent, masterEnabled: true) == .silent, "L2: per-rule .none must silence hardware force detent")
             check(Haptic.resolveHardwareForceFeedback(for: ruleDefault, masterEnabled: true) == .forceDetent, "L2: default rule pattern must play force detent")
             check(Haptic.resolveHardwareForceFeedback(for: ruleCustom, masterEnabled: true) == .pattern(.doubleTap), "L2: explicit custom rule pattern must be honored")
-            check(HapticEngine.preferredActuatorCandidateOrder(preferredDeviceID: 0x222, availableDeviceIDs: [0x111, 0x222, 0x333]) == [0x222, 0x111, 0x333],
-                  "L2: two attached pads must prioritize the active input MT device ID")
+            check(HapticEngine.resolveTargetActuatorID(preferredDeviceID: 0x222, availableDeviceIDs: [0x111, 0x222, 0x333]) == 0x222,
+                  "L2: two attached pads must strictly target the active input MT device ID")
+            check(HapticEngine.resolveTargetActuatorID(preferredDeviceID: 0x222, availableDeviceIDs: [0x111, 0x333]) == nil,
+                  "L2: disconnected preferred pad must NOT fall back to another trackpad")
+            check(HapticEngine.resolveTargetActuatorID(preferredDeviceID: 0, availableDeviceIDs: [0x111, 0x222]) == nil,
+                  "L2: unknown source device with 2+ pads must NOT guess and pulse an arbitrary pad")
+            check(HapticEngine.resolveTargetActuatorID(preferredDeviceID: 0, availableDeviceIDs: [0x111]) == 0x111,
+                  "L2: single attached pad resolves cleanly when source ID is unavailable")
             print("[TEST-DISCRETE] M3, M4, M7, L1 & L2 hardening regressions passed.")
         }
 
@@ -2511,7 +2621,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let engine = GestureEngine.shared
             var actions: [(rule: GestureRule, label: String, fingers: Int)] = []
 
-            func setupEngine(rules: [GestureRule], edgeMarginEnabled: Bool = true, widthMm: Double = 142.67, heightMm: Double = 85.09) {
+            func setupEngine(rules: [GestureRule], edgeMarginEnabled: Bool = true, widthMm: Double = 142.67, heightMm: Double = 85.09, continuousDebounce: Double = 0.15) {
                 engine.stopOfflineTestSession()
                 GLDTTestDetach()
                 actions.removeAll()
@@ -2528,6 +2638,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 cfg.tuning.edgeMarginTop = 0.08
                 cfg.tuning.edgeMarginBottom = 0.08
                 cfg.tuning.tapHoldDuration = 0.35
+                cfg.tuning.continuousDebounce = continuousDebounce
                 Settings.shared.apply(cfg)
 
                 engine.testActionObserver = { rule, label, fingers in
@@ -2535,7 +2646,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 engine.startOfflineTestSession()
                 let ctx = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
-                check(GLDTTestAttach(glideMTCallback, ctx, true, true, widthMm, heightMm),
+                check(GLDTTestAttach(glideMTCallback, ctx, true, true, 0x72, widthMm, heightMm),
                       "Full-stack C bridge attach must succeed")
                 // Re-sync after attach to mirror production startup order (M7)
                 engine.syncDiscreteGestureSettings()
@@ -2662,7 +2773,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(actions.count == 1 && actions[0].rule.direction == .spread,
                   "M2: tiny 0.0032 landing drift before clear radial Spread must NOT permanently lock Swipe (got \(actions.map(\.rule.direction.rawValue)))")
 
-            // M5: Slow symmetric 3F spread cancels armed 3F Hold (centroid fixed!) AND short completed symmetric pinch does NOT trigger zoom retouch!
+            // M5: Slow symmetric 3F spread cancels armed 3F Hold (centroid fixed!) AND never re-arms on subsequent stationary frames!
             actions.removeAll()
             inject(315.000, [pt(40, 0.42, 0.50), pt(41, 0.50, 0.50), pt(42, 0.58, 0.50)])
             drainMain()
@@ -2671,13 +2782,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(315.025, [pt(40, 0.395, 0.50), pt(41, 0.50, 0.50), pt(42, 0.605, 0.50)])
             drainMain()
             check(!engine.testIsHoldArmed, "M5: symmetric radial spread change must cancel armed 3F Hold even when centroid is fixed")
-            inject(315.050, [pt(40, 0.34, 0.50), pt(41, 0.50, 0.50), pt(42, 0.66, 0.50)])
+            // Hold stationary after radial motion -> Hold MUST STAY DISQUALIFIED (Defect #5a: never re-arm!)
+            inject(315.050, [pt(40, 0.395, 0.50), pt(41, 0.50, 0.50), pt(42, 0.605, 0.50)])
             drainMain()
-            inject(315.075, [pt(40, 0.32, 0.50), pt(41, 0.50, 0.50), pt(42, 0.68, 0.50)])
+            check(!engine.testIsHoldArmed, "M5: subsequent stationary frame after radial motion must NOT re-arm 3F Hold")
+            inject(315.075, [pt(40, 0.34, 0.50), pt(41, 0.50, 0.50), pt(42, 0.66, 0.50)])
             drainMain()
-            inject(315.100, [pt(40, 0.30, 0.50), pt(41, 0.50, 0.50), pt(42, 0.70, 0.50)])
+            inject(315.100, [pt(40, 0.32, 0.50), pt(41, 0.50, 0.50), pt(42, 0.68, 0.50)])
             drainMain()
-            inject(315.120, [])
+            inject(315.125, [pt(40, 0.30, 0.50), pt(41, 0.50, 0.50), pt(42, 0.70, 0.50)])
+            drainMain()
+            inject(315.150, [])
             drainMain()
             check(actions.count == 1 && actions[0].rule.direction == .spread, "M5: symmetric 3F Spread must fire")
             // Immediate retouch after completed symmetric 3F Spread must NOT be classified as system zoom drag!
@@ -2687,6 +2802,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "M5: completed short symmetric 3F Spread must NOT turn the next retouch into a system zoom session")
             inject(315.220, [])
             drainMain()
+
+            // M5 Defect #5b: Moving 1 finger across bottom edge margin and back (3->2->3 filtered, raw stays 3) must NEVER invent a zoom retouch!
+            setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true)
+            inject(317.000, [pt(46, 0.42, 0.50), pt(47, 0.50, 0.50), pt(48, 0.58, 0.50)])
+            drainMain()
+            check(!engine.testIsSystemZoomSession, "M5: fresh 3F landing must not start in system zoom session")
+            inject(317.040, [pt(46, 0.42, 0.50), pt(47, 0.50, 0.50), pt(48, 0.58, 0.02)]) // edge dip -> filtered 2, raw 3
+            drainMain()
+            inject(317.080, [pt(46, 0.42, 0.50), pt(47, 0.50, 0.50), pt(48, 0.58, 0.50)]) // back inside -> filtered 3, SAME session
+            drainMain()
+            check(!engine.testIsSystemZoomSession,
+                  "M5: filtered 3->2->3 edge excursion with same 3 physical contacts must NEVER invent a system zoom retouch")
+            inject(317.120, [])
+            drainMain()
+
+            // M5/H3 Defect #5c: Queued 450ms all-up gap during a real blocked main-thread stall must use acquisition uptime (NOT drain wall clock)!
+            setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true)
+            // Session 1: brief motionless 3F tap queued while main is blocked
+            inject(318.000, [pt(49, 0.42, 0.50), pt(50, 0.50, 0.50), pt(51, 0.58, 0.50)])
+            inject(318.050, [])
+            // Real 450ms main-thread stall (> 400ms doubleTapWindow) before Session 2 arrives!
+            Thread.sleep(forTimeInterval: 0.45)
+            // Session 2: queued onto the SAME undrained main queue, then both sessions drain in <1ms of wall clock!
+            inject(318.500, [pt(52, 0.42, 0.50), pt(53, 0.50, 0.50), pt(54, 0.58, 0.50)])
+            inject(318.525, [pt(52, 0.34, 0.50), pt(53, 0.50, 0.50), pt(54, 0.66, 0.50)])
+            inject(318.550, [pt(52, 0.32, 0.50), pt(53, 0.50, 0.50), pt(54, 0.68, 0.50)])
+            inject(318.575, [pt(52, 0.30, 0.50), pt(53, 0.50, 0.50), pt(54, 0.70, 0.50)])
+            inject(318.610, [])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .spread,
+                  "H3/M5: queued 450ms all-up gap must NOT be misclassified as zoom retouch during main stall (got \(actions.count))")
 
             // True brief motionless 3F tap followed by immediate retouch -> IS system zoom session and blocks Glide 3F Spread!
             actions.removeAll()
@@ -2768,7 +2914,103 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(actions.count == 1 && actions[0].rule.direction == .pinch,
                   "M1: matching App B + Command modifier must commit and fire 3F Pinch")
 
-            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7) passed.")
+            // Defect #1 (Continuous Swipe & App Switcher): legacy winner MUST keep receiving updates and release!
+            var contRule = GestureRule(fingers: 3, direction: .swipeUpDown, action: .volumeUp)
+            contRule.continuous = true
+            contRule.continuousPositiveAction = .volumeUp
+            contRule.continuousNegativeAction = .volumeDown
+            contRule.continuousEndAction = .spotlight
+            setupEngine(rules: [contRule, spread3], edgeMarginEnabled: false, continuousDebounce: 0)
+            var contUpdates: [GestureAction] = []
+            engine.testContinuousActionObserver = { action in contUpdates.append(action) }
+            // Drive 3F upward continuous swipe: begin -> multiple step updates -> lift end action
+            for step in 0...14 {
+                let y = Float(0.20) + Float(step) * 0.03
+                inject(340.000 + Double(step) * 0.08, [
+                    pt(80, 0.40, y, vx: 0, vy: 1.0),
+                    pt(81, 0.50, y, vx: 0, vy: 1.0),
+                    pt(82, 0.60, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            check(engine.currentPhaseName == "Continuous",
+                  "Defect #1: continuous 3F swipe must remain in .continuousSwipe across subsequent frames (got \(engine.currentPhaseName))")
+            check(!contUpdates.isEmpty, "Defect #1: continuous 3F swipe must emit step updates while held")
+            inject(341.500, [])
+            drainMain()
+            check(contUpdates.last == .spotlight,
+                  "Defect #1: continuous 3F swipe must fire continuousEndAction on lift (got \(contUpdates.map(\.rawValue)))")
+
+            // App Switcher phase retention across subsequent frames until lift
+            inject(342.000, [pt(83, 0.40, 0.50), pt(84, 0.50, 0.50), pt(85, 0.60, 0.50)])
+            drainMain()
+            engine.testSetSwitchingAppsPhase(fingerCount: 3)
+            inject(342.030, [pt(83, 0.41, 0.50), pt(84, 0.51, 0.50), pt(85, 0.61, 0.50)])
+            drainMain()
+            check(engine.currentPhaseName == "App Switcher",
+                  "Defect #1: active App Switcher must NEVER be overwritten to .fired on subsequent frames (got \(engine.currentPhaseName))")
+            inject(342.060, [])
+            drainMain()
+
+            // Defect #2: Deferred 3F Click from session A flushing AFTER session B lands must NOT claim/cancel session B!
+            let click3 = GestureRule(fingers: 3, direction: .click, action: .spotlight)
+            let force3 = GestureRule(fingers: 3, direction: .forceClick, zone: .any, action: .lockScreen)
+            setupEngine(rules: [click3, force3, spread3], edgeMarginEnabled: false)
+            // Session A lands & queues deferred 3F Click
+            inject(345.000, [pt(90, 0.42, 0.50), pt(91, 0.50, 0.50), pt(92, 0.58, 0.50)])
+            drainMain()
+            engine.processClick(fingerCount: 3)
+            // Session A lifts, Session B lands BEFORE A's async mouse-up flushes!
+            inject(345.040, [])
+            drainMain()
+            inject(345.100, [pt(93, 0.42, 0.50), pt(94, 0.50, 0.50), pt(95, 0.58, 0.50)])
+            drainMain()
+            // Late mouse-up flushes Session A's pending Click
+            engine.flushPendingClick()
+            check(actions.count == 1 && actions[0].rule.direction == .click, "Defect #2: Session A deferred Click must fire")
+            check(!engine.testHasLegacyThreeFingerClaim,
+                  "Defect #2: Session A's late deferred Click must NEVER claim Session B")
+            // Session B completes 3F Spread cleanly!
+            inject(345.125, [pt(93, 0.34, 0.50), pt(94, 0.50, 0.50), pt(95, 0.66, 0.50)])
+            drainMain()
+            inject(345.150, [pt(93, 0.32, 0.50), pt(94, 0.50, 0.50), pt(95, 0.68, 0.50)])
+            drainMain()
+            inject(345.175, [pt(93, 0.30, 0.50), pt(94, 0.50, 0.50), pt(95, 0.70, 0.50)])
+            drainMain()
+            inject(345.200, [])
+            drainMain()
+            check(actions.count == 2 && actions[1].rule.direction == .spread,
+                  "Defect #2: Session B's 3F Spread must still succeed after Session A's late Click flush")
+
+            // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary and keep queue bounded <= 512!
+            setupEngine(rules: [spread3], edgeMarginEnabled: false)
+            inject(350.000, [pt(100, 0.42, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58, 0.50)])
+            // Queue 260 steady interior frames, then a brief disqualifying 4-finger excursion, then 270 more frames + spread!
+            for step in 1...260 {
+                let jitter: Float = (step % 2 == 0) ? 0.002 : -0.002
+                inject(350.000 + Double(step) * 0.02, [
+                    pt(100, 0.42 + jitter, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58 - jitter, 0.50),
+                ])
+            }
+            // Brief 4th finger excursion (semantic boundary — MUST NOT be evicted!)
+            inject(355.300, [pt(100, 0.42, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58, 0.50), pt(103, 0.50, 0.70)])
+            for step in 1...270 {
+                let jitter: Float = (step % 2 == 0) ? 0.002 : -0.002
+                inject(355.320 + Double(step) * 0.02, [
+                    pt(100, 0.42 + jitter, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58 - jitter, 0.50),
+                ])
+            }
+            inject(361.000, [pt(100, 0.30, 0.50), pt(101, 0.50, 0.50), pt(102, 0.70, 0.50)])
+            inject(361.025, [pt(100, 0.28, 0.50), pt(101, 0.50, 0.50), pt(102, 0.72, 0.50)])
+            inject(361.050, [pt(100, 0.26, 0.50), pt(101, 0.50, 0.50), pt(102, 0.74, 0.50)])
+            check(TouchTracker.pendingEnginePacketCountForTest <= 512,
+                  "Defect #6: packet queue must stay strictly bounded <= 512 (got \(TouchTracker.pendingEnginePacketCountForTest))")
+            inject(361.100, [])
+            drainMain()
+            check(actions.isEmpty,
+                  "Defect #6: >512 packet overflow must preserve disqualifying 3->4->3 excursion boundary (got \(actions.count))")
+
+            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7 + Re-verify #1-#10) passed.")
         }
     }
 

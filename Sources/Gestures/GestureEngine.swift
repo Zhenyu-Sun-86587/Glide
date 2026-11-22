@@ -34,11 +34,12 @@ final class GestureEngine {
     /// macOS accessibility zoom is "double-tap three fingers, then drag". A brief,
     /// motionless 3-finger tap followed by an immediate 3-finger re-touch is that
     /// zoom drag — the whole second touch session must not trigger any gesture.
-    private var touchSessionStart: (time: TimeInterval, cx: Float, cy: Float, spread: Float)?
+    private var touchSessionStart: (time: TimeInterval, cx: Float, cy: Float, spread: Float, sessionKey: PhysicalSessionKey?)?
     private var touchSessionMovement: Float = 0
     private var touchSessionSpreadDelta: Float = 0
     private var touchSessionHadDiscreteAction = false
     private var lastThreeFingerTapEnd: TimeInterval = 0
+    private var lastThreeFingerTapSessionKey: PhysicalSessionKey?
     private var isSystemZoomSession = false
     /// Longest contact still considered a "tap" (system double-tap taps are ~0.1s).
     private let tapMaxDuration: TimeInterval = 0.25
@@ -51,8 +52,9 @@ final class GestureEngine {
     private let doubleTapWindow: TimeInterval = 0.4
 
     /// A normal click deferred until we know whether it's actually a force click.
-    /// Resolved by either a mouse-up (→ normal click) or a deep press (→ force click).
-    private var pendingClick: (rule: GestureRule, fingers: Int)?
+    /// Carries its originating `sessionKey` so an async release flush from session A
+    /// can never claim or cancel a newer session B.
+    private var pendingClick: (rule: GestureRule, fingers: Int, sessionKey: PhysicalSessionKey?)?
     /// Safety net that flushes a pending click if a mouse-up event is ever missed.
     private var pendingClickTimeout: DispatchWorkItem?
     /// Upper bound before a deferred click is force-flushed as a normal click.
@@ -61,10 +63,15 @@ final class GestureEngine {
     /// Pending Tap & Hold — fires when fingers rest motionless past tapHoldDuration.
     private var holdWorkItem: DispatchWorkItem?
     private var holdArmedFingerCount = 0
+    private var holdSessionKey: PhysicalSessionKey?
     private var holdStartCentroid: (x: Float, y: Float)?
     private var holdStartSpread: Float = 0
     private var holdMaxMovement: Float = 0
     private var holdMaxSpreadDelta: Float = 0
+    /// Once Hold is disqualified by motion, radial spread, or ownership in a physical
+    /// session, never re-arm it again until true raw all-up / a new physical session (M5).
+    private var holdDisqualifiedSession: PhysicalSessionKey?
+    private var holdDisqualifiedFallback = false
 
     /// Discrete low-finger recognizer (Stage 1: 1-finger corner Tap/Hold;
     /// Stage 2: 1-finger corner Click/Force Click & 2-finger Force Click;
@@ -93,6 +100,7 @@ final class GestureEngine {
 
     // Offline self-test seams (`--test-discrete-gestures` only; nil/false in production).
     var testActionObserver: ((GestureRule, String, Int) -> Void)?
+    var testContinuousActionObserver: ((GestureAction) -> Void)?
     var testBypassAXTrust = false
     var testBundleIDOverride: String?
     var testModifiersOverride: CapturedModifiers?
@@ -101,6 +109,18 @@ final class GestureEngine {
     var testHasLegacyThreeFingerClaim: Bool { legacyClaimedThreeFingerSession != nil }
     var testIsSystemZoomSession: Bool { isSystemZoomSession }
     var testIsHoldArmed: Bool { holdWorkItem != nil }
+    func testSetSwitchingAppsPhase(fingerCount: Int = 3) {
+        let dummy = SwitcherData(
+            refX: 0.5, refY: 0.5, index: 0, windowIndex: 0,
+            fingerCount: fingerCount, apps: [], windowsByApp: [],
+            finderIndex: nil, effectiveMin: 0, effectiveMax: 0, usesCustomOverlay: true
+        )
+        phase = .switchingApps(dummy)
+        if let key = currentActiveSessionKey {
+            legacyClaimedThreeFingerSession = key
+        }
+        updateObservableState()
+    }
 
     // MARK: - Observable state
     private(set) var currentPhaseName: String = "Idle"
@@ -140,7 +160,10 @@ final class GestureEngine {
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
         lastThreeFingerTapEnd = 0
+        lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
+        holdDisqualifiedSession = nil
+        holdDisqualifiedFallback = false
         discreteClaimedThreeFingerSession = nil
         legacyClaimedThreeFingerSession = nil
         currentActiveSessionKey = nil
@@ -206,7 +229,10 @@ final class GestureEngine {
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
         lastThreeFingerTapEnd = 0
+        lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
+        holdDisqualifiedSession = nil
+        holdDisqualifiedFallback = false
         TouchTracker.updateTuningCache(edgeMarginEnabled: Settings.shared.tuning.edgeMarginEnabled,
                                         edgeMargin: Settings.shared.tuning.edgeMargin)
         syncDiscreteGestureSettings()
@@ -230,10 +256,14 @@ final class GestureEngine {
         touchSessionSpreadDelta = 0
         touchSessionHadDiscreteAction = false
         lastThreeFingerTapEnd = 0
+        lastThreeFingerTapSessionKey = nil
         isSystemZoomSession = false
+        holdDisqualifiedSession = nil
+        holdDisqualifiedFallback = false
         loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         testActionObserver = nil
+        testContinuousActionObserver = nil
         testBypassAXTrust = false
         testBundleIDOverride = nil
         testModifiersOverride = nil
@@ -269,10 +299,28 @@ final class GestureEngine {
 
     // MARK: - Touch update
 
+    /// Called by `TouchTracker` if pathological queue saturation (>512 boundary packets)
+    /// forced dropping boundary history; cancels in-flight candidates so truncated history
+    /// can never fabricate a false gesture (H3).
+    func handleQueueOverflowResync() {
+        guard isRunning else { return }
+        cancelHoldTimer()
+        cancelDiscreteCandidate()
+        switch phase {
+        case .candidate, .lockedSwipe:
+            phase = .ignored
+        default:
+            break
+        }
+        updateObservableState()
+    }
+
     func onTouches(_ frame: TouchFrameData) {
         guard isRunning else { return }
         if frame.bridgeGeneration != 0, frame.bridgeGeneration != TouchTracker.currentBridgeGeneration() { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        // Use acquisition uptime when available so main-thread backlogs cannot distort
+        // 3-finger tap duration or inter-tap zoom double-tap gaps (H3 / M5).
+        let eventNow = frame.acquisitionUptime > 0 ? frame.acquisitionUptime : ProcessInfo.processInfo.systemUptime
 
         let frameKey: PhysicalSessionKey? = (frame.bridgeGeneration != 0 && frame.sessionStartUptime > 0)
             ? PhysicalSessionKey(bridgeGeneration: frame.bridgeGeneration, sessionStartUptime: frame.sessionStartUptime)
@@ -284,6 +332,10 @@ final class GestureEngine {
             if frameKey == nil || legacyClaimedThreeFingerSession == frameKey {
                 legacyClaimedThreeFingerSession = nil
             }
+            if frameKey == nil || holdDisqualifiedSession == frameKey {
+                holdDisqualifiedSession = nil
+                holdDisqualifiedFallback = false
+            }
             if frameKey == nil || currentActiveSessionKey == frameKey {
                 currentActiveSessionKey = nil
             }
@@ -294,21 +346,40 @@ final class GestureEngine {
             if legacyClaimedThreeFingerSession != frameKey {
                 legacyClaimedThreeFingerSession = nil
             }
+            if holdDisqualifiedSession != frameKey {
+                holdDisqualifiedSession = nil
+                holdDisqualifiedFallback = false
+            }
             currentActiveSessionKey = frameKey
         }
 
         let claimedByDiscrete = (frameKey != nil && discreteClaimedThreeFingerSession == frameKey)
             || (frameKey == nil && discreteClaimedThreeFingerSession != nil)
         let claimedByLegacy = (frameKey != nil && legacyClaimedThreeFingerSession == frameKey)
+        let holdDisqualified = (frameKey != nil && holdDisqualifiedSession == frameKey)
+            || (frameKey == nil && holdDisqualifiedFallback)
 
         if frame.count >= 3 {
+            if let existing = touchSessionStart,
+               frameKey != nil, existing.sessionKey != nil, existing.sessionKey != frameKey {
+                // A brand-new physical session started without an intermediate filtered terminal.
+                touchSessionStart = nil
+                isSystemZoomSession = false
+            }
             if touchSessionStart == nil {
-                touchSessionStart = (time: now, cx: frame.cx, cy: frame.cy, spread: frame.spread)
+                touchSessionStart = (time: eventNow, cx: frame.cx, cy: frame.cy, spread: frame.spread, sessionKey: frameKey)
                 touchSessionMovement = 0
                 touchSessionSpreadDelta = 0
                 touchSessionHadDiscreteAction = claimedByDiscrete
-                // Re-touch right after a 3-finger tap → system zoom drag.
-                isSystemZoomSession = !claimedByDiscrete && (now - lastThreeFingerTapEnd < doubleTapWindow)
+                // Re-touch right after a genuine prior-session 3-finger tap → system zoom drag.
+                // Never invent a zoom retouch within the same physical session (M5).
+                let isDifferentSession = (frameKey == nil || frameKey != lastThreeFingerTapSessionKey)
+                let gap = eventNow - lastThreeFingerTapEnd
+                isSystemZoomSession = !claimedByDiscrete
+                    && isDifferentSession
+                    && lastThreeFingerTapEnd > 0
+                    && gap >= 0
+                    && gap < doubleTapWindow
                 if isSystemZoomSession {
                     phase = .ignored
                     discreteRecognizer.cancelThreeFingerPinch(reason: "system zoom session")
@@ -320,18 +391,29 @@ final class GestureEngine {
                 if claimedByDiscrete { touchSessionHadDiscreteAction = true }
             }
         } else if let start = touchSessionStart {
-            // Session ended — was it a tap (short + motionless centroid AND spread, without a discrete action)?
-            let motionless = touchSessionMovement < tapMaxMovement
-                && touchSessionSpreadDelta < tapMaxSpreadDelta
-                && !touchSessionHadDiscreteAction
-                && !claimedByDiscrete
-            let wasTap = now - start.time < tapMaxDuration && motionless
-            lastThreeFingerTapEnd = wasTap ? now : 0
-            touchSessionStart = nil
-            touchSessionMovement = 0
-            touchSessionSpreadDelta = 0
-            touchSessionHadDiscreteAction = false
-            isSystemZoomSession = false
+            if frame.rawActiveCount == 0 {
+                // Genuine raw release — was it a brief motionless 3-finger tap?
+                let motionless = touchSessionMovement < tapMaxMovement
+                    && touchSessionSpreadDelta < tapMaxSpreadDelta
+                    && !touchSessionHadDiscreteAction
+                    && !claimedByDiscrete
+                let duration = eventNow - start.time
+                let wasTap = duration >= 0 && duration < tapMaxDuration && motionless
+                lastThreeFingerTapEnd = wasTap ? eventNow : 0
+                lastThreeFingerTapSessionKey = wasTap ? start.sessionKey : nil
+                touchSessionStart = nil
+                touchSessionMovement = 0
+                touchSessionSpreadDelta = 0
+                touchSessionHadDiscreteAction = false
+                isSystemZoomSession = false
+            } else if frame.rawActiveCount < 3 {
+                // Physical contact count dropped below 3 without full lift — disqualify tap
+                // without inventing a zoom retouch.
+                touchSessionHadDiscreteAction = true
+            }
+            // Note: if `frame.rawActiveCount >= 3` and only filtered `frame.count < 3`
+            // (a finger crossed an edge margin), keep `touchSessionStart` intact so
+            // returning inside the margin never invents a system zoom retouch (M5).
         }
 
         // Leave events untouched while a contact could still be a zoom double-tap
@@ -339,7 +421,9 @@ final class GestureEngine {
         // taps starves the system recognizer and native zoom never triggers.
         let couldBeTap: Bool = {
             guard let start = touchSessionStart else { return false }
-            return now - start.time < tapMaxDuration
+            let duration = eventNow - start.time
+            return duration >= 0
+                && duration < tapMaxDuration
                 && touchSessionMovement < tapMaxMovement
                 && touchSessionSpreadDelta < tapMaxSpreadDelta
                 && !touchSessionHadDiscreteAction
@@ -354,14 +438,17 @@ final class GestureEngine {
         inputManager.setSuppressionActive(frame.count >= 3 && !isSystemZoomSession)
         currentFingerCount = Int(frame.count)
 
-        // Tap & Hold: (re)arm whenever the resting finger count changes, cancel on lift,
-        // centroid motion, radial spread motion (symmetric pinch), or session ownership.
-        if frame.count >= 3 && !claimedByDiscrete && !claimedByLegacy && !isSystemZoomSession {
+        // Tap & Hold: arm once per physical session when motionless; once cancelled by
+        // movement, radial spread, non-simultaneity, or ownership, stay disqualified until
+        // true raw all-up so Hold never re-arms after radial motion (M5).
+        if frame.count >= 3 && !claimedByDiscrete && !claimedByLegacy && !isSystemZoomSession && !holdDisqualified {
             if Int(frame.count) != holdArmedFingerCount {
                 if TouchTracker.areClickTouchesSimultaneous() {
-                    armHoldTimer(fingerCount: Int(frame.count), cx: frame.cx, cy: frame.cy, spread: frame.spread)
+                    armHoldTimer(fingerCount: Int(frame.count), cx: frame.cx, cy: frame.cy, spread: frame.spread, sessionKey: frameKey)
                 } else {
                     cancelHoldTimer()
+                    holdDisqualifiedSession = frameKey
+                    holdDisqualifiedFallback = (frameKey == nil)
                 }
             } else if holdArmedFingerCount > 0, let start = holdStartCentroid {
                 let dx = frame.cx - start.x
@@ -370,6 +457,8 @@ final class GestureEngine {
                 holdMaxSpreadDelta = max(holdMaxSpreadDelta, abs(frame.spread - holdStartSpread))
                 if holdMaxMovement >= tapMaxMovement || holdMaxSpreadDelta >= tapMaxSpreadDelta {
                     cancelHoldTimer()
+                    holdDisqualifiedSession = frameKey
+                    holdDisqualifiedFallback = (frameKey == nil)
                 }
             }
         } else {
@@ -388,14 +477,29 @@ final class GestureEngine {
         currentCentroidX = frame.cx
         currentCentroidY = frame.cy
 
-        if claimedByDiscrete || claimedByLegacy {
+        if claimedByDiscrete {
             cancelHoldTimer()
             if case .fired = phase { } else { phase = .fired }
             updateObservableState()
             return
         }
 
+        if claimedByLegacy {
+            cancelHoldTimer()
+            // Keep delivering updates to an already-active continuous swipe or App Switcher!
+            // Only block starting a second legacy gesture after `.fired` or an edge reset.
+            switch phase {
+            case .continuousSwipe, .switchingApps:
+                break
+            default:
+                if case .fired = phase { } else { phase = .fired }
+                updateObservableState()
+                return
+            }
+        }
+
         if TouchTracker.glideClickFingerCount >= 3 {
+            touchSessionHadDiscreteAction = true
             discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger physical press")
             return
         }
@@ -417,16 +521,17 @@ final class GestureEngine {
 
     // MARK: - Tap & Hold
 
-    private func armHoldTimer(fingerCount n: Int, cx: Float, cy: Float, spread: Float) {
+    private func armHoldTimer(fingerCount n: Int, cx: Float, cy: Float, spread: Float, sessionKey: PhysicalSessionKey?) {
         holdWorkItem?.cancel()
         holdWorkItem = nil
         holdArmedFingerCount = n
+        holdSessionKey = sessionKey
         holdStartCentroid = (x: cx, y: cy)
         holdStartSpread = spread
         holdMaxMovement = 0
         holdMaxSpreadDelta = 0
         guard GestureRuleResolver.hasHoldRule(fingers: n) else { return }
-        let work = DispatchWorkItem { [weak self] in self?.fireHoldIfStillValid(fingerCount: n) }
+        let work = DispatchWorkItem { [weak self] in self?.fireHoldIfStillValid(fingerCount: n, expectedSession: sessionKey) }
         holdWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Settings.shared.tuning.tapHoldDuration, execute: work)
     }
@@ -435,21 +540,25 @@ final class GestureEngine {
         holdWorkItem?.cancel()
         holdWorkItem = nil
         holdArmedFingerCount = 0
+        holdSessionKey = nil
         holdStartCentroid = nil
         holdStartSpread = 0
         holdMaxMovement = 0
         holdMaxSpreadDelta = 0
     }
 
-    private func fireHoldIfStillValid(fingerCount n: Int) {
+    private func fireHoldIfStillValid(fingerCount n: Int, expectedSession: PhysicalSessionKey?) {
         holdWorkItem = nil
         guard isRunning,
+              expectedSession == holdSessionKey,
+              (expectedSession == nil || expectedSession == currentActiveSessionKey),
               TouchTracker.glideActiveTouches == Int32(n),
               TouchTracker.glideClickFingerCount == 0,
               NSEvent.pressedMouseButtons & 1 == 0,   // physical press → click/force-click path
               !isSystemZoomSession,
               discreteClaimedThreeFingerSession == nil,
               legacyClaimedThreeFingerSession == nil,
+              (expectedSession == nil ? !holdDisqualifiedFallback : holdDisqualifiedSession != expectedSession),
               holdMaxMovement < tapMaxMovement,
               holdMaxSpreadDelta < tapMaxSpreadDelta else { return }
         switch phase {
@@ -459,7 +568,7 @@ final class GestureEngine {
         guard let rule = GestureRuleResolver.bestRule(fingers: n, direction: .tapHold,
                                                       modifiers: captureModifiers()) else { return }
         if testActionObserver == nil { Haptic.forRule(rule) }   // the instant the hold is recognized
-        fireClickRule(rule, label: "Hold", fingerCount: n)
+        fireClickRule(rule, label: "Hold", fingerCount: n, sessionKey: expectedSession)
     }
 
     // MARK: - Discrete low-finger gestures
@@ -530,9 +639,11 @@ final class GestureEngine {
         testBypassAXTrust || AXIsProcessTrusted()
     }
 
-    private func canCommitDiscreteTrigger(_ trigger: DiscreteGestureTrigger) -> Bool {
-        guard isRunning, isAXTrustedOrTest() else { return false }
-        if case .switchingApps = phase { return false }
+    /// Resolves a matching rule for pinch/spread triggers ONCE before commit so the
+    /// exact same rule and modifier snapshot is dispatched without double-lookup drift (M1).
+    private func resolveCommittablePinchRule(for trigger: DiscreteGestureTrigger) -> GestureRule? {
+        guard isRunning, isAXTrustedOrTest() else { return nil }
+        if case .switchingApps = phase { return nil }
         let modifiers = captureModifiers()
         switch trigger {
         case .pinch(let fingers):
@@ -541,16 +652,16 @@ final class GestureEngine {
                 direction: .pinch,
                 modifiers: modifiers,
                 bundleIDOverride: testBundleIDOverride
-            ) != nil
+            )
         case .spread(let fingers):
             return GestureRuleResolver.discretePinchRule(
                 fingers: fingers,
                 direction: .spread,
                 modifiers: modifiers,
                 bundleIDOverride: testBundleIDOverride
-            ) != nil
+            )
         default:
-            return true
+            return nil
         }
     }
 
@@ -562,10 +673,12 @@ final class GestureEngine {
         if snapshot.rawActiveCount == 0 {
             if discreteClaimedThreeFingerSession == key { discreteClaimedThreeFingerSession = nil }
             if legacyClaimedThreeFingerSession == key { legacyClaimedThreeFingerSession = nil }
+            if holdDisqualifiedSession == key { holdDisqualifiedSession = nil; holdDisqualifiedFallback = false }
             if currentActiveSessionKey == key { currentActiveSessionKey = nil }
         } else {
             if discreteClaimedThreeFingerSession != key { discreteClaimedThreeFingerSession = nil }
             if legacyClaimedThreeFingerSession != key { legacyClaimedThreeFingerSession = nil }
+            if holdDisqualifiedSession != key { holdDisqualifiedSession = nil; holdDisqualifiedFallback = false }
             currentActiveSessionKey = key
         }
         // Apply older pressure while the previous contact state is still live.
@@ -578,13 +691,19 @@ final class GestureEngine {
         }
         let stick = TrackPointController.shared
         let reserved = stick.isClaimingSession || EdgeControlsController.shared.isSuppressingPointer
+        let zoomGap = snapshot.hostUptime - lastThreeFingerTapEnd
         let zoomRetouch = isSystemZoomSession
-            || (touchSessionStart == nil && snapshot.rawActiveCount >= 3
-                && (ProcessInfo.processInfo.systemUptime - lastThreeFingerTapEnd) < doubleTapWindow)
+            || (touchSessionStart == nil
+                && snapshot.rawActiveCount >= 3
+                && lastThreeFingerTapEnd > 0
+                && key != lastThreeFingerTapSessionKey
+                && zoomGap >= 0
+                && zoomGap < doubleTapWindow)
         let swipeClaimed = isLegacyThreeFingerClaimed
             || TouchTracker.glideClickFingerCount >= 3
             || zoomRetouch
             || legacyClaimedThreeFingerSession == key
+        var precommittedRule: GestureRule? = nil
         let result = discreteRecognizer.ingest(
             frame: snapshot,
             externalOwnerActive: isExternalDiscreteOwnerActive,
@@ -592,10 +711,18 @@ final class GestureEngine {
             reserveHold: reserved || stick.reservesHold,
             legacySwipeClaimed: swipeClaimed,
             canCommitTrigger: { [weak self] trigger in
-                self?.canCommitDiscreteTrigger(trigger) ?? false
+                guard let self else { return false }
+                switch trigger {
+                case .pinch, .spread:
+                    let rule = self.resolveCommittablePinchRule(for: trigger)
+                    precommittedRule = rule
+                    return rule != nil
+                default:
+                    return true
+                }
             }
         )
-        applyDiscreteResult(result, frame: snapshot)
+        applyDiscreteResult(result, frame: snapshot, precommittedRule: precommittedRule)
         flushDiscreteInput(before: snapshot.hostUptime.nextUp)
         if discreteRecognizer.finishedSessionStart == snapshot.sessionStartUptime {
             TouchTracker.finishDiscreteMotion(for: snapshot)
@@ -607,6 +734,8 @@ final class GestureEngine {
         capturedFullscreenTarget = nil
         discreteClaimedThreeFingerSession = nil
         legacyClaimedThreeFingerSession = nil
+        holdDisqualifiedSession = nil
+        holdDisqualifiedFallback = false
         currentActiveSessionKey = nil
         inputFlush?.cancel()
         inputFlush = nil
@@ -667,8 +796,9 @@ final class GestureEngine {
                                                      bridgeGeneration: frame.bridgeGeneration,
                                                      sessionStartUptime: frame.sessionStartUptime,
                                                      eventUptime: uptime, observedFrame: frame, externalOwnerActive: owner)
-        case .secondaryDown:
-            result = discreteRecognizer.noteSecondaryDown(bridgeGeneration: frame.bridgeGeneration,
+        case .secondaryDown(let associatedPressure):
+            result = discreteRecognizer.noteSecondaryDown(associatedPressure: associatedPressure,
+                                                          bridgeGeneration: frame.bridgeGeneration,
                                                           sessionStartUptime: frame.sessionStartUptime,
                                                           eventUptime: uptime, observedFrame: frame, externalOwnerActive: owner)
         case .mouseUp(let secondary):
@@ -697,7 +827,9 @@ final class GestureEngine {
         if result.cancelPressTimeout { cancelDiscretePressTimeout() }
     }
 
-    private func applyDiscreteResult(_ result: DiscreteRecognitionResult, frame: ContactFrameSnapshot? = nil) {
+    private func applyDiscreteResult(_ result: DiscreteRecognitionResult,
+                                     frame: ContactFrameSnapshot? = nil,
+                                     precommittedRule: GestureRule? = nil) {
         if result.pressOnset, hasActiveFullscreenRule() {
             capturedFullscreenTarget = WindowTargeting.shared.captureFullscreenTarget()
         }
@@ -714,7 +846,7 @@ final class GestureEngine {
             scheduleDiscretePressTimeout(timeout)
         }
         if let trigger = result.trigger {
-            handleDiscreteTrigger(trigger, forceSource: result.forceSource, frame: frame)
+            handleDiscreteTrigger(trigger, forceSource: result.forceSource, frame: frame, precommittedRule: precommittedRule)
             capturedFullscreenTarget = nil
         } else if result.cancelPressTimeout {
             capturedFullscreenTarget = nil
@@ -792,12 +924,12 @@ final class GestureEngine {
 
     private func handleDiscreteTrigger(_ trigger: DiscreteGestureTrigger,
                                        forceSource: DiscreteForceSource?,
-                                       frame: ContactFrameSnapshot?) {
+                                       frame: ContactFrameSnapshot?,
+                                       precommittedRule: GestureRule? = nil) {
         let sourceTag = forceSource.map { " source=\($0)" } ?? ""
         AppLogger.diagnostic("[Discrete] trigger \(trigger)\(sourceTag)")
         guard isRunning, isAXTrustedOrTest() else { AppLogger.diagnostic("[Discrete] action skipped: engine or AX unavailable"); return }
         if case .switchingApps = phase { AppLogger.diagnostic("[Discrete] action skipped: switching apps"); return }
-        let modifiers = captureModifiers()
         let capturedWindow = capturedFullscreenTarget
         let sessionKey = frame.map {
             PhysicalSessionKey(bridgeGeneration: $0.bridgeGeneration, sessionStartUptime: $0.sessionStartUptime)
@@ -805,23 +937,24 @@ final class GestureEngine {
         switch trigger {
         case .tap(let fingers, let zone):
             guard let rule = GestureRuleResolver.discreteCornerRule(
-                fingers: fingers, direction: .tap, zone: zone, modifiers: modifiers
+                fingers: fingers, direction: .tap, zone: zone, modifiers: captureModifiers()
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             if testActionObserver == nil { Haptic.forRule(rule) }
             executeClickLikeRule(rule, label: "Tap (\(zone.rawValue))", fingerCount: fingers, capturedWindow: nil)
         case .tapHold(let fingers, let zone):
             guard let rule = GestureRuleResolver.discreteCornerRule(
-                fingers: fingers, direction: .tapHold, zone: zone, modifiers: modifiers
+                fingers: fingers, direction: .tapHold, zone: zone, modifiers: captureModifiers()
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             if testActionObserver == nil { Haptic.forRule(rule) }
             executeClickLikeRule(rule, label: "Hold (\(zone.rawValue))", fingerCount: fingers, capturedWindow: nil)
         case .click(let fingers, let zone):
             guard let rule = GestureRuleResolver.discreteCornerRule(
-                fingers: fingers, direction: .click, zone: zone, modifiers: modifiers
+                fingers: fingers, direction: .click, zone: zone, modifiers: captureModifiers()
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             if testActionObserver == nil { Haptic.forRule(rule) }
             executeClickLikeRule(rule, label: "Click (\(zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
         case .forceClick(let fingers, let zone, let cx, let cy):
+            let modifiers = captureModifiers()
             let rule: GestureRule?
             if fingers == 1 {
                 rule = GestureRuleResolver.discreteCornerRule(
@@ -846,8 +979,8 @@ final class GestureEngine {
             }
             executeClickLikeRule(matchedRule, label: "Force Click (\(matchedRule.zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
         case .pinch(let fingers):
-            guard let rule = GestureRuleResolver.discretePinchRule(
-                fingers: fingers, direction: .pinch, modifiers: modifiers, bundleIDOverride: testBundleIDOverride
+            guard let rule = precommittedRule ?? GestureRuleResolver.discretePinchRule(
+                fingers: fingers, direction: .pinch, modifiers: captureModifiers(), bundleIDOverride: testBundleIDOverride
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching pinch rule"); return }
             if fingers == 3 {
                 discreteClaimedThreeFingerSession = sessionKey
@@ -858,8 +991,8 @@ final class GestureEngine {
             if testActionObserver == nil { Haptic.forRule(rule) }
             executeClickLikeRule(rule, label: "Pinch", fingerCount: fingers, capturedWindow: nil)
         case .spread(let fingers):
-            guard let rule = GestureRuleResolver.discretePinchRule(
-                fingers: fingers, direction: .spread, modifiers: modifiers, bundleIDOverride: testBundleIDOverride
+            guard let rule = precommittedRule ?? GestureRuleResolver.discretePinchRule(
+                fingers: fingers, direction: .spread, modifiers: captureModifiers(), bundleIDOverride: testBundleIDOverride
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching spread rule"); return }
             if fingers == 3 {
                 discreteClaimedThreeFingerSession = sessionKey
@@ -931,12 +1064,16 @@ final class GestureEngine {
         // action itself is deferred until force-click resolution — feedback should
         // track the gesture, not the outcome.
         if testActionObserver == nil { Haptic.forRule(rule) }
+        let sessionKey = currentActiveSessionKey
+        if n >= 3 {
+            touchSessionHadDiscreteAction = true
+        }
         if hasForceRule {
             pendingClickTimeout?.cancel()
-            pendingClick = (rule: rule, fingers: n)
+            pendingClick = (rule: rule, fingers: n, sessionKey: sessionKey)
             armPendingClickSafetyTimeout()
         } else {
-            fireClickRule(rule, label: "Click", fingerCount: n)
+            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: sessionKey)
         }
     }
 
@@ -964,8 +1101,11 @@ final class GestureEngine {
         pendingClickTimeout = nil
         guard let pc = pendingClick else { return }
         pendingClick = nil
-        guard discreteClaimedThreeFingerSession == nil else { return }
-        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers)
+        // Never allow a discrete claim from the SAME session to also fire Click,
+        // and never let a late flush from session A claim or cancel a newer session B.
+        if let key = pc.sessionKey, discreteClaimedThreeFingerSession == key { return }
+        if pc.sessionKey == nil, discreteClaimedThreeFingerSession != nil { return }
+        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey)
     }
 
     func processForceClick(fingerCount n: Int) {
@@ -989,16 +1129,20 @@ final class GestureEngine {
         pendingClick = nil
 
         if testActionObserver == nil { Haptic.forRule(rule) }   // at the deep press itself
-        fireClickRule(rule, label: "Force Click", fingerCount: n)
+        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: currentActiveSessionKey)
     }
 
-    private func fireClickRule(_ rule: GestureRule, label: String, fingerCount n: Int) {
-        phase = .fired
-        if n >= 3 {
-            if let key = currentActiveSessionKey {
-                legacyClaimedThreeFingerSession = key
+    private func fireClickRule(_ rule: GestureRule, label: String, fingerCount n: Int, sessionKey: PhysicalSessionKey? = nil) {
+        let belongsToCurrentSession = (sessionKey == nil || sessionKey == currentActiveSessionKey)
+        if belongsToCurrentSession {
+            phase = .fired
+            if n >= 3 {
+                touchSessionHadDiscreteAction = true
+                if let key = sessionKey ?? currentActiveSessionKey {
+                    legacyClaimedThreeFingerSession = key
+                }
+                discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger \(label.lowercased()) fired")
             }
-            discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger \(label.lowercased()) fired")
         }
         executeClickLikeRule(rule, label: label, fingerCount: n)
     }
@@ -1271,6 +1415,10 @@ final class GestureEngine {
     func clearReciprocalToken() { reciprocalToken = nil; isReciprocalActive = false }
 
     func executeContinuousAction(_ action: GestureAction, shortcut: KeyboardShortcut? = nil, keyboard: [KeyboardInputStep] = []) {
+        if let observer = testContinuousActionObserver {
+            observer(action)
+            return
+        }
         Haptic.forAction(action)
         ActionExecutor.shared.execute(action, customShortcut: shortcut, advancedKeyboard: keyboard)
     }

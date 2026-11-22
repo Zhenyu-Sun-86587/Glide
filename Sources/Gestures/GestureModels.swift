@@ -13,6 +13,9 @@ struct TouchFrameData {
     let coherence: Float
     let bridgeGeneration: UInt64
     let sessionStartUptime: TimeInterval
+    /// Acquisition timestamp mapped onto host monotonic uptime (used for tap/zoom
+    /// duration and inter-tap gaps so main-queue stalls cannot skew arbitration).
+    let acquisitionUptime: TimeInterval
     let rawActiveCount: Int32
     let acquisitionSequence: UInt64
 
@@ -23,6 +26,7 @@ struct TouchFrameData {
          coherence: Float,
          bridgeGeneration: UInt64 = 0,
          sessionStartUptime: TimeInterval = 0,
+         acquisitionUptime: TimeInterval = 0,
          rawActiveCount: Int32? = nil,
          acquisitionSequence: UInt64 = 0) {
         self.count = count
@@ -32,6 +36,7 @@ struct TouchFrameData {
         self.coherence = coherence
         self.bridgeGeneration = bridgeGeneration
         self.sessionStartUptime = sessionStartUptime
+        self.acquisitionUptime = acquisitionUptime
         self.rawActiveCount = rawActiveCount ?? count
         self.acquisitionSequence = acquisitionSequence
     }

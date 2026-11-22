@@ -372,6 +372,7 @@ final class DiscreteGestureRecognizer {
         var prePressForce: Float
         var latestPairForce: Float
         var secondaryDownUptime: TimeInterval?
+        var lastCompletedCycleReleaseUptime: TimeInterval
         var everPhysicalPress: Bool
         var requiresStage1ForNextForce: Bool
         var canForceClick: Bool
@@ -727,8 +728,15 @@ final class DiscreteGestureRecognizer {
                 let ids = Set(frame.contacts.map(\.id))
                 guard dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
                       pending.contactIDs.isSubset(of: ids),
-                      pending.maxCentroidDisplacement <= 0.03,
-                      pending.maxFingerDisplacement <= 0.04 else {
+                      !pairExceededPromotionMotion(
+                        frameContacts: frame.contacts,
+                        pairIDs: pending.contactIDs,
+                        startPositions: pending.startPositions,
+                        startCentroid: pending.startCentroid,
+                        verticalScale: pending.verticalScale,
+                        priorMaxCentroid: pending.maxCentroidDisplacement,
+                        priorMaxFinger: pending.maxFingerDisplacement
+                      ) else {
                     reject("late, moved or replaced third landing")
                     return result
                 }
@@ -962,8 +970,15 @@ final class DiscreteGestureRecognizer {
                 let ids = Set(frame.contacts.map(\.id))
                 if dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
                    session.contactIDs.isSubset(of: ids),
-                   session.maxCentroidDisplacement <= 0.03,
-                   session.maxFingerDisplacement <= 0.04 {
+                   !pairExceededPromotionMotion(
+                    frameContacts: frame.contacts,
+                    pairIDs: session.contactIDs,
+                    startPositions: session.startPositions,
+                    startCentroid: session.startCentroid,
+                    verticalScale: session.verticalScale,
+                    priorMaxCentroid: session.maxCentroidDisplacement,
+                    priorMaxFinger: session.maxFingerDisplacement
+                   ) {
                     startThreeFingerPinchSession(frame: frame)
                 } else {
                     reject("pair contact count changed")
@@ -1218,22 +1233,34 @@ final class DiscreteGestureRecognizer {
     }
 
     /// Notes an observed physical secondary button down (e.g. macOS 2-finger rightDown).
-    /// Alone it never starts a press cycle (blocking Tap-to-Click and external mice) and
-    /// it NEVER upgrades a confirmed `.primary` trackpad press; it pairs strictly with an
-    /// `.unknown` trackpad stage-1 pressure event within `secondaryRoutePairingWindow`.
+    /// Alone it never starts a press cycle (blocking Tap-to-Click and external mice),
+    /// requires `associatedPressure == true` (excluding ordinary external mice), and
+    /// NEVER upgrades a confirmed `.primary` trackpad press. Supports modest cross-stream
+    /// reordering in either order within `secondaryRoutePairingWindow` of an open `.unknown`
+    /// cycle while enforcing strict prior-cycle release boundaries (H5).
     @discardableResult
-    func noteSecondaryDown(bridgeGeneration: UInt64,
+    func noteSecondaryDown(associatedPressure: Bool = true,
+                           bridgeGeneration: UInt64,
                            sessionStartUptime: TimeInterval,
                            eventUptime: TimeInterval,
                            observedFrame: ContactFrameSnapshot? = nil,
                            externalOwnerActive: Bool = false) -> DiscreteRecognitionResult {
-        guard acceptsInput(bridgeGeneration, sessionStartUptime, eventUptime) else { return .init() }
+        guard associatedPressure else { return .init() }
+        guard capabilities.isActive,
+              bridgeGeneration == currentBridgeGeneration,
+              sessionStartUptime == latestSessionStart,
+              eventUptime.isFinite,
+              eventUptime >= sessionStartUptime else { return .init() }
         if externalOwnerActive { return cancelCandidate() }
         guard case .twoFingerForceCandidate(var session) = phase else { return .init() }
-        guard eventUptime >= session.pairStartUptime else { return .init() }
-        session.secondaryDownUptime = eventUptime
-        if case .pressed(let cycleID, let pressedAt, behavior: .unknown, secondaryConfirmed: false, var baseline, let peak, let highFrames) = session.pressState,
-           abs(eventUptime - pressedAt) <= configuration.secondaryRoutePairingWindow {
+        guard eventUptime >= session.pairStartUptime,
+              eventUptime > session.lastCompletedCycleReleaseUptime else { return .init() }
+        switch session.pressState {
+        case .pressed(let cycleID, let pressedAt, behavior: .unknown, secondaryConfirmed: false, var baseline, let peak, let highFrames):
+            // Allow late-delivered rightDown whose acquisition timestamp slightly precedes
+            // stage-1 (`pressedAt`) within `secondaryRoutePairingWindow` of the same open cycle.
+            guard abs(eventUptime - pressedAt) <= configuration.secondaryRoutePairingWindow else { return .init() }
+            session.secondaryDownUptime = eventUptime
             if baseline <= 0 {
                 baseline = resolvedBaselineForce(for: session, observedFrame: observedFrame)
             }
@@ -1246,8 +1273,14 @@ final class DiscreteGestureRecognizer {
                 peakForce: peak,
                 highForceFrames: highFrames
             )
+            phase = .twoFingerForceCandidate(session)
+        case .ready:
+            guard eventUptime >= lastInputUptime else { return .init() }
+            session.secondaryDownUptime = eventUptime
+            phase = .twoFingerForceCandidate(session)
+        default:
+            break
         }
-        phase = .twoFingerForceCandidate(session)
         return .init()
     }
 
@@ -1525,12 +1558,12 @@ final class DiscreteGestureRecognizer {
                 }
                 lastInputUptime = uptime
                 result.cancelPressTimeout = true
-                rearmTwoFinger(&session)
+                rearmTwoFinger(&session, releasedAt: uptime)
                 phase = .twoFingerForceCandidate(session)
             case .deepAwaitingRelease:
                 guard isStage0 else { return result }
                 lastInputUptime = uptime
-                rearmTwoFinger(&session)
+                rearmTwoFinger(&session, releasedAt: uptime)
                 phase = .twoFingerForceCandidate(session)
             }
         default:
@@ -1554,10 +1587,11 @@ final class DiscreteGestureRecognizer {
         session.pressPathLength = 0
     }
 
-    private func rearmTwoFinger(_ session: inout TwoFingerForceSession) {
+    private func rearmTwoFinger(_ session: inout TwoFingerForceSession, releasedAt: TimeInterval) {
         session.pressState = .ready
         session.requiresStage1ForNextForce = true
         session.secondaryDownUptime = nil
+        session.lastCompletedCycleReleaseUptime = max(session.lastCompletedCycleReleaseUptime, releasedAt)
         session.startCentroid = session.latestCentroid
         session.startPositions = session.latestPositions
         session.maxCentroidDisplacement = 0
@@ -1614,6 +1648,35 @@ final class DiscreteGestureRecognizer {
 
     private func scaledDistance(dx: Float, dy: Float, verticalScale: Float? = nil) -> Float {
         hypot(dx, dy * (verticalScale ?? configuration.verticalScale))
+    }
+
+    /// Evaluates whether the retained pair exceeded 2->3 promotion movement bounds,
+    /// including their positions on the incoming 3-finger landing frame itself (M4).
+    private func pairExceededPromotionMotion(frameContacts: [ContactSnapshot],
+                                             pairIDs: Set<Int32>,
+                                             startPositions: [Int32: (x: Float, y: Float)],
+                                             startCentroid: (x: Float, y: Float),
+                                             verticalScale: Float,
+                                             priorMaxCentroid: Float,
+                                             priorMaxFinger: Float) -> Bool {
+        let retained = frameContacts.filter { pairIDs.contains($0.id) }
+        guard retained.count == 2 else { return true }
+        guard retained.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else { return true }
+        let cx = (retained[0].x + retained[1].x) * 0.5
+        let cy = (retained[0].y + retained[1].y) * 0.5
+        let currentCentroidDist = scaledDistance(
+            dx: cx - startCentroid.x,
+            dy: cy - startCentroid.y,
+            verticalScale: verticalScale
+        )
+        let maxCentroid = max(priorMaxCentroid, currentCentroidDist)
+        var maxFinger = priorMaxFinger
+        for c in retained {
+            guard let start = startPositions[c.id] else { return true }
+            let d = scaledDistance(dx: c.x - start.x, dy: c.y - start.y, verticalScale: verticalScale)
+            maxFinger = max(maxFinger, d)
+        }
+        return maxCentroid > 0.03 || maxFinger > 0.04
     }
 
     private var pressTimeout: DiscretePressTimeoutSchedule? {
@@ -1756,6 +1819,7 @@ final class DiscreteGestureRecognizer {
             prePressForce: initialForce,
             latestPairForce: initialForce,
             secondaryDownUptime: nil,
+            lastCompletedCycleReleaseUptime: -.infinity,
             everPhysicalPress: false,
             requiresStage1ForNextForce: false,
             canForceClick: canForce,

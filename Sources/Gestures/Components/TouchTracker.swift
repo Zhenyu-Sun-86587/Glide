@@ -9,7 +9,7 @@ enum DiscretePressureBehavior: Equatable {
 
 enum DiscreteInput: Equatable {
     case pressure(stage: Int, behavior: DiscretePressureBehavior)
-    case secondaryDown
+    case secondaryDown(associatedPressure: Bool)
     case mouseUp(secondary: Bool)
     case cancel
 }
@@ -25,16 +25,29 @@ final class DiscreteFrameDelivery {
         self.isRedundantMotion = isRedundantMotion
     }
 
-    // Only the frame is read on the producer thread. Observations belong to main.
+    // Only the frame is read on the producer thread. Observations belong to main,
+    // except `hasObservedInputs` which is guarded by `inputLock` so queue overflow
+    // never drops a packet carrying attached HID observations.
+    private let inputLock = NSLock()
     private var processed = false
     private var pending: [(DiscreteInput, TimeInterval)] = []
+
+    var hasPendingInputs: Bool {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        return !pending.isEmpty
+    }
 
     func observe(_ input: DiscreteInput, at uptime: TimeInterval,
                  deliver: (DiscreteInput, TimeInterval) -> Void) {
         guard !isRedundantMotion else { return }
+        inputLock.lock()
         if processed {
+            inputLock.unlock()
             deliver(input, uptime)
-        } else if pending.last?.0 != .cancel {
+            return
+        }
+        if pending.last?.0 != .cancel {
             if let last = pending.indices.last, pending[last].0 == input {
                 pending[last].1 = min(pending[last].1, uptime)
             } else if pending.count >= 16 {
@@ -43,14 +56,18 @@ final class DiscreteFrameDelivery {
                 pending.append((input, uptime))
             }
         }
+        inputLock.unlock()
     }
 
     func didProcessFrame(deliver: (DiscreteInput, TimeInterval) -> Void) {
+        inputLock.lock()
         processed = true
+        let batch = pending
+        pending.removeAll()
+        inputLock.unlock()
         // Several monitor callbacks can overtake the same queued raw frame.
         // Resolve their original event order, retaining delivery order on ties.
-        for (input, uptime) in pending.sorted(by: { $0.1 < $1.1 }) { deliver(input, uptime) }
-        pending.removeAll()
+        for (input, uptime) in batch.sorted(by: { $0.1 < $1.1 }) { deliver(input, uptime) }
     }
 
 }
@@ -70,6 +87,11 @@ enum TouchTracker {
         let generation: UInt64
         let discrete: DiscreteFrameDelivery?
         let legacy: TouchFrameData?
+        /// True on session onset, terminal all-up, contact count changes, ID changes,
+        /// or >3 excursions so queue overflow never silently erases ownership-critical boundaries (H3).
+        let isSemanticBoundary: Bool
+        /// Set if extreme queue saturation forced truncating boundary history so main resyncs cleanly.
+        let requiresOverflowCancel: Bool
     }
 
     static let stateLock = NSLock()
@@ -78,13 +100,41 @@ enum TouchTracker {
     private static var frameDispatchScheduled = false
     private static let maxPendingEnginePackets = 512
 
+    private static func isBoundaryPacket(discrete: DiscreteFrameDelivery?,
+                                         legacy: TouchFrameData?,
+                                         previous: EngineFramePacket?) -> Bool {
+        if let raw = discrete?.frame {
+            if raw.rawActiveCount == 0 || raw.rawActiveCount > 3 { return true }
+            guard let prevRaw = previous?.discrete?.frame else { return true }
+            if prevRaw.sessionStartUptime != raw.sessionStartUptime { return true }
+            if prevRaw.rawActiveCount != raw.rawActiveCount { return true }
+            let curIDs = Set(raw.contacts.map(\.id))
+            let prevIDs = Set(prevRaw.contacts.map(\.id))
+            if curIDs != prevIDs { return true }
+        }
+        if let leg = legacy {
+            if leg.count < 3 || leg.rawActiveCount == 0 || leg.rawActiveCount > 3 { return true }
+            guard let prevLeg = previous?.legacy else { return true }
+            if prevLeg.sessionStartUptime != leg.sessionStartUptime { return true }
+            if prevLeg.count != leg.count || prevLeg.rawActiveCount != leg.rawActiveCount { return true }
+        }
+        return false
+    }
+
     fileprivate static func enqueueEnginePacket(discrete: DiscreteFrameDelivery?,
                                                 legacy: TouchFrameData?,
                                                 generation: UInt64,
                                                 discreteActive: Bool) {
         guard discrete != nil || legacy != nil else { return }
-        let packet = EngineFramePacket(generation: generation, discrete: discrete, legacy: legacy)
         frameDispatchLock.lock()
+        let isBoundary = isBoundaryPacket(discrete: discrete, legacy: legacy, previous: pendingEnginePackets.last)
+        let packet = EngineFramePacket(
+            generation: generation,
+            discrete: discrete,
+            legacy: legacy,
+            isSemanticBoundary: isBoundary,
+            requiresOverflowCancel: false
+        )
         // When discrete gestures are inactive, preserve legacy backpressure coalescing
         // for consecutive 3+ finger non-terminal frames within the same physical session.
         // Whenever discrete is active or a boundary/terminal occurs, keep strict FIFO
@@ -103,14 +153,26 @@ enum TouchTracker {
             pendingEnginePackets[pendingEnginePackets.count - 1] = packet
         } else {
             if pendingEnginePackets.count >= maxPendingEnginePackets {
-                // Bound memory under extreme main-thread stalls by trimming only the
-                // oldest non-terminal intermediate motion packet, never terminals/boundaries.
+                // First prefer evicting an interior steady-state motion packet with no
+                // semantic boundary and no attached HID observations.
                 if let dropIndex = pendingEnginePackets.firstIndex(where: {
-                    let rawNonTerminal = ($0.discrete?.frame.rawActiveCount ?? 0) > 0
-                    let legacyNonTerminal = ($0.legacy?.count ?? 3) >= 3 && ($0.legacy?.rawActiveCount ?? 3) > 0
-                    return rawNonTerminal && legacyNonTerminal
+                    !$0.isSemanticBoundary && ($0.discrete?.hasPendingInputs != true)
                 }) {
                     pendingEnginePackets.remove(at: dropIndex)
+                } else {
+                    // Pathological saturation of 512+ boundary/input packets: enforce the
+                    // hard cap and inject a resync/cancel marker so truncated history can
+                    // never fabricate a false match (H3).
+                    pendingEnginePackets.removeFirst()
+                    if let first = pendingEnginePackets.first {
+                        pendingEnginePackets[0] = EngineFramePacket(
+                            generation: first.generation,
+                            discrete: first.discrete,
+                            legacy: first.legacy,
+                            isSemanticBoundary: true,
+                            requiresOverflowCancel: true
+                        )
+                    }
                 }
             }
             pendingEnginePackets.append(packet)
@@ -137,6 +199,9 @@ enum TouchTracker {
 
             guard packet.generation == currentBridgeGeneration() else { continue }
             let engine = GestureEngine.shared
+            if packet.requiresOverflowCancel {
+                engine.handleQueueOverflowResync()
+            }
             if let delivery = packet.discrete {
                 engine.onDiscreteTouchFrame(delivery.frame)
                 delivery.didProcessFrame { engine.applyDiscreteInput($0, at: $1, frame: delivery.frame) }
@@ -145,6 +210,12 @@ enum TouchTracker {
                 engine.onTouches(legacy)
             }
         }
+    }
+
+    static var pendingEnginePacketCountForTest: Int {
+        frameDispatchLock.lock()
+        defer { frameDispatchLock.unlock() }
+        return pendingEnginePackets.count
     }
 
     fileprivate static var _deviceFingerCounts: [UnsafeMutableRawPointer: Int] = [:]
@@ -548,6 +619,7 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
                 count: 0, cx: 0, cy: 0, spread: 0, coherence: 1,
                 bridgeGeneration: generation,
                 sessionStartUptime: sessionStartUptime,
+                acquisitionUptime: sampleUptime,
                 rawActiveCount: count,
                 acquisitionSequence: sequence
             )
@@ -634,6 +706,7 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
                 count: activeCount, cx: cx, cy: cy, spread: spread, coherence: coherence,
                 bridgeGeneration: generation,
                 sessionStartUptime: sessionStartUptime,
+                acquisitionUptime: sampleUptime,
                 rawActiveCount: count,
                 acquisitionSequence: sequence
             )

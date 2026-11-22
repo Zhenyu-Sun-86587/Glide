@@ -74,6 +74,10 @@ bool GLDTDeviceIsBuiltIn(void);
 /// Apple Force Touch secondary-route hardware pressure crossing.
 bool GLDTDeviceSupportsCalibratedSecondaryForce(void);
 
+/// Returns the active multitouch device's family ID (`MTDeviceGetFamilyID`),
+/// or 0 when unavailable.
+int32_t GLDTGetActiveDeviceFamilyID(void);
+
 /// Returns the active multitouch device's IORegistry Multitouch ID (`MTDeviceGetDeviceID`),
 /// or 0 when unavailable, so `HapticEngine` can target the matching pad's actuator.
 uint64_t GLDTGetActiveDeviceID(void);
@@ -86,6 +90,7 @@ bool GLDTTestAttach(
     void *context,
     bool supports_force,
     bool is_built_in,
+    int32_t family_id,
     double width_mm,
     double height_mm
 );

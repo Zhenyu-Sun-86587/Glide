@@ -56,7 +56,13 @@ typedef bool (*MTDeviceIsRunningFunction)(MTDeviceRef);
 typedef int32_t (*MTDeviceGetSurfaceDimensionsFunction)(MTDeviceRef, int32_t *, int32_t *);
 typedef int32_t (*MTDeviceSupportsForceFunction)(MTDeviceRef);
 typedef int32_t (*MTDeviceIsBuiltInFunction)(MTDeviceRef);
+typedef int32_t (*MTDeviceGetFamilyIDFunction)(MTDeviceRef, int32_t *);
 typedef int32_t (*MTDeviceGetDeviceIDFunction)(MTDeviceRef, uint64_t *);
+
+// Measured built-in Apple Force Touch trackpad family validated against live
+// MTRegisterForceCentroidCallback correlation (r = 0.99970) on macOS arm64.
+// Unmeasured built-in or external families stay on native-stage-only Force Click (M6).
+static const int32_t kCalibratedBuiltInForceFamilyID = 0x72;
 
 static const char *framework_path =
     "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport";
@@ -76,6 +82,7 @@ static MTDeviceIsRunningFunction device_is_running = NULL;
 static MTDeviceGetSurfaceDimensionsFunction get_surface_dimensions = NULL;
 static bool device_supports_force = false;
 static bool device_is_built_in = false;
+static int32_t active_family_id = 0;
 static uint64_t active_device_id = 0;
 static bool test_surface_override = false;
 static double test_surface_width_mm = 0.0;
@@ -89,8 +96,10 @@ static int32_t last_forwarded_identifiers[32];
 static float last_forwarded_x[32];
 static float last_forwarded_y[32];
 static float last_forwarded_force_sum = 0;
+static float force_elevated_peak = 0.0f;
 static float pinch_initial_radius = 0.0f;
 static float last_forwarded_pinch_radius = 0.0f;
+static bool last_radial_qualified = false;
 static int32_t pinch_confirm_forwarded = 0;
 static int32_t force_confirm_forwarded = 0;
 static GLDTStatus last_start_status = GLDTStatusStartFailed;
@@ -241,8 +250,10 @@ static void reset_forwarding_state_locked(void) {
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;
     last_forwarded_force_sum = 0.0f;
+    force_elevated_peak = 0.0f;
     pinch_initial_radius = 0.0f;
     last_forwarded_pinch_radius = 0.0f;
+    last_radial_qualified = false;
     pinch_confirm_forwarded = 0;
     force_confirm_forwarded = 0;
 }
@@ -291,7 +302,7 @@ static int contact_frame_callback(
         return 0;
     }
     bool supports_force = device_supports_force;
-    bool calibrated_secondary_force = supports_force && device_is_built_in;
+    bool calibrated_secondary_force = supports_force && device_is_built_in && active_family_id == kCalibratedBuiltInForceFamilyID;
     float vertical_scale = cached_vertical_scale;
     if (active_count > 0 && session_start_uptime == 0) {
         double received = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
@@ -377,6 +388,8 @@ static int contact_frame_callback(
         if (boundary) {
             pinch_initial_radius = current_radius;
             last_forwarded_pinch_radius = current_radius;
+            last_radial_qualified = false;
+            force_elevated_peak = 0.0f;
             pinch_confirm_forwarded = 0;
             force_confirm_forwarded = 0;
         }
@@ -395,57 +408,77 @@ static int contact_frame_callback(
         forwarding_gesture = true;
 
         // Forward rising force AND a bounded stream of real stationary sensor ticks
-        // near/above the secondary Force Click threshold so Swift never starves on a
-        // stationary force plateau or small threshold crossing (< 15 units).
+        // near/above the secondary Force Click threshold. Comparing against `force_elevated_peak`
+        // guarantees any new high (even +1 unit from 619->620 at a 400 baseline) resets the
+        // confirmation budget and never starves Swift, while oscillation or long stationary holds
+        // stay silent after `max_confirm_frames` (H4).
         int32_t max_confirm_frames = sparse ? 6 : 4;
         bool force_changed = false;
-        bool force_crossed = false;
+        bool force_new_high = false;
         bool force_confirm = false;
         if (discrete_enabled && active_count == 2 && calibrated_secondary_force) {
             bool force_elevated = active_force_sum >= 450.0f;
             if (!force_elevated) {
                 force_confirm_forwarded = 0;
+                force_elevated_peak = 0.0f;
+            } else if (force_elevated_peak > 0.0f && active_force_sum <= force_elevated_peak - 30.0f) {
+                // Force relaxed significantly within the elevated band; re-arm peak tracking.
+                force_elevated_peak = active_force_sum;
+                force_confirm_forwarded = 0;
             }
-            float force_delta = force_elevated ? 4.0f : 15.0f;
             force_changed =
                 (active_force_sum >= 80.0f || last_forwarded_force_sum >= 80.0f) &&
-                fabsf(active_force_sum - last_forwarded_force_sum) >= force_delta;
-            force_crossed = (last_forwarded_force_sum < 550.0f && active_force_sum >= 550.0f);
+                fabsf(active_force_sum - last_forwarded_force_sum) >= 15.0f;
+            force_new_high = force_elevated && (active_force_sum > force_elevated_peak);
             force_confirm = force_elevated && (force_confirm_forwarded < max_confirm_frames);
         }
 
-        // Forward threshold crossings and bounded real stationary confirmation samples
-        // when 2F/3F radial spread is near or past pinch/spread threshold, then go quiet.
-        bool radial_crossed = false;
+        // Match Swift's exact radial trigger predicate (`abs(log(r/r0)) >= 0.20` AND
+        // `abs(r - r0) >= 0.018`) so hovering just below threshold (e.g. 0.18315 on r0=0.15)
+        // never burns the confirmation budget before crossing to 0.18330 (H4).
+        bool radial_qualifies = false;
+        bool radial_entered = false;
         bool radial_confirm = false;
         if (discrete_enabled && (active_count == 2 || active_count == 3) && pinch_initial_radius >= 0.015f) {
             float radial_delta = fabsf(current_radius - pinch_initial_radius);
-            bool radial_pending = current_radius > 0.0005f && radial_delta >= 0.014f;
-            if (!radial_pending) {
-                pinch_confirm_forwarded = 0;
+            if (current_radius > 0.0005f) {
+                float log_scale = fabsf(logf(current_radius / pinch_initial_radius));
+                radial_qualifies = isfinite(log_scale) && log_scale >= 0.20f && radial_delta >= 0.018f;
             }
-            radial_crossed = radial_pending &&
-                fabsf(last_forwarded_pinch_radius - pinch_initial_radius) < 0.018f &&
-                radial_delta >= 0.018f;
-            radial_confirm = radial_pending && (pinch_confirm_forwarded < max_confirm_frames);
+            if (!radial_qualifies) {
+                pinch_confirm_forwarded = 0;
+                last_radial_qualified = false;
+            } else {
+                radial_entered = !last_radial_qualified;
+                radial_confirm = (pinch_confirm_forwarded < max_confirm_frames);
+            }
         }
 
         should_forward = boundary || (interval_elapsed && (
-            moved || force_changed || force_crossed || force_confirm || radial_crossed || radial_confirm
+            moved || force_changed || force_new_high || force_confirm || radial_entered || radial_confirm
         ));
         if (should_forward) {
             if (!boundary) {
-                if (moved || force_changed || force_crossed) {
+                if (moved || force_changed || force_new_high) {
                     force_confirm_forwarded = 0;
                 } else if (force_confirm) {
                     force_confirm_forwarded++;
                 }
-                if (moved || radial_crossed) {
+                if (radial_entered) {
                     pinch_confirm_forwarded = 0;
-                } else if (radial_confirm) {
-                    pinch_confirm_forwarded++;
+                } else if (radial_qualifies) {
+                    if (!moved && radial_confirm) {
+                        pinch_confirm_forwarded++;
+                    }
+                } else {
+                    pinch_confirm_forwarded = 0;
                 }
             }
+            if (active_count == 2 && calibrated_secondary_force && active_force_sum >= 450.0f &&
+                active_force_sum > force_elevated_peak) {
+                force_elevated_peak = active_force_sum;
+            }
+            last_radial_qualified = radial_qualifies;
             last_forwarded_timestamp = timestamp;
             last_forwarded_force_sum = (active_count == 2 && supports_force) ? active_force_sum : 0.0f;
             last_forwarded_pinch_radius = current_radius;
@@ -464,8 +497,10 @@ static int contact_frame_callback(
         should_forward = should_forward || (discrete_enabled && discrete_session_open);
         discrete_session_open = false;
         last_forwarded_force_sum = 0.0f;
+        force_elevated_peak = 0.0f;
         pinch_initial_radius = 0.0f;
         last_forwarded_pinch_radius = 0.0f;
+        last_radial_qualified = false;
         pinch_confirm_forwarded = 0;
         force_confirm_forwarded = 0;
     } else if (discrete_enabled && should_forward) {
@@ -623,6 +658,8 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
     resolve_symbol(handle, "MTDeviceSupportsForce", (void **)&resolved_supports_force);
     MTDeviceIsBuiltInFunction resolved_is_built_in = NULL;
     resolve_symbol(handle, "MTDeviceIsBuiltIn", (void **)&resolved_is_built_in);
+    MTDeviceGetFamilyIDFunction resolved_get_family_id = NULL;
+    resolve_symbol(handle, "MTDeviceGetFamilyID", (void **)&resolved_get_family_id);
     MTDeviceGetDeviceIDFunction resolved_get_device_id = NULL;
     resolve_symbol(handle, "MTDeviceGetDeviceID", (void **)&resolved_get_device_id);
 
@@ -645,6 +682,10 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
 
     bool supports_force = resolved_supports_force != NULL && resolved_supports_force(created_device) != 0;
     bool built_in = resolved_is_built_in != NULL && resolved_is_built_in(created_device) != 0;
+    int32_t family_id = 0;
+    if (resolved_get_family_id != NULL && resolved_get_family_id(created_device, &family_id) != 0) {
+        family_id = 0;
+    }
     uint64_t device_id = 0;
     if (resolved_get_device_id != NULL && resolved_get_device_id(created_device, &device_id) != 0) {
         device_id = 0;
@@ -676,6 +717,7 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
     get_surface_dimensions = resolved_dimensions;
     device_supports_force = supports_force;
     device_is_built_in = built_in;
+    active_family_id = family_id;
     active_device_id = device_id;
     last_start_status = GLDTStatusAvailable;
     pthread_mutex_unlock(&state_lock);
@@ -728,9 +770,19 @@ bool GLDTDeviceIsBuiltIn(void) {
 
 bool GLDTDeviceSupportsCalibratedSecondaryForce(void) {
     pthread_mutex_lock(&state_lock);
-    bool supported = device != NULL && device_supports_force && device_is_built_in;
+    bool supported = device != NULL
+        && device_supports_force
+        && device_is_built_in
+        && active_family_id == kCalibratedBuiltInForceFamilyID;
     pthread_mutex_unlock(&state_lock);
     return supported;
+}
+
+int32_t GLDTGetActiveDeviceFamilyID(void) {
+    pthread_mutex_lock(&state_lock);
+    int32_t fam = device != NULL ? active_family_id : 0;
+    pthread_mutex_unlock(&state_lock);
+    return fam;
 }
 
 uint64_t GLDTGetActiveDeviceID(void) {
@@ -758,6 +810,7 @@ void GLDTStop(void) {
     device = NULL;
     device_supports_force = false;
     device_is_built_in = false;
+    active_family_id = 0;
     active_device_id = 0;
     unregister_callback = NULL;
     stop_device = NULL;
@@ -791,6 +844,7 @@ bool GLDTTestAttach(
     void *context,
     bool supports_force,
     bool is_built_in,
+    int32_t family_id,
     double width_mm,
     double height_mm
 ) {
@@ -805,6 +859,7 @@ bool GLDTTestAttach(
     client_context = context;
     device_supports_force = supports_force;
     device_is_built_in = is_built_in;
+    active_family_id = family_id;
     active_device_id = 0;
     if (width_mm > 0.0 && height_mm > 0.0) {
         test_surface_override = true;
@@ -856,6 +911,7 @@ void GLDTTestDetach(void) {
         client_context = NULL;
         device_supports_force = false;
         device_is_built_in = false;
+        active_family_id = 0;
         active_device_id = 0;
         test_surface_override = false;
         test_surface_width_mm = 0.0;

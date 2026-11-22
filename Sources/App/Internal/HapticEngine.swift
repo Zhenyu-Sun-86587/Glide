@@ -155,6 +155,10 @@ final class HapticEngine {
     private var fnActuate: ActuateFn?
     private var actuator:  CFTypeRef?
     private var actuatorDeviceID: UInt64 = 0
+    /// True when the active input MT device ID is strictly bound (or uniquely identified).
+    /// When false (e.g. target open failed or multiple pads with unknown source ID),
+    /// device-bound pulses such as `playForceDetent()` stay silent rather than pulsing another pad (L2).
+    private var hasStrictActuatorBinding = false
 
     private init() {
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
@@ -167,31 +171,39 @@ final class HapticEngine {
         openActuator(preferredDeviceID: 0)
     }
 
-    /// Computes actuator selection order when multiple trackpads are attached:
-    /// prefers the input MT device ID first, then falls back to remaining devices.
-    static func preferredActuatorCandidateOrder(preferredDeviceID: UInt64, availableDeviceIDs: [UInt64]) -> [UInt64] {
-        var ordered: [UInt64] = []
+    /// Resolves the strict target actuator device ID for device-bound feedback:
+    /// - If `preferredDeviceID != 0`: ONLY returns `preferredDeviceID` when present (never falls back to another pad).
+    /// - If `preferredDeviceID == 0`: ONLY returns the sole device when `availableDeviceIDs.count == 1`;
+    ///   with 2+ pads and an unknown input device ID, returns `nil` instead of guessing (L2).
+    static func resolveTargetActuatorID(preferredDeviceID: UInt64, availableDeviceIDs: [UInt64]) -> UInt64? {
+        let validIDs = availableDeviceIDs.filter { $0 != 0 }
         if preferredDeviceID != 0 {
-            ordered.append(preferredDeviceID)
+            return validIDs.contains(preferredDeviceID) ? preferredDeviceID : nil
         }
-        for id in availableDeviceIDs where id != 0 && !ordered.contains(id) {
-            ordered.append(id)
-        }
-        return ordered
+        return validIDs.count == 1 ? validIDs[0] : nil
     }
 
     /// Re-associates the actuator with the currently active input MT device ID
     /// (e.g. after bridge start or sleep/wake reconnect when multiple pads exist).
+    /// On failure or ambiguity, invalidates any stale handle instead of pulsing another pad.
     func syncActuator(preferredDeviceID: UInt64) {
         pulseLock.lock()
-        let alreadyMatched = actuator != nil && (preferredDeviceID == 0 || actuatorDeviceID == preferredDeviceID)
+        let alreadyMatched = preferredDeviceID != 0 && actuator != nil && actuatorDeviceID == preferredDeviceID && hasStrictActuatorBinding
         pulseLock.unlock()
         guard !alreadyMatched else { return }
         openActuator(preferredDeviceID: preferredDeviceID)
     }
 
-    /// Enumerate multitouch devices and open the preferred actuating device first,
-    /// falling back to the first remaining actuating device.
+    private func invalidateActuatorLocked() -> CFTypeRef? {
+        let previous = actuator
+        actuator = nil
+        actuatorDeviceID = 0
+        hasStrictActuatorBinding = false
+        return previous
+    }
+
+    /// Enumerates multitouch devices and binds strictly to the resolved target actuator.
+    /// Never silently opens or retains a different trackpad on failure/disconnect (L2).
     private func openActuator(preferredDeviceID: UInt64) {
         guard let create = fnCreate, let open = fnOpen else { return }
         var availableIDs: [UInt64] = []
@@ -210,26 +222,38 @@ final class HapticEngine {
             }
         }
 
-        let candidates = Self.preferredActuatorCandidateOrder(
-            preferredDeviceID: preferredDeviceID,
-            availableDeviceIDs: availableIDs
-        )
-        for deviceID in candidates {
-            guard let candidate = create(deviceID)?.takeRetainedValue() else { continue }
-            if open(candidate) == KERN_SUCCESS {
-                pulseLock.lock()
-                let previous = actuator
-                actuator = candidate
-                actuatorDeviceID = deviceID
-                pulseLock.unlock()
-                if let previous, let close = fnClose {
-                    _ = close(previous)
-                }
-                AppLogger.debug("[Haptic] Actuator open — device 0x\(String(deviceID, radix: 16)) (preferred=0x\(String(preferredDeviceID, radix: 16)))")
-                return
-            }
+        let targetID: UInt64?
+        if preferredDeviceID != 0 {
+            // Try the exact preferred device ID only (never fall back to a different trackpad).
+            targetID = preferredDeviceID
+        } else {
+            targetID = Self.resolveTargetActuatorID(preferredDeviceID: 0, availableDeviceIDs: availableIDs)
         }
-        AppLogger.debug("[Haptic] No actuator — using NSHapticFeedbackManager fallback")
+
+        if let deviceID = targetID,
+           let candidate = create(deviceID)?.takeRetainedValue(),
+           open(candidate) == KERN_SUCCESS {
+            pulseLock.lock()
+            let previous = actuator
+            actuator = candidate
+            actuatorDeviceID = deviceID
+            hasStrictActuatorBinding = true
+            pulseLock.unlock()
+            if let previous, let close = fnClose {
+                _ = close(previous)
+            }
+            AppLogger.debug("[Haptic] Actuator open — device 0x\(String(deviceID, radix: 16)) (preferred=0x\(String(preferredDeviceID, radix: 16)))")
+            return
+        }
+
+        // Open failed or target ambiguous among multiple pads: invalidate stale actuator handle.
+        pulseLock.lock()
+        let stale = invalidateActuatorLocked()
+        pulseLock.unlock()
+        if let stale, let close = fnClose {
+            _ = close(stale)
+        }
+        AppLogger.debug("[Haptic] Actuator unbound (preferred=0x\(String(preferredDeviceID, radix: 16)), available=\(availableIDs.count))")
     }
 
     // MARK: Playback
@@ -238,12 +262,24 @@ final class HapticEngine {
         play(Settings.shared.hapticPattern(for: event))
     }
 
-    /// Fires a single immediate crisp Force Touch stage-2 detent pulse when macOS
-    /// suppresses native deep-click actuation (e.g., 2-finger secondary-route Force Click).
+    /// Fires a single immediate crisp Force Touch stage-2 detent pulse on the
+    /// originating trackpad when macOS suppresses native deep-click actuation.
+    /// Skips the pulse rather than vibrating another device if the target actuator
+    /// could not be bound cleanly (L2).
     func playForceDetent() {
         guard Settings.shared.hapticFeedbackEnabled else { return }
-        AppLogger.diagnostic("[Haptic] Synthetic force detent (privateActuator=\(actuator != nil))")
-        pulse(.strong)
+        pulseLock.lock()
+        let bound = actuator != nil && hasStrictActuatorBinding
+        let boundActuator = actuator
+        let actuate = fnActuate
+        let ok: Bool
+        if bound, let boundActuator, let actuate {
+            ok = actuate(boundActuator, HapticStrength.strong.actuationID, 0, 0, 0) == KERN_SUCCESS
+        } else {
+            ok = false
+        }
+        pulseLock.unlock()
+        AppLogger.diagnostic("[Haptic] Synthetic force detent (bound=\(bound), ok=\(ok))")
     }
 
     func play(_ pattern: HapticPattern) {

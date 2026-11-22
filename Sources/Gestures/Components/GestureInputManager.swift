@@ -351,14 +351,15 @@ final class GestureInputManager {
             case .rightMouseUp: label = "rightUp"
             default: label = "mouse"
             }
+            let associatedPressure = NSEvent(cgEvent: event)?.associatedEventsMask.contains(.pressure) == true
             let uptimeText = uptime.map { String(format: "%.6f", $0) } ?? "invalid(raw=\(event.timestamp))"
-            AppLogger.diagnostic("[Input] HID \(label) t=\(uptimeText) mousePressure=\(event.getDoubleValueField(.mouseEventPressure)) associatedPressure=\(NSEvent(cgEvent: event)?.associatedEventsMask.contains(.pressure) == true)")
+            AppLogger.diagnostic("[Input] HID \(label) t=\(uptimeText) mousePressure=\(event.getDoubleValueField(.mouseEventPressure)) associatedPressure=\(associatedPressure)")
             guard observesDiscretePointer, let uptime else { return }
             switch type {
             case .leftMouseUp:
                 engine?.observeDiscreteInput(.mouseUp(secondary: false), uptime: uptime)
             case .rightMouseDown:
-                engine?.observeDiscreteInput(.secondaryDown, uptime: uptime)
+                engine?.observeDiscreteInput(.secondaryDown(associatedPressure: associatedPressure), uptime: uptime)
             case .rightMouseUp:
                 engine?.observeDiscreteInput(.mouseUp(secondary: true), uptime: uptime)
             default:
@@ -429,7 +430,7 @@ final class GestureInputManager {
                 case .leftMouseUp:
                     self.engine?.observeDiscreteInput(.mouseUp(secondary: false), uptime: uptime)
                 case .rightMouseDown:
-                    self.engine?.observeDiscreteInput(.secondaryDown, uptime: uptime)
+                    self.engine?.observeDiscreteInput(.secondaryDown(associatedPressure: event.associatedEventsMask.contains(.pressure)), uptime: uptime)
                 case .rightMouseUp:
                     self.engine?.observeDiscreteInput(.mouseUp(secondary: true), uptime: uptime)
                 default:
@@ -491,7 +492,7 @@ final class GestureInputManager {
                     self.engine?.observeDiscreteInput(.mouseUp(secondary: false), uptime: uptime)
                 case .rightMouseDown:
                     self.dragObserved = false
-                    self.engine?.observeDiscreteInput(.secondaryDown, uptime: uptime)
+                    self.engine?.observeDiscreteInput(.secondaryDown(associatedPressure: event.associatedEventsMask.contains(.pressure)), uptime: uptime)
                 case .rightMouseUp:
                     self.dragObserved = false
                     self.engine?.observeDiscreteInput(.mouseUp(secondary: true), uptime: uptime)
