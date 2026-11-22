@@ -29,6 +29,7 @@ struct GlideConfig {
         var debugLogging: Bool = false
         var launchAtLogin: Bool = false
         var autoDisableNativeGestures: Bool = false
+        var language: String = AppLanguage.system.rawValue
     }
 
     struct AppSwitcher {
@@ -83,11 +84,28 @@ struct GlideConfig {
         var swipeCoherenceThreshold: Float = 0.30
         var swipeAngleTolerance: Float = 45.0
         var tapHoldDuration: Double = 0.5
+        var singleFingerCornerReach = GestureTuning.defaultSingleFingerCornerReach
+        var singleFingerCornerWidth: Float?
+        var singleFingerCornerHeight: Float?
         var forceClickCornerMargin: Float = 0.35
-        var forceClickMarginLeft: Float = 0.35
-        var forceClickMarginRight: Float = 0.35
-        var forceClickMarginTop: Float = 0.35
-        var forceClickMarginBottom: Float = 0.35
+        var forceClickMarginLeft: Float?
+        var forceClickMarginRight: Float?
+        var forceClickMarginTop: Float?
+        var forceClickMarginBottom: Float?
+
+        var resolvedSingleFingerCornerWidth: Float {
+            singleFingerCornerWidth ?? singleFingerCornerReach
+        }
+        var resolvedSingleFingerCornerHeight: Float {
+            singleFingerCornerHeight ?? singleFingerCornerReach
+        }
+
+        var resolvedForceClickMargin: EdgeMargin {
+            EdgeMargin(left: forceClickMarginLeft ?? forceClickCornerMargin,
+                       right: forceClickMarginRight ?? forceClickCornerMargin,
+                       top: forceClickMarginTop ?? forceClickCornerMargin,
+                       bottom: forceClickMarginBottom ?? forceClickCornerMargin)
+        }
         var edgeMarginEnabled: Bool = true
         var edgeMarginLeft: Float = 0.0
         var edgeMarginRight: Float = 0.0
@@ -203,6 +221,7 @@ extension GlideConfig {
         cfg.preferences.debugLogging     = s.debugLoggingEnabled
         cfg.preferences.launchAtLogin    = s.launchAtLoginEnabled
         cfg.preferences.autoDisableNativeGestures = s.autoDisableNativeGestures
+        cfg.preferences.language         = s.language.rawValue
 
         cfg.appSwitcher.enabled = s.appSwitcher.enabled
         cfg.appSwitcher.style   = s.appSwitcher.style.rawValue
@@ -249,6 +268,9 @@ extension GlideConfig {
         cfg.tuning.swipeCoherenceThreshold   = t.swipeCoherenceThreshold
         cfg.tuning.swipeAngleTolerance       = t.swipeAngleTolerance
         cfg.tuning.tapHoldDuration           = t.tapHoldDuration
+        cfg.tuning.singleFingerCornerReach   = t.singleFingerCornerWidth
+        cfg.tuning.singleFingerCornerWidth   = t.singleFingerCornerWidth
+        cfg.tuning.singleFingerCornerHeight  = t.singleFingerCornerHeight
         cfg.tuning.forceClickMarginLeft      = t.forceClickMargin.left
         cfg.tuning.forceClickMarginRight     = t.forceClickMargin.right
         cfg.tuning.forceClickMarginTop       = t.forceClickMargin.top
@@ -338,7 +360,7 @@ extension GlideConfig {
     func toTrackPoint() -> TrackPointSettings {
         var p = TrackPointSettings()
         p.enabled            = trackPoint.enabled
-        p.activationMode     = TrackPointActivationMode(rawValue: trackPoint.activationMode) ?? .twoFingerHold
+        p.activationMode     = TrackPointActivationMode(rawValue: trackPoint.activationMode) ?? p.activationMode
         p.zone               = TrackpadZone(yamlValue: trackPoint.zone) ?? .bottomRight
         p.zoneSize           = trackPoint.zoneSize
         p.activationDelay    = trackPoint.activationDelay
@@ -409,11 +431,9 @@ extension GlideConfig {
         t.swipeCoherenceThreshold   = tuning.swipeCoherenceThreshold
         t.swipeAngleTolerance       = tuning.swipeAngleTolerance
         t.tapHoldDuration           = tuning.tapHoldDuration
-        // If a new field was read, use it. Otherwise fall back to the legacy forceClickCornerMargin, which defaults to 0.35.
-        t.forceClickMargin.left     = tuning.forceClickMarginLeft != 0.35 ? tuning.forceClickMarginLeft : tuning.forceClickCornerMargin
-        t.forceClickMargin.right    = tuning.forceClickMarginRight != 0.35 ? tuning.forceClickMarginRight : tuning.forceClickCornerMargin
-        t.forceClickMargin.top      = tuning.forceClickMarginTop != 0.35 ? tuning.forceClickMarginTop : tuning.forceClickCornerMargin
-        t.forceClickMargin.bottom   = tuning.forceClickMarginBottom != 0.35 ? tuning.forceClickMarginBottom : tuning.forceClickCornerMargin
+        t.singleFingerCornerWidth   = tuning.resolvedSingleFingerCornerWidth
+        t.singleFingerCornerHeight  = tuning.resolvedSingleFingerCornerHeight
+        t.forceClickMargin = tuning.resolvedForceClickMargin
         t.edgeMarginEnabled         = tuning.edgeMarginEnabled
         t.edgeMargin.left           = tuning.edgeMarginLeft
         t.edgeMargin.right          = tuning.edgeMarginRight
@@ -488,7 +508,13 @@ extension GlideConfig {
             )
             rule.hapticPattern = g.haptic.flatMap(HapticPattern.init(rawValue:))
             if direction.supportsZone(forFingers: g.fingers) {
-                rule.zone = TrackpadZone(yamlValue: g.zone) ?? .any
+                let zone = TrackpadZone(yamlValue: g.zone)
+                rule.zone = zone ?? .any
+                // A two-contact action needs an explicit scope. A missing or
+                // mistyped zone must not activate an anywhere binding on import.
+                if !rule.isKeyboardBinding, direction == .forceClick, g.fingers == 2, zone == nil {
+                    rule.isEnabled = false
+                }
             }
             return GestureRule.migratingLegacyAppFilter(rule)
         }
@@ -551,6 +577,7 @@ enum GlideConfigSerializer {
             "    debug_logging: \(config.preferences.debugLogging ? "true" : "false")",
             "    launch_at_login: \(config.preferences.launchAtLogin ? "true" : "false")",
             "    auto_disable_native_gestures: \(config.preferences.autoDisableNativeGestures ? "true" : "false")",
+            "    language: \(config.preferences.language)",
             "",
             "  # ── Haptic patterns (per event) ────────────────────",
             "  haptics:",
@@ -637,11 +664,13 @@ enum GlideConfigSerializer {
             "    swipe_coherence_threshold: \(fmt(config.tuning.swipeCoherenceThreshold))",
             "    swipe_angle_tolerance: \(String(format: "%.1f", config.tuning.swipeAngleTolerance))",
             "    tap_hold_duration: \(String(format: "%.2f", config.tuning.tapHoldDuration))",
+            "    single_finger_corner_width: \(fmt(config.tuning.resolvedSingleFingerCornerWidth))",
+            "    single_finger_corner_height: \(fmt(config.tuning.resolvedSingleFingerCornerHeight))",
             "    force_click_margin:",
-            "      left: \(fmt(config.tuning.forceClickMarginLeft))",
-            "      right: \(fmt(config.tuning.forceClickMarginRight))",
-            "      top: \(fmt(config.tuning.forceClickMarginTop))",
-            "      bottom: \(fmt(config.tuning.forceClickMarginBottom))",
+            "      left: \(fmt(config.tuning.resolvedForceClickMargin.left))",
+            "      right: \(fmt(config.tuning.resolvedForceClickMargin.right))",
+            "      top: \(fmt(config.tuning.resolvedForceClickMargin.top))",
+            "      bottom: \(fmt(config.tuning.resolvedForceClickMargin.bottom))",
             "",
             "    edge_margin:",
             "      enabled: \(config.tuning.edgeMarginEnabled ? "true" : "false")",
@@ -862,6 +891,7 @@ enum GlideConfigParser {
             case "debug_logging":    prefs.debugLogging    = boolVal(val)   ?? prefs.debugLogging
             case "launch_at_login":  prefs.launchAtLogin   = boolVal(val)   ?? prefs.launchAtLogin
             case "auto_disable_native_gestures": prefs.autoDisableNativeGestures = boolVal(val) ?? prefs.autoDisableNativeGestures
+            case "language":         prefs.language        = stringVal(val) ?? prefs.language
             default: break
             }
             i += 1
@@ -1063,6 +1093,9 @@ enum GlideConfigParser {
             case "swipe_coherence_threshold":    tuning.swipeCoherenceThreshold   = floatVal(val)  ?? tuning.swipeCoherenceThreshold
             case "swipe_angle_tolerance":        tuning.swipeAngleTolerance       = floatVal(val)  ?? tuning.swipeAngleTolerance
             case "tap_hold_duration":            tuning.tapHoldDuration           = doubleVal(val) ?? tuning.tapHoldDuration
+            case "single_finger_corner_reach":   tuning.singleFingerCornerReach   = floatVal(val)  ?? tuning.singleFingerCornerReach
+            case "single_finger_corner_width":   tuning.singleFingerCornerWidth   = floatVal(val)  ?? tuning.singleFingerCornerWidth
+            case "single_finger_corner_height":  tuning.singleFingerCornerHeight  = floatVal(val)  ?? tuning.singleFingerCornerHeight
             case "force_click_corner_margin":    tuning.forceClickCornerMargin    = floatVal(val)  ?? tuning.forceClickCornerMargin
             case "force_click_margin":
                 let marginIndent = ind

@@ -30,6 +30,7 @@ struct GestureAnimationView: View {
     var showLabel: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appearsActive) private var windowAppearsActive
 
     // Dimensions calibrated to match macOS System Settings preview aspect ratio
     private let trackpadWidth: CGFloat = 218
@@ -99,10 +100,10 @@ struct GestureAnimationView: View {
                 }
 
                 // Animated finger cluster and ripples
-                if reduceMotion {
+                if reduceMotion || !windowAppearsActive {
                     staticGestureContent
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                         let time = context.date.timeIntervalSinceReferenceDate
                         let progress = (time.truncatingRemainder(dividingBy: cycleDuration)) / cycleDuration
                         animatedGestureContent(progress: progress)
@@ -151,7 +152,7 @@ struct GestureAnimationView: View {
         HStack(spacing: 3) {
             Image(systemName: speedIconName)
                 .font(.system(size: 8.5, weight: .bold))
-            Text(speed.rawValue.capitalized)
+            Text(speed.localizedName)
                 .font(.system(size: 9.5, weight: .medium))
         }
         .foregroundStyle(speedColor)
@@ -171,7 +172,7 @@ struct GestureAnimationView: View {
         HStack(spacing: 3) {
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 8.5, weight: .bold))
-            Text("Continuous")
+            Text(L("Continuous", "连续"))
                 .font(.system(size: 9.5, weight: .medium))
         }
         .foregroundStyle(Color.accentColor)
@@ -256,7 +257,7 @@ struct GestureAnimationView: View {
             VStack {
                 Spacer()
                 HStack {
-                    Text(zone.rawValue)
+                    Text(zone.localizedName)
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 4)
@@ -769,7 +770,8 @@ struct GestureAnimationView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text("\(fingerCount)-finger \(direction.rawValue.lowercased())")
+                Text(L("\(fingerCount)-finger \(direction.rawValue.lowercased())",
+                       "\(fingerCount) 指 · \(direction.localizedName)"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
 
@@ -777,7 +779,7 @@ struct GestureAnimationView: View {
                     Text("•")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
-                    Text(speed.rawValue.capitalized)
+                    Text(speed.localizedName)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(speedColor)
                 }
@@ -786,7 +788,7 @@ struct GestureAnimationView: View {
                     Text("•")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
-                    Text(zone.rawValue)
+                    Text(zone.localizedName)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -801,7 +803,7 @@ struct GestureAnimationView: View {
                 HStack(spacing: 3) {
                     Image(systemName: action.iconName)
                         .font(.system(size: 10))
-                    Text(action.rawValue)
+                    Text(action.localizedName)
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                 }

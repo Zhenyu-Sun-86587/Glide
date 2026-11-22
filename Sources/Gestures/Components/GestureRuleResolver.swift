@@ -77,7 +77,7 @@ final class GestureRuleResolver {
         }
     }
 
-    /// Resolves a corner-scoped discrete gesture (e.g. 1-finger corner Tap or Hold).
+    /// Resolves a corner-scoped discrete gesture (1-finger corner Tap, Hold, Click, or Force Click).
     /// Requires an exact corner match; does not fall back to `.any`.
     static func discreteCornerRule(
         fingers: Int,
@@ -85,7 +85,8 @@ final class GestureRuleResolver {
         zone: TrackpadZone,
         modifiers: CapturedModifiers
     ) -> GestureRule? {
-        guard fingers == 1, direction == .tap || direction == .tapHold,
+        guard fingers == 1,
+              direction == .tap || direction == .tapHold || direction == .click || direction == .forceClick,
               TrackpadZone.cornerCases.contains(zone) else { return nil }
         let matching = matchingRules(fingers: fingers, direction: direction, modifiers: modifiers)
         return matching.last(where: { $0.zone == zone })
@@ -102,9 +103,15 @@ final class GestureRuleResolver {
                     capabilities.tapZones.insert(rule.zone)
                 case .tapHold:
                     capabilities.holdZones.insert(rule.zone)
+                case .click:
+                    capabilities.clickZones.insert(rule.zone)
+                case .forceClick:
+                    capabilities.forceClickZones.insert(rule.zone)
                 default:
                     break
                 }
+            } else if rule.fingers == 2, rule.direction == .forceClick {
+                capabilities.twoFingerForceZones.insert(rule.zone)
             }
         }
         return capabilities
@@ -113,7 +120,7 @@ final class GestureRuleResolver {
     /// Fewest simultaneous contacts required by any active low-finger gesture rule,
     /// or `nil` when all active rules require 3+ fingers.
     static func minimumDiscreteRuleFingers(in rules: [GestureRule] = Settings.shared.rules) -> Int? {
-        discreteGestureCapabilities(in: rules).needsOneFinger ? 1 : nil
+        discreteGestureCapabilities(in: rules).minimumRequiredFingers
     }
 
     static func hasAnySwipeRule(fingers: Int) -> Bool {

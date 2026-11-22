@@ -21,14 +21,18 @@ struct GesturesTab: View {
             if let f = fingerFilter, group.fingers != f { return nil }
             let rules = q.isEmpty ? group.rules : group.rules.filter {
                 $0.displayName.lowercased().contains(q)
+                || $0.localizedDisplayName.lowercased().contains(q)
                 || $0.action.rawValue.lowercased().contains(q)
+                || $0.action.localizedName.lowercased().contains(q)
                 || $0.direction.rawValue.lowercased().contains(q)
+                || $0.direction.localizedName.lowercased().contains(q)
             }
             return rules.isEmpty ? nil : (fingers: group.fingers, rules: rules)
         }
     }
 
     var body: some View {
+        let _ = store.language
         HSplitView {
             // ── Left: rule list ──
             VStack(spacing: 0) {
@@ -41,20 +45,25 @@ struct GesturesTab: View {
                                 RuleRow(rule: rule)
                                     .tag(rule.id)
                                     .contextMenu {
-                                        Button("Rename…") { beginRename(rule) }
-                                        Button("Duplicate") {
+                                        Button(L("Rename…", "重命名…")) { beginRename(rule) }
+                                        Button(L("Duplicate", "复制")) {
                                             if let newID = store.duplicateRule(rule.id) { selectedRule = newID }
                                         }
                                         Divider()
-                                        Button("Delete", role: .destructive) {
+                                        Button(L("Delete", "删除"), role: .destructive) {
                                             if selectedRule == rule.id { selectedRule = nil }
                                             store.removeRule(rule.id)
                                         }
                                     }
                             }
                         } header: {
-                            Label(group.fingers == 1 ? "1 Finger" : "\(group.fingers) Fingers", systemImage: "hand.raised")
-                                .font(.caption.bold())
+                            Label(
+                                group.fingers == 1
+                                    ? L("1 Finger", "单指")
+                                    : L("\(group.fingers) Fingers", "\(group.fingers) 指"),
+                                systemImage: "hand.raised"
+                            )
+                            .font(.caption.bold())
                         }
                     }
                 }
@@ -72,14 +81,17 @@ struct GesturesTab: View {
                         searchText = ""; fingerFilter = nil
                         selectedRule = id
                     } label: {
-                        Label("Add Gesture", systemImage: "plus")
+                        Label(L("Add Gesture", "添加手势"), systemImage: "plus")
                     }
                     .buttonStyle(.plain)
                     .padding(8)
 
                     Spacer()
 
-                    Text("\(store.rules.filter(\.isActive).count) active · \(store.rules.filter { !$0.isDraft }.count) total")
+                    let gestures = store.rules.filter { !$0.isDraft && !$0.isKeyboardBinding }
+                    let activeCount = gestures.filter(\.isActive).count
+                    let totalCount = gestures.count
+                    Text(L("\(activeCount) active · \(totalCount) total", "\(activeCount) 个生效 · 共 \(totalCount) 个"))
                         .foregroundStyle(.secondary)
                         .font(.caption)
                         .padding(8)
@@ -104,18 +116,19 @@ struct GesturesTab: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .alert("Rename Gesture", isPresented: Binding(
+        .alert(L("Rename Gesture", "重命名手势"), isPresented: Binding(
             get: { renameTarget != nil },
             set: { if !$0 { renameTarget = nil } }
         )) {
-            TextField("Name", text: $renameText)
-            Button("Rename") {
+            TextField(L("Name", "名称"), text: $renameText)
+            Button(L("Rename", "确定")) {
                 if let id = renameTarget { store.renameRule(id, to: renameText) }
                 renameTarget = nil
             }
-            Button("Cancel", role: .cancel) { renameTarget = nil }
+            Button(L("Cancel", "取消"), role: .cancel) { renameTarget = nil }
         } message: {
-            Text("Give this gesture a name you'll recognize, like “Zoom out in Photos”. Leave empty to go back to the automatic name.")
+            Text(L("Give this gesture a name you'll recognize, like “Zoom out in Photos”. Leave empty to go back to the automatic name.",
+                   "为手势起一个易记的名字（如“在照片中缩小”），留空则恢复自动名称。"))
         }
     }
 
@@ -131,7 +144,7 @@ struct GesturesTab: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search gestures", text: $searchText)
+                TextField(L("Search gestures", "搜索手势"), text: $searchText)
                     .textFieldStyle(.plain)
                 if !searchText.isEmpty {
                     Button {
@@ -147,8 +160,9 @@ struct GesturesTab: View {
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
 
             Picker("", selection: $fingerFilter) {
-                Text("All").tag(Int?.none)
+                Text(L("All", "全部")).tag(Int?.none)
                 Text("1").tag(Int?.some(1))
+                Text("2").tag(Int?.some(2))
                 Text("3").tag(Int?.some(3))
                 Text("4").tag(Int?.some(4))
                 Text("5").tag(Int?.some(5))
@@ -164,11 +178,11 @@ struct GesturesTab: View {
             Image(systemName: searchText.isEmpty ? "hand.draw" : "magnifyingglass")
                 .font(.title)
                 .foregroundStyle(.secondary)
-            Text(searchText.isEmpty ? "No gestures yet" : "No matches")
+            Text(searchText.isEmpty ? L("No gestures yet", "还没有手势") : L("No matches", "没有匹配结果"))
                 .font(.headline)
             Text(searchText.isEmpty
-                 ? "Click Add Gesture to create your first one."
-                 : "Try a different search or filter.")
+                 ? L("Click Add Gesture to create your first one.", "点击左下角“添加手势”创建第一条规则。")
+                 : L("Try a different search or filter.", "请尝试更换关键词或指数组筛选。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -180,9 +194,9 @@ struct GesturesTab: View {
             Image(systemName: "hand.draw")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text("No Gesture Selected")
+            Text(L("No Gesture Selected", "未选择手势"))
                 .font(.title2)
-            Text("Select a gesture from the list or click + to add one.")
+            Text(L("Select a gesture from the list or click + to add one.", "请从左侧列表选择手势，或点击 + 新增。"))
                 .foregroundStyle(.secondary)
         }
     }
@@ -192,9 +206,9 @@ struct GesturesTab: View {
 
 struct TriggerBadge: View {
     let rule: GestureRule
-    
+
     private var directionIcon: String { rule.direction.iconName }
-    
+
     private var modifierSymbol: String? {
         guard rule.modifierFilter.requiresModifierHeld else { return nil }
         switch rule.modifierFilter {
@@ -205,7 +219,7 @@ struct TriggerBadge: View {
         default: return nil
         }
     }
-    
+
     var body: some View {
         HStack(spacing: 6) {
             if let mod = modifierSymbol {
@@ -219,20 +233,20 @@ struct TriggerBadge: View {
                             .shadow(color: .black.opacity(0.2), radius: 0.5, y: 0.5)
                     )
             }
-            
+
             HStack(spacing: 4) {
                 if rule.isKeyboardBinding {
                     if let shortcut = rule.triggerShortcut {
                         Text(shortcut.displayString)
                             .font(.system(size: 11, weight: .bold))
                     } else {
-                        Text("Not Set")
+                        Text(L("Not Set", "未设置"))
                             .font(.system(size: 11, weight: .bold))
                     }
                 } else {
                     Image(systemName: directionIcon)
                         .font(.system(size: 11, weight: .bold))
-                    Text(rule.direction.rawValue)
+                    Text(rule.direction.localizedName)
                         .font(.system(size: 11, weight: .bold))
                 }
             }
@@ -254,10 +268,10 @@ struct RuleRow: View {
     private var subtitle: String {
         var parts: [String] = []
         if rule.direction.supportsZone(forFingers: rule.fingers) && rule.zone != .any {
-            parts.append(rule.zone.rawValue)
+            parts.append(rule.zone.localizedName)
         }
         if rule.direction.hasSpeed && rule.speed != .any {
-            parts.append(rule.speed.rawValue)
+            parts.append(rule.speed.localizedName)
         }
         if rule.appFilter != nil {
             parts.append(store.appFilterLabel(for: rule.appFilter))
@@ -266,14 +280,15 @@ struct RuleRow: View {
     }
 
     var body: some View {
+        let _ = store.language
         HStack(spacing: 12) {
             TriggerBadge(rule: rule)
                 .frame(width: 125, alignment: .leading)
-            
+
             Image(systemName: "arrow.right")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(.tertiary)
-            
+
             HStack(spacing: 8) {
                 Image(systemName: rule.action.iconName)
                     .foregroundStyle(Color.accentColor)
@@ -281,11 +296,11 @@ struct RuleRow: View {
                     .font(.system(size: 14))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(rule.displayName)
+                    Text(rule.localizedDisplayName)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    
+
                     if !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.system(size: 11))
@@ -302,13 +317,13 @@ struct RuleRow: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .font(.caption)
-                        .help("Overridden by another gesture with the same trigger")
+                        .help(L("Overridden by another gesture with the same trigger", "被同触发条件的另一条规则覆盖"))
                 }
                 if !rule.isActive {
                     Image(systemName: "pause.circle.fill")
                         .foregroundStyle(.secondary)
                         .font(.caption)
-                        .help(rule.isDraft ? "Not configured yet" : (!rule.isEnabled ? "Disabled" : "Inactive"))
+                        .help(rule.isDraft ? L("Not configured yet", "尚未配置完成") : (!rule.isEnabled ? L("Disabled", "已停用") : L("Inactive", "未生效")))
                 }
 
                 Toggle("", isOn: Binding(
@@ -322,7 +337,7 @@ struct RuleRow: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
-                .help(rule.isEnabled ? "Disable gesture" : "Enable gesture")
+                .help(rule.isEnabled ? L("Disable gesture", "停用手势") : L("Enable gesture", "启用手势"))
             }
         }
         .padding(.vertical, 4)
@@ -343,7 +358,7 @@ struct RuleEditor: View {
     private var autoName: String {
         var copy = rule
         copy.name = nil
-        return copy.displayName
+        return copy.localizedDisplayName
     }
 
     private var categorizedActions: [(String, [GestureAction])] {
@@ -368,7 +383,8 @@ struct RuleEditor: View {
 
     private var reservedBanner: String? {
         guard store.appSwitcher.enabled else { return nil }
-        return "Plain 3-finger swipes left/right are reserved for App Switcher. Use a modifier key (e.g. Shift) here to assign a different action on the same swipe."
+        return L("Plain 3-finger swipes left/right are reserved for App Switcher. Use a modifier key (e.g. Shift) here to assign a different action on the same swipe.",
+                 "无修饰键的三指左右轻扫已保留给应用切换器。如需复用该方向，请搭配修饰键（如 Shift）。")
     }
 
     private static func reconcileZone(on rule: inout GestureRule) {
@@ -383,6 +399,7 @@ struct RuleEditor: View {
     }
 
     var body: some View {
+        let _ = store.language
         VStack(spacing: 0) {
 
             // ── Header toolbar ──
@@ -403,7 +420,7 @@ struct RuleEditor: View {
                     .textFieldStyle(.plain)
                     .font(.headline)
 
-                    Text(rule.name == nil ? "Type to name this gesture" : autoName)
+                    Text(rule.name == nil ? L("Type to name this gesture", "输入以自定义名称") : autoName)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -411,27 +428,27 @@ struct RuleEditor: View {
                 Spacer()
 
                 if store.isRuleShadowed(rule) {
-                    Label("Overridden", systemImage: "exclamationmark.triangle.fill")
+                    Label(L("Overridden", "已被覆盖"), systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
 
-                Toggle(rule.isEnabled ? "Enabled" : "Disabled", isOn: $rule.isEnabled)
+                Toggle(rule.isEnabled ? L("Enabled", "已启用") : L("Disabled", "已停用"), isOn: $rule.isEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .help(rule.isEnabled ? "Disable gesture" : "Enable gesture")
+                    .help(rule.isEnabled ? L("Disable gesture", "停用手势") : L("Enable gesture", "启用手势"))
 
                 Button { onDuplicate() } label: {
                     Image(systemName: "square.on.square")
                 }
                 .buttonStyle(.borderless)
-                .help("Duplicate gesture")
+                .help(L("Duplicate gesture", "复制手势"))
 
                 Button(role: .destructive) { onDelete() } label: {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
-                .help("Delete gesture")
+                .help(L("Delete gesture", "删除手势"))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -470,14 +487,14 @@ struct RuleEditor: View {
                 // WHEN
                 Section {
                     if rule.isKeyboardBinding {
-                        LabeledContent("Shortcut") {
+                        LabeledContent(L("Shortcut", "快捷键")) {
                             VStack(alignment: .leading, spacing: 5) {
                                 ShortcutRecorderView(shortcut: $rule.triggerShortcut)
                                 if rule.triggerShortcut != nil && !rule.triggerIsRegisterable {
-                                    Text("Include at least one modifier key (⌘ ⌥ ⌃ ⇧).")
+                                    Text(L("Include at least one modifier key (⌘ ⌥ ⌃ ⇧).", "请至少包含一个修饰键（⌘ ⌥ ⌃ ⇧）。"))
                                         .font(.caption).foregroundStyle(.orange)
                                 } else {
-                                    Text("Captured globally — avoid combos other apps rely on.")
+                                    Text(L("Captured globally — avoid combos other apps rely on.", "全局生效，请避开其他应用常用的组合键。"))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -493,7 +510,7 @@ struct RuleEditor: View {
                                                                     modifierFilter: rule.modifierFilter)
                         }
 
-                        Picker("Fingers", selection: Binding(
+                        Picker(L("Fingers", "手指数"), selection: Binding(
                             get: { rule.fingers },
                             set: { newFingers in
                                 var updated = rule
@@ -512,14 +529,14 @@ struct RuleEditor: View {
                                 rule = updated
                             }
                         )) {
-                            if ![1, 3, 4, 5].contains(rule.fingers) {
-                                Text("\(rule.fingers) (unsupported)").tag(rule.fingers).disabled(true)
+                            if ![1, 2, 3, 4, 5].contains(rule.fingers) {
+                                Text(L("\(rule.fingers) (unsupported)", "\(rule.fingers)（不支持）")).tag(rule.fingers).disabled(true)
                             }
-                            ForEach([1, 3, 4, 5], id: \.self) { f in Text("\(f)").tag(f) }
+                            ForEach([1, 2, 3, 4, 5], id: \.self) { f in Text("\(f)").tag(f) }
                         }
                         .pickerStyle(.segmented)
 
-                        Picker("Gesture", selection: Binding(
+                        Picker(L("Gesture", "手势类型"), selection: Binding(
                             get: { rule.direction },
                             set: { newDirection in
                                 var updated = rule
@@ -532,10 +549,11 @@ struct RuleEditor: View {
                             }
                         )) {
                             if !availableDirections.contains(rule.direction) {
-                                Text("\(rule.direction.rawValue) (unavailable)").tag(rule.direction).disabled(true)
+                                Text(L("\(rule.direction.localizedName) (unavailable)", "\(rule.direction.localizedName)（不可用）"))
+                                    .tag(rule.direction).disabled(true)
                             }
                             ForEach(availableDirections, id: \.self) { dir in
-                                Label(dir.rawValue, systemImage: dir.iconName).tag(dir)
+                                Label(dir.localizedName, systemImage: dir.iconName).tag(dir)
                             }
                         }
                         .onChange(of: rule.modifierFilter) { _ in
@@ -549,16 +567,16 @@ struct RuleEditor: View {
                             }
                         }
 
-                        Picker("Modifier", selection: $rule.modifierFilter) {
+                        Picker(L("Modifier", "修饰键"), selection: $rule.modifierFilter) {
                             ForEach(ModifierFilter.allCases, id: \.self) { m in
-                                Text(m.rawValue).tag(m)
+                                Text(m.localizedName).tag(m)
                             }
                         }
 
                         if rule.direction.hasSpeed {
-                            Picker("Speed", selection: $rule.speed) {
+                            Picker(L("Speed", "速度"), selection: $rule.speed) {
                                 ForEach(GestureSpeed.allCases, id: \.self) { s in
-                                    Text(s.rawValue.capitalized).tag(s)
+                                    Text(s.localizedName).tag(s)
                                 }
                             }
                             .pickerStyle(.segmented)
@@ -566,63 +584,83 @@ struct RuleEditor: View {
 
                         if rule.direction.supportsZone(forFingers: rule.fingers) {
                             let zones = rule.direction.availableZones(forFingers: rule.fingers)
-                            Picker(rule.fingers == 1 ? "Trackpad Corner" : "Trackpad Zone", selection: $rule.zone) {
+                            Picker(rule.fingers == 1 ? L("Trackpad Corner", "触控板角落") : L("Trackpad Zone", "触控板区域"), selection: $rule.zone) {
                                 if !zones.contains(rule.zone) {
-                                    Text("Choose a corner").tag(rule.zone).disabled(true)
+                                    Text(L("Choose a corner", "请选择角落")).tag(rule.zone).disabled(true)
                                 }
                                 ForEach(zones, id: \.self) { z in
-                                    Text(z.rawValue).tag(z)
+                                    Text(z.localizedName).tag(z)
                                 }
                             }
                             if rule.fingers == 1 {
-                                Text(rule.direction == .tap
-                                     ? "Lightly touch and lift in this corner. Native clicks still pass through. Adjust Gesture Zones in Tuning."
-                                     : "Rest one finger lightly in this corner. Adjust Tap & Hold Duration and Gesture Zones in Tuning.")
+                                let hint: String = {
+                                    switch rule.direction {
+                                    case .tap:
+                                        return L("Tap to Click can also click the item under the pointer. Choose Tap & Hold for a deliberate corner action.",
+                                                 "开启“轻点来点按”时可能会同时触发原生点击。若希望更稳妥，建议使用“轻触长按”。")
+                                    case .click:
+                                        return L("Physical press and release in this corner (observes without blocking native clicks). Tap to Click does not trigger Click. Adjust Corner Width / Height in Tuning.",
+                                                 "在该角落物理按压并松开触发（仅观察不拦截原生点击，轻点不会误触发）。可在“灵敏度调校”中调整角落宽高。")
+                                    case .forceClick:
+                                        return L("Deep press (Force Touch stage 2) in this corner. Observes without blocking native Look Up or Force Click. Adjust Corner Width / Height in Tuning.",
+                                                 "在该角落二段用力按压触发（仅观察不拦截原生查找或用力点按）。可在“灵敏度调校”中调整角落宽高。")
+                                    default:
+                                        return L("Rest one finger lightly in this corner. Adjust Tap & Hold Duration and Corner Width / Height in Tuning.",
+                                                 "单指轻放在该角落不动即可触发。可在“灵敏度调校”中调整长按时长与角落宽高。")
+                                    }
+                                }()
+                                Text(hint)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 if store.trackPoint.enabled && store.trackPoint.activationMode == .doubleTapHold && rule.direction == .tap {
-                                    Text("TrackPoint’s Double Tap & Hold reserves the first tap. Choose another TrackPoint activation mode to use this binding.")
+                                    Text(L("TrackPoint’s Double Tap & Hold reserves the first tap. Choose another TrackPoint activation mode to use this binding.",
+                                           "小红点指针的“双击并按住”会保留第一次轻点。如需使用单指轻点，请更换小红点激活方式。"))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                            } else if rule.fingers == 2 && rule.direction == .forceClick {
+                                Text(L("Land two fingers together and deep press. The selected zone uses their midpoint. Note: macOS Force Touch may treat a 2-finger press as Secondary Click instead of emitting stage 2 pressure on some hardware/settings.",
+                                       "双指同时落指并用力按压（按双指中点判定分区）。注意：在部分 macOS 辅助点按设置下，系统会将双指按压直接识别为右键，可能不产生二段压感事件。"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                 } header: {
-                    Text("When")
+                    Text(L("When", "触发条件"))
                 }
 
                 // DO
                 Section {
                     if rule.continuous && supportsContinuousGestures {
-                        LabeledContent("Action") {
-                            Text("See Continuous Gestures below").foregroundStyle(.secondary)
+                        LabeledContent(L("Action", "执行动作")) {
+                            Text(L("See Continuous Gestures below", "请在下方“连续手势”中配置")).foregroundStyle(.secondary)
                         }
                     } else {
                         primaryActionRows
                     }
 
-                    Picker("Haptic", selection: Binding<HapticPattern?>(
+                    Picker(L("Haptic", "触感反馈"), selection: Binding<HapticPattern?>(
                         get: { rule.hapticPattern },
                         set: { newValue in
                             rule.hapticPattern = newValue
                             if let p = newValue { HapticEngine.shared.play(p) }
                         })) {
-                        Text("Automatic (by action)").tag(HapticPattern?.none)
+                        Text(L("Automatic (by action)", "自动（按动作类别）")).tag(HapticPattern?.none)
                         Divider()
                         ForEach(HapticPattern.allCases, id: \.self) { pattern in
-                            Text(pattern.displayName).tag(HapticPattern?.some(pattern))
+                            Text(pattern.localizedName).tag(HapticPattern?.some(pattern))
                         }
                     }
 
                     if supportsContinuousGestures {
-                        Toggle("Continuous Gestures", isOn: $rule.continuous)
+                        Toggle(L("Continuous Gestures", "连续手势"), isOn: $rule.continuous)
                             .onChange(of: rule.continuous) { enabled in
                                 if enabled { rule.reciprocalEnabled = false; rule.reciprocalAction = nil }
                             }
                     }
                 } header: {
-                    Text("Do")
+                    Text(L("Do", "执行动作"))
                 }
 
                 // CONTINUOUS detail (only when toggled on)
@@ -630,54 +668,54 @@ struct RuleEditor: View {
                     Section {
                         primaryActionRows
 
-                        phaseActionRow(label: "Swiping Forward",
+                        phaseActionRow(label: L("Swiping Forward", "正向滑动"),
                                        action: $rule.continuousPositiveAction,
                                        shortcut: $rule.continuousPositiveShortcut,
                                        keyboard: $rule.continuousPositiveKeyboard)
 
-                        phaseActionRow(label: "Swiping Back",
+                        phaseActionRow(label: L("Swiping Back", "反向滑动"),
                                        action: $rule.continuousNegativeAction,
                                        shortcut: $rule.continuousNegativeShortcut,
                                        keyboard: $rule.continuousNegativeKeyboard)
 
-                        phaseActionRow(label: "On Release",
+                        phaseActionRow(label: L("On Release", "松开手指时"),
                                        action: $rule.continuousEndAction,
                                        shortcut: $rule.continuousEndShortcut,
                                        keyboard: $rule.continuousEndKeyboard)
                     } header: {
-                        Text("Continuous Gestures")
+                        Text(L("Continuous Gestures", "连续手势"))
                     }
                 }
 
                 // CONDITIONS (collapsed by default)
                 Section {
-                    DisclosureGroup("Conditions", isExpanded: $showConditions) {
-                        Picker("App", selection: $rule.appFilter) {
-                            Text("Any App").tag(String?.none)
+                    DisclosureGroup(L("Conditions", "生效条件"), isExpanded: $showConditions) {
+                        Picker(L("App", "限定应用"), selection: $rule.appFilter) {
+                            Text(L("Any App", "任意应用")).tag(String?.none)
                             Divider()
                             ForEach(store.runningApps()) { app in
                                 Text(app.name).tag(String?.some(app.bundleID))
                             }
                         }
 
-                        Picker("Window State", selection: $rule.windowStateFilter) {
+                        Picker(L("Window State", "窗口状态"), selection: $rule.windowStateFilter) {
                             ForEach(WindowStateFilter.allCases, id: \.self) { w in
-                                Text(w.rawValue).tag(w)
+                                Text(w.localizedName).tag(w)
                             }
                         }
 
                         if rule.direction.hasSpeed && !rule.continuous {
-                            Toggle("Reverse Gesture Undoes Action", isOn: $rule.reciprocalEnabled)
+                            Toggle(L("Reverse Gesture Undoes Action", "反方向轻扫撤销动作"), isOn: $rule.reciprocalEnabled)
 
                             if rule.reciprocalEnabled {
-                                Picker("Reverse Action", selection: Binding<GestureAction>(
+                                Picker(L("Reverse Action", "反向动作"), selection: Binding<GestureAction>(
                                     get: { rule.reciprocalAction ?? rule.action.inverseAction ?? .doNothing },
                                     set: { rule.reciprocalAction = $0 }
                                 )) {
                                     ForEach(categorizedActions, id: \.0) { cat, actions in
-                                        Section(cat) {
+                                        Section(GestureAction.localizedCategory(cat)) {
                                             ForEach(actions, id: \.self) { action in
-                                                Label(action.rawValue, systemImage: action.iconName).tag(action)
+                                                Label(action.localizedName, systemImage: action.iconName).tag(action)
                                             }
                                         }
                                     }
@@ -696,11 +734,11 @@ struct RuleEditor: View {
 
     @ViewBuilder
     private var primaryActionRows: some View {
-        Picker("Action", selection: $rule.action) {
+        Picker(L("Action", "动作"), selection: $rule.action) {
             ForEach(categorizedActions, id: \.0) { cat, actions in
-                Section(cat) {
+                Section(GestureAction.localizedCategory(cat)) {
                     ForEach(actions, id: \.self) { action in
-                        Label(action.rawValue, systemImage: action.iconName).tag(action)
+                        Label(action.localizedName, systemImage: action.iconName).tag(action)
                     }
                 }
             }
@@ -720,21 +758,21 @@ struct RuleEditor: View {
         }
 
         if rule.action == .customMenuItem {
-            Picker("Target App", selection: Binding<String?>(
+            Picker(L("Target App", "目标应用"), selection: Binding<String?>(
                 get: { rule.appFilter }, set: { rule.appFilter = $0 }
             )) {
-                Text("Frontmost App").tag(String?.none)
+                Text(L("Frontmost App", "当前前台应用")).tag(String?.none)
                 Divider()
                 ForEach(store.runningApps()) { app in
                     Text(app.name).tag(String?.some(app.bundleID))
                 }
             }
 
-            LabeledContent("Menu Item") {
+            LabeledContent(L("Menu Item", "菜单项")) {
                 HStack {
-                    Text(rule.menuItemLabel ?? "Not selected")
+                    Text(rule.menuItemLabel ?? L("Not selected", "未选择"))
                         .foregroundStyle(rule.menuItemPath == nil ? .secondary : .primary)
-                    Button("Choose…") { showMenuPicker = true }
+                    Button(L("Choose…", "选择…")) { showMenuPicker = true }
                         .buttonStyle(.link)
                 }
             }
@@ -749,21 +787,21 @@ struct RuleEditor: View {
         }
 
         if rule.action == .openApp {
-            LabeledContent("App") {
+            LabeledContent(L("App", "应用")) {
                 HStack {
                     Text(store.appLabel(for: rule.appPath))
                         .foregroundStyle(rule.appPath == nil ? .secondary : .primary)
-                    Button("Choose…") { store.chooseApp(for: rule.id) }
+                    Button(L("Choose…", "选择…")) { store.chooseApp(for: rule.id) }
                         .buttonStyle(.link)
                 }
             }
         }
 
         if rule.action == .customShortcut {
-            LabeledContent("Shortcut") {
+            LabeledContent(L("Shortcut", "快捷键")) {
                 VStack(alignment: .leading, spacing: 5) {
                     ShortcutRecorderView(shortcut: $rule.customShortcut)
-                    Text("Records the key combination Glide sends when this gesture fires.")
+                    Text(L("Records the key combination Glide sends when this gesture fires.", "录制手势触发时由 Glide 发送的键盘组合键。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -773,21 +811,21 @@ struct RuleEditor: View {
         }
 
         if rule.action == .advancedKeyboard {
-            LabeledContent("Keyboard Steps") {
+            LabeledContent(L("Keyboard Steps", "按键序列")) {
                 KeyboardSequenceEditor(steps: $rule.advancedKeyboard)
             }
         }
 
         if rule.action == .runShortcut {
-            LabeledContent("Shortcut Name") {
+            LabeledContent(L("Shortcut Name", "快捷指令名称")) {
                 VStack(alignment: .leading, spacing: 5) {
-                    TextField("Exact name from Shortcuts.app", text: Binding(
+                    TextField(L("Exact name from Shortcuts.app", "输入“快捷指令”App 中的准确名称"), text: Binding(
                         get: { rule.shortcutName ?? "" },
                         set: { rule.shortcutName = $0.isEmpty ? nil : $0 }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { if rule.shortcutName != nil { store.markRuleConfigured(rule.id) } }
-                    Text("Runs the shortcut via Shortcuts.app when the gesture fires.")
+                    Text(L("Runs the shortcut via Shortcuts.app when the gesture fires.", "触发手势时通过系统“快捷指令”运行。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -797,7 +835,7 @@ struct RuleEditor: View {
         }
 
         if rule.action == .runShellCommand || rule.action == .runAppleScript {
-            LabeledContent(rule.action == .runShellCommand ? "Command" : "Script") {
+            LabeledContent(rule.action == .runShellCommand ? L("Command", "命令") : L("Script", "脚本")) {
                 VStack(alignment: .leading, spacing: 5) {
                     TextEditor(text: Binding(
                         get: { rule.script ?? "" },
@@ -807,8 +845,8 @@ struct RuleEditor: View {
                     .frame(minHeight: 60, maxHeight: 120)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
                     Text(rule.action == .runShellCommand
-                         ? "Runs with /bin/zsh -c in the background."
-                         : "Runs with osascript in the background.")
+                         ? L("Runs with /bin/zsh -c in the background.", "在后台通过 /bin/zsh -c 执行。")
+                         : L("Runs with osascript in the background.", "在后台通过 osascript 执行。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -827,20 +865,20 @@ struct RuleEditor: View {
     ) -> some View {
         Picker(label, selection: action) {
             ForEach(continuousActions, id: \.0) { cat, actions in
-                Section(cat) {
+                Section(GestureAction.localizedCategory(cat)) {
                     ForEach(actions, id: \.self) { a in
-                        Label(a.rawValue, systemImage: a.iconName).tag(a)
+                        Label(a.localizedName, systemImage: a.iconName).tag(a)
                     }
                 }
             }
         }
         if action.wrappedValue == .customShortcut {
-            LabeledContent("\(label) Shortcut") {
+            LabeledContent(L("\(label) Shortcut", "\(label)快捷键")) {
                 ShortcutRecorderView(shortcut: shortcut)
             }
         }
         if action.wrappedValue == .advancedKeyboard {
-            LabeledContent("\(label) Keys") {
+            LabeledContent(L("\(label) Keys", "\(label)按键序列")) {
                 KeyboardSequenceEditor(steps: keyboard)
             }
         }
@@ -855,7 +893,7 @@ struct KeyboardSequenceEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if steps.isEmpty {
-                Text("No keyboard input")
+                Text(L("No keyboard input", "未添加按键步骤"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -869,7 +907,7 @@ struct KeyboardSequenceEditor: View {
             Button {
                 steps.append(KeyboardInputStep())
             } label: {
-                Label("Add Keyboard Step", systemImage: "plus")
+                Label(L("Add Keyboard Step", "添加按键步骤"), systemImage: "plus")
             }
             .buttonStyle(.borderless)
         }
@@ -950,27 +988,27 @@ struct MenuItemPickerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose Menu Item")
+            Text(L("Choose Menu Item", "选择菜单项"))
                 .font(.headline)
 
-            Text("Target: \(targetLabel)")
+            Text(L("Target: \(targetLabel)", "目标应用：\(targetLabel)"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            TextField("Search", text: $searchText)
+            TextField(L("Search", "搜索"), text: $searchText)
                 .textFieldStyle(.roundedBorder)
 
             if !didLoad {
-                ProgressView("Loading menus…")
+                ProgressView(L("Loading menus…", "正在读取菜单…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if options.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
-                    Text("No Menu Items Found")
+                    Text(L("No Menu Items Found", "未找到菜单项"))
                         .font(.headline)
-                    Text(failureReason ?? "Open \(targetLabel) and try again.")
+                    Text(failureReason ?? L("Open \(targetLabel) and try again.", "请先打开 \(targetLabel) 后重试。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -991,9 +1029,9 @@ struct MenuItemPickerSheet: View {
             }
 
             HStack {
-                Button("Refresh") { reload() }
+                Button(L("Refresh", "刷新")) { reload() }
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button(L("Cancel", "取消")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
         }
@@ -1105,4 +1143,3 @@ extension GestureDirection {
         }
     }
 }
-

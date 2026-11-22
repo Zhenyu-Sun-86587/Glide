@@ -50,9 +50,10 @@ struct PreferencesWindow: View {
     private var selectedTab: PrefsTab { navigator.tab }
 
     var body: some View {
+        let _ = preferencesStore.language
         NavigationSplitView {
             List(PrefsTab.allCases, selection: $navigator.tab) { tab in
-                Label(tab.rawValue, systemImage: tab.systemImage)
+                Label(tab.localizedName, systemImage: tab.systemImage)
                     .tag(tab)
             }
             .listStyle(.sidebar)
@@ -72,7 +73,7 @@ struct PreferencesWindow: View {
                 case .configuration: ConfigurationTab()
                 }
             }
-            .navigationTitle(selectedTab.rawValue)
+            .navigationTitle(selectedTab.localizedName)
         }
         .frame(minWidth: 760, minHeight: 520)
         .onAppear {
@@ -94,8 +95,10 @@ struct PreferencesWindow: View {
                         .fill(engineBridge.isEnabled && preferencesStore.accessibilityGranted ? .green : .orange)
                         .frame(width: 8, height: 8)
                     Text(engineBridge.isEnabled
-                         ? (preferencesStore.accessibilityGranted ? "Gestures active" : "Needs permission")
-                         : "Gestures paused")
+                         ? (preferencesStore.accessibilityGranted
+                            ? L("Gestures active", "手势已启用")
+                            : L("Needs permission", "需要辅助功能权限"))
+                         : L("Gestures paused", "手势已暂停"))
                         .font(.callout)
                 }
             }

@@ -1,6 +1,54 @@
 import Foundation
 import ApplicationServices
 
+enum DiscreteInput: Equatable {
+    case pressure(stage: Int, secondary: Bool)
+    case secondaryDown
+    case mouseUp(secondary: Bool)
+    case cancel
+}
+
+/// A monitor can run on main before an already published raw frame is
+/// consumed there. Attach its observations to that frame, after movement,
+/// contact IDs and external ownership have been evaluated.
+final class DiscreteFrameDelivery {
+    let frame: ContactFrameSnapshot
+    let isRedundantMotion: Bool
+    init(_ frame: ContactFrameSnapshot, isRedundantMotion: Bool = false) {
+        self.frame = frame
+        self.isRedundantMotion = isRedundantMotion
+    }
+
+    // Only the frame is read on the producer thread. Observations belong to main.
+    private var processed = false
+    private var pending: [(DiscreteInput, TimeInterval)] = []
+
+    func observe(_ input: DiscreteInput, at uptime: TimeInterval,
+                 deliver: (DiscreteInput, TimeInterval) -> Void) {
+        guard !isRedundantMotion else { return }
+        if processed {
+            deliver(input, uptime)
+        } else if pending.last?.0 != .cancel {
+            if let last = pending.indices.last, pending[last].0 == input {
+                pending[last].1 = min(pending[last].1, uptime)
+            } else if pending.count >= 16 {
+                pending = [(.cancel, uptime)]
+            } else {
+                pending.append((input, uptime))
+            }
+        }
+    }
+
+    func didProcessFrame(deliver: (DiscreteInput, TimeInterval) -> Void) {
+        processed = true
+        // Several monitor callbacks can overtake the same queued raw frame.
+        // Resolve their original event order, retaining delivery order on ties.
+        for (input, uptime) in pending.sorted(by: { $0.1 < $1.1 }) { deliver(input, uptime) }
+        pending.removeAll()
+    }
+
+}
+
 enum TouchTracker {
     // ─────────────────────────────────────────────
     // MARK: - Global MT state
@@ -80,33 +128,51 @@ enum TouchTracker {
         _edgeMargin = edgeMargin
     }
 
-    fileprivate static var _trackPointEnabled: Bool = false
-    fileprivate static var _trackPointMode: TrackPointActivationMode = .twoFingerHold
-    /// The single corner that anchors the stick. Scrolling is a second finger on
-    /// the pad, not a second corner, so one zone covers both modes.
-    fileprivate static var _trackPointZone: TrackpadZone = .bottomRight
-    fileprivate static var _trackPointReach: Float = 0.16
-    /// Identifier of the contact the TrackPoint is following, or -1. Keeps frames
-    /// flowing for that one finger even after others join — so a second finger can
-    /// tap-to-click or scroll without dropping the session, and so the controller
-    /// still hears the lift of a contact it has already disqualified.
+    private static var trackPointSettings: TrackPointSettings?
+    private static var lastTrackPointCount: Int32 = 0
+    private static var trackPointNeedsMotion = false
+    private static var rejectedTrackPointSession: TimeInterval?
+    /// Surface Feel skips the contact currently followed by the stick.
     fileprivate static var _trackPointAnchoredID: Int32 = -1
-    fileprivate static var _trackPointStreaming: Bool = false
 
-    static func updateTrackPointCache(enabled: Bool,
-                                      mode: TrackPointActivationMode,
-                                      zone: TrackpadZone,
-                                      reach: Float) {
+    static func updateTrackPointCache(_ settings: TrackPointSettings) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        _trackPointEnabled = enabled
-        _trackPointMode = mode
-        _trackPointZone = zone
-        _trackPointReach = reach
-        if !enabled {
-            _trackPointAnchoredID = -1
-            _trackPointStreaming = false
+        trackPointSettings = settings
+        lastTrackPointCount = 0
+        trackPointNeedsMotion = false
+        rejectedTrackPointSession = nil
+    }
+
+    static func rejectTrackPointMotion(for sessionStart: TimeInterval) {
+        stateLock.lock()
+        rejectedTrackPointSession = sessionStart
+        stateLock.unlock()
+    }
+
+    /// Every count transition crosses the queue. Continuous motion is useful
+    /// only once a possible driver appears, through its final all-up.
+    fileprivate static func needsTrackPointFrame(count: Int32, points: UnsafePointer<GLDTouchPoint>?,
+                                                 sessionStart: TimeInterval, generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard generation == _bridgeGeneration, let settings = trackPointSettings, settings.enabled else { return false }
+        let boundary = count != lastTrackPointCount
+        lastTrackPointCount = count
+        if !boundary, rejectedTrackPointSession == sessionStart { return false }
+        if count == 0 {
+            trackPointNeedsMotion = false
+        } else if count == 2 {
+            trackPointNeedsMotion = true
+        } else if count == 1, !trackPointNeedsMotion, let point = points?.pointee {
+            switch settings.activationMode {
+            case .doubleTapHold, .anywhere: trackPointNeedsMotion = true
+            case .cornerZone:
+                trackPointNeedsMotion = settings.zone.contains(x: point.x, y: point.y, reach: settings.zoneSize)
+            case .twoFingerHold: break
+            }
         }
+        return boundary || (count > 0 && count <= 2 && trackPointNeedsMotion)
     }
 
     static var trackPointAnchoredID: Int32 {
@@ -116,6 +182,9 @@ enum TouchTracker {
 
     fileprivate static var _edgeControlsEnabled: Bool = false
     fileprivate static var _edgeControlsStreaming: Bool = false
+    fileprivate static var edgeContactID: Int32?
+    fileprivate static var edgeContactRun: UInt64 = 0
+    fileprivate static var edgeContactDisqualified = false
 
     /// Which edges currently host an Edge Controls action, plus the
     /// engagement margin. Lets the surface-feel engine tell a lone edge-band
@@ -137,6 +206,8 @@ enum TouchTracker {
         stateLock.lock()
         defer { stateLock.unlock() }
         _edgeControlsEnabled = enabled
+        edgeContactRun &+= 1
+        edgeContactDisqualified = false
         _edgeControlsZone = EdgeControlsZone(
             marginMm: marginMm,
             top: activeEdges.top, bottom: activeEdges.bottom,
@@ -150,26 +221,59 @@ enum TouchTracker {
 
     fileprivate static var _bridgeGeneration: UInt64 = 1
     fileprivate static var _discreteGesturesEnabled: Bool = false
-    fileprivate static var discreteSessionStart: TimeInterval?
-    fileprivate static var discreteSingleContactID: Int32?
+    // A delayed pressure event must use the midpoint from its own sample.
+    // Keep a bounded history for the current physical session only.
+    fileprivate static var discreteFrames: [DiscreteFrameDelivery] = []
+    fileprivate static var evictedDiscreteFrames = false
     fileprivate static var discreteSessionEnd: TimeInterval?
     fileprivate static var discreteSettingsUptime: TimeInterval = 0
+    fileprivate static var finishedDiscreteSession: TimeInterval?
+
+    static func finishDiscreteMotion(for frame: ContactFrameSnapshot) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard frame.bridgeGeneration == _bridgeGeneration,
+              discreteFrames.last?.frame.sessionStartUptime == frame.sessionStartUptime else { return }
+        finishedDiscreteSession = frame.sessionStartUptime
+    }
 
     /// AppKit timestamps and these contact bounds use host uptime. Keep the
     /// closed interval through lift so pressure can still cancel a queued Tap.
-    static func discreteSession(at uptime: TimeInterval) -> (generation: UInt64, start: TimeInterval)? {
+    static func discreteFrame(at uptime: TimeInterval, throughLatestSampleOnly: Bool = false) -> DiscreteFrameDelivery? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard uptime.isFinite, let start = discreteSessionStart, uptime >= start,
-              uptime <= (discreteSessionEnd ?? .infinity) else { return nil }
-        return (_bridgeGeneration, start)
+        guard uptime.isFinite, let first = discreteFrames.first, let latest = discreteFrames.last,
+              uptime >= first.frame.sessionStartUptime else { return nil }
+        let upperBound = discreteSessionEnd ?? (throughLatestSampleOnly ? latest.frame.hostUptime : .infinity)
+        guard uptime <= upperBound else { return nil }
+        if let sample = discreteFrames.last(where: { $0.frame.hostUptime <= uptime }) { return sample }
+        // The first copy reaches Swift just after contact onset. The recognizer
+        // additionally checks the actual pair landing time for two-finger Force.
+        return evictedDiscreteFrames ? nil : first
+    }
+
+    static func correlationDiagnostic(at uptime: TimeInterval) -> String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let last = discreteFrames.last?.frame else { return "no raw session" }
+        return String(format: "n=%d event-start=%+.1fms event-last=%+.1fms end=%@",
+                      last.rawActiveCount, (uptime - last.sessionStartUptime) * 1000,
+                      (uptime - last.hostUptime) * 1000, discreteSessionEnd.map { String(format: "%.4f", $0) } ?? "open")
+    }
+
+    static func isLiveDiscreteSession(_ frame: ContactFrameSnapshot) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _bridgeGeneration == frame.bridgeGeneration && discreteSessionEnd == nil
+            && discreteFrames.last?.frame.sessionStartUptime == frame.sessionStartUptime
     }
 
     static func isLiveHold(_ schedule: DiscreteHoldSchedule) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _bridgeGeneration == schedule.bridgeGeneration && discreteSessionStart == schedule.sessionStartUptime
-            && discreteSessionEnd == nil && discreteSingleContactID == schedule.contactID
+        guard let frame = discreteFrames.last?.frame else { return false }
+        return frame.bridgeGeneration == schedule.bridgeGeneration && frame.sessionStartUptime == schedule.sessionStartUptime
+            && discreteSessionEnd == nil && frame.rawActiveCount == 1 && frame.contacts.first?.id == schedule.contactID
     }
 
     static func currentBridgeGeneration() -> UInt64 {
@@ -182,8 +286,17 @@ enum TouchTracker {
     static func advanceBridgeGeneration() -> UInt64 {
         stateLock.lock()
         defer { stateLock.unlock() }
+        lastTrackPointCount = 0
+        trackPointNeedsMotion = false
+        rejectedTrackPointSession = nil
+        edgeContactID = nil
+        edgeContactRun &+= 1
+        edgeContactDisqualified = false
+        _edgeControlsStreaming = false
         _bridgeGeneration &+= 1
-        discreteSessionStart = nil
+        discreteFrames.removeAll(keepingCapacity: true)
+        evictedDiscreteFrames = false
+        discreteSessionEnd = nil
         return _bridgeGeneration
     }
 
@@ -192,7 +305,10 @@ enum TouchTracker {
         defer { stateLock.unlock() }
         _discreteGesturesEnabled = enabled
         discreteSettingsUptime = uptime
-        discreteSessionStart = nil
+        finishedDiscreteSession = nil
+        discreteFrames.removeAll(keepingCapacity: true)
+        evictedDiscreteFrames = false
+        discreteSessionEnd = nil
     }
 
     // MARK: Surface feel cache
@@ -299,9 +415,16 @@ enum TouchTracker {
         _newestFingerAge = 0
         _lastFingerLiftTime = 0
         _trackPointAnchoredID = -1
-        _trackPointStreaming = false
         _edgeControlsStreaming = false
-        discreteSessionStart = nil
+        edgeContactID = nil
+        edgeContactRun &+= 1
+        edgeContactDisqualified = false
+        discreteFrames.removeAll(keepingCapacity: true)
+        evictedDiscreteFrames = false
+        discreteSessionEnd = nil
+        lastTrackPointCount = 0
+        trackPointNeedsMotion = false
+        rejectedTrackPointSession = nil
         _bridgeGeneration &+= 1
         stateLock.unlock()
 
@@ -311,13 +434,16 @@ enum TouchTracker {
         frameDispatchLock.unlock()
     }
 }
-let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStartUptime, context in
+let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStartUptime, landingInterval, context in
     let generation = UInt64(UInt(bitPattern: context))
     guard generation == TouchTracker.currentBridgeGeneration() else { return }
-    feedTrackPoint(points, count, generation)
-    feedEdgeControls(points, count, timestamp, generation)
+    let received = ProcessInfo.processInfo.systemUptime
+    let sampleUptime = landingInterval.isFinite && landingInterval >= 0
+        ? min(received, sessionStartUptime + landingInterval) : received
+    feedTrackPoint(points, count, timestamp, sessionStartUptime, sampleUptime, generation)
+    feedEdgeControls(points, count, timestamp, sessionStartUptime, generation)
     feedSurfaceFeel(points, count, timestamp)
-    feedDiscreteGestures(points, count, timestamp, sessionStartUptime, generation)
+    feedDiscreteGestures(points, count, timestamp, sessionStartUptime, landingInterval, sampleUptime, generation)
 
     var activeTouches: [GLDTouchPoint] = []
     if let points = points, count > 0 {
@@ -451,119 +577,62 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
 /// Feeds the corner TrackPoint from the raw contact list, ahead of everything
 /// the gesture pipeline does with the same frame.
 ///
-/// Deliberately independent of `TouchFrameData`: it reads a single contact,
-/// which no gesture rule ever matches, and it runs *before* the edge-margin
-/// palm rejection — a stick anchored in the corner of the pad would otherwise
-/// be filtered away by the very margin that protects swipes from stray thumbs.
-///
-/// Costs nothing when the feature is off, and nothing beyond a bounds check
-/// when it's on but no finger is in the zone.
-private func feedTrackPoint(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32, _ generation: UInt64) {
-    TouchTracker.stateLock.lock()
-    let enabled      = TouchTracker._trackPointEnabled
-    let mode         = TouchTracker._trackPointMode
-    let zone         = TouchTracker._trackPointZone
-    let reach        = TouchTracker._trackPointReach
-    let anchoredID   = TouchTracker._trackPointAnchoredID
-    let wasStreaming = TouchTracker._trackPointStreaming
-    TouchTracker.stateLock.unlock()
+/// Keep count transitions and all-up in order, even when the controller has
+/// rejected a session. Candidate and driver IDs are resolved on the main
+/// thread against this frame, never against an asynchronously published ID.
+private func feedTrackPoint(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32,
+                            _ timestamp: TimeInterval, _ sessionStart: TimeInterval, _ sampleUptime: TimeInterval, _ generation: UInt64) {
+    guard TouchTracker.needsTrackPointFrame(count: count, points: points, sessionStart: sessionStart, generation: generation) else { return }
 
-    guard enabled else { return }
-
-    var contacts = 0
-    var s1: TrackPointSample?
-    var s2: TrackPointSample?
-    var anchored: TrackPointSample?
-    if let points, count > 0 {
-        for index in 0..<Int(count) {
-            let touch = points[index]
-            guard touch.state >= 3 && touch.state <= 4 else { continue }
-            contacts += 1
-            let sample = TrackPointSample(touch)
-            if contacts == 1 { s1 = sample }
-            else if contacts == 2 { s2 = sample }
-            if touch.identifier == anchoredID { anchored = sample }
-        }
-    }
-
-    var candidate: TrackPointSample?
-    if contacts == 1, let s1 {
-        switch mode {
-        case .cornerZone:
-            if zone.contains(x: s1.x, y: s1.y, reach: reach) { candidate = s1 }
-        case .anywhere, .doubleTapHold:
-            candidate = s1
-        case .twoFingerHold:
-            candidate = nil
-        }
-    }
-
-    let streaming: Bool
-    if anchoredID >= 0 {
-        streaming = true
-    } else {
-        switch mode {
-        case .cornerZone, .anywhere, .doubleTapHold:
-            streaming = candidate != nil
-        case .twoFingerHold:
-            streaming = contacts == 2 || (wasStreaming && contacts == 1)
-        }
-    }
-
-    guard streaming || wasStreaming else { return }
-
-    TouchTracker.stateLock.lock()
-    TouchTracker._trackPointStreaming = streaming
-    TouchTracker.stateLock.unlock()
-
+    // The bridge already selected active contacts. Three or more only cancel.
+    let first = count == 1 || count == 2 ? points.map { TrackPointSample($0[0]) } : nil
+    let second = count == 2 ? points.map { TrackPointSample($0[1]) } : nil
     DispatchQueue.main.async {
         guard generation == TouchTracker.currentBridgeGeneration() else { return }
-        TrackPointController.shared.ingest(
-            candidate: candidate,
-            tracked: anchored,
-            sample1: s1,
-            sample2: s2,
-            contacts: contacts
-        )
+        TrackPointController.shared.ingest(first: first, second: second, contacts: Int(count),
+                                          timestamp: timestamp, arrival: sampleUptime, sessionStart: sessionStart)
     }
 }
 
 /// Feeds Edge Controls from raw single-finger contact frames, ahead of
 /// the gesture engine. Costs nothing when Edge Controls is off.
 private func feedEdgeControls(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32, _ timestamp: Double,
-                              _ generation: UInt64) {
+                              _ sessionStart: TimeInterval, _ generation: UInt64) {
     TouchTracker.stateLock.lock()
-    let enabled = TouchTracker._edgeControlsEnabled
-    let wasStreaming = TouchTracker._edgeControlsStreaming
-    TouchTracker.stateLock.unlock()
-
-    guard enabled else { return }
-
-    var contacts = 0
-    var loneTouch: GLDTouchPoint?
-    if let points, count > 0 {
-        for index in 0..<Int(count) {
-            let touch = points[index]
-            guard touch.state >= 3 && touch.state <= 4 else { continue }
-            contacts += 1
-            if contacts == 1 { loneTouch = touch }
-        }
+    guard TouchTracker._edgeControlsEnabled, generation == TouchTracker._bridgeGeneration else {
+        TouchTracker.stateLock.unlock()
+        return
     }
-
-    let streaming = contacts == 1
-    guard streaming || wasStreaming else { return }
-
-    TouchTracker.stateLock.lock()
-    TouchTracker._edgeControlsStreaming = streaming
+    // The C bridge already selected active contacts. The edge engine rejects
+    // an off-edge landing for this ID until the next count or ID boundary.
+    let loneTouch = count == 1 ? points?.pointee : nil
+    let wasStreaming = TouchTracker._edgeControlsStreaming
+    TouchTracker._edgeControlsStreaming = loneTouch != nil
+    if TouchTracker.edgeContactID != loneTouch?.identifier {
+        TouchTracker.edgeContactID = loneTouch?.identifier
+        TouchTracker.edgeContactRun &+= 1
+        TouchTracker.edgeContactDisqualified = false
+    }
+    let run = TouchTracker.edgeContactRun
+    let shouldSend = (loneTouch != nil || wasStreaming) && !TouchTracker.edgeContactDisqualified
     TouchTracker.stateLock.unlock()
+    guard shouldSend else { return }
 
     DispatchQueue.main.async {
         guard generation == TouchTracker.currentBridgeGeneration() else { return }
-        EdgeControlsController.shared.ingest(
+        if count == 1, GestureEngine.shared.discretePressSession == sessionStart { return }
+        let disqualified = EdgeControlsController.shared.ingest(
             touch: loneTouch,
-            contacts: contacts,
+            contacts: Int(count),
             timestamp: timestamp
         )
+        if disqualified {
+            TouchTracker.stateLock.lock()
+            if TouchTracker.edgeContactRun == run && TouchTracker._bridgeGeneration == generation {
+                TouchTracker.edgeContactDisqualified = true
+            }
+            TouchTracker.stateLock.unlock()
+        }
     }
 }
 
@@ -581,7 +650,7 @@ private func feedSurfaceFeel(_ points: UnsafePointer<GLDTouchPoint>?,
 /// discrete low-finger rules are active.
 private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32,
                                   _ timestamp: TimeInterval, _ sessionStartUptime: TimeInterval,
-                                  _ generation: UInt64) {
+                                  _ landingInterval: TimeInterval, _ sampleUptime: TimeInterval, _ generation: UInt64) {
     TouchTracker.stateLock.lock()
     defer { TouchTracker.stateLock.unlock() }
     guard TouchTracker._discreteGesturesEnabled, generation == TouchTracker._bridgeGeneration,
@@ -591,15 +660,38 @@ private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ cou
     let stored = UnsafeBufferPointer(start: points, count: min(Int(count), ContactFrameSnapshot.maxStoredContacts))
     let contacts = stored.map {
         ContactSnapshot(id: $0.identifier, state: $0.state, x: $0.x, y: $0.y,
-                        vx: $0.vx, vy: $0.vy, size: $0.size)
+                        vx: $0.vx, vy: $0.vy, size: $0.size, pressure: $0.pressure)
     }
-    TouchTracker.discreteSessionStart = sessionStartUptime
-    TouchTracker.discreteSingleContactID = count == 1 ? contacts[0].id : nil
-    TouchTracker.discreteSessionEnd = count == 0 ? ProcessInfo.processInfo.systemUptime : nil
     let snapshot = ContactFrameSnapshot(bridgeGeneration: generation, timestamp: timestamp,
                                         sessionStartUptime: sessionStartUptime,
-                                        rawActiveCount: Int(count), contacts: contacts)
+                                        hostUptime: sampleUptime, landingInterval: landingInterval,
+                                        rawActiveCount: Int(count), contacts: contacts,
+                                        deviceSupportsForce: GLDTDeviceSupportsForce())
+    let previous = TouchTracker.discreteFrames.last?.frame
+    let redundant = (1...2).contains(count) && TouchTracker.finishedDiscreteSession == sessionStartUptime
+        && previous?.sessionStartUptime == sessionStartUptime && previous?.rawActiveCount == Int(count)
+        && previous?.contacts.elementsEqual(contacts, by: { $0.id == $1.id }) == true
+    let delivery = DiscreteFrameDelivery(snapshot, isRedundantMotion: redundant)
+    if count > 0 {
+        if TouchTracker.discreteFrames.last?.frame.sessionStartUptime != sessionStartUptime {
+            TouchTracker.discreteFrames.removeAll(keepingCapacity: true)
+            TouchTracker.evictedDiscreteFrames = false
+            TouchTracker.finishedDiscreteSession = nil
+        } else if TouchTracker.discreteFrames.count >= 32 {
+            TouchTracker.discreteFrames.removeFirst()
+            TouchTracker.evictedDiscreteFrames = true
+        }
+        TouchTracker.discreteFrames.append(delivery)
+        TouchTracker.discreteSessionEnd = nil
+    } else {
+        TouchTracker.discreteSessionEnd = sampleUptime
+    }
+    // Keep the exact timestamp, count and coordinates for HID correlation.
+    // Only skip the trip to main after the recognizer has finished this session.
+    guard !redundant else { return }
     DispatchQueue.main.async {
-        GestureEngine.shared.onDiscreteTouchFrame(snapshot)
+        let engine = GestureEngine.shared
+        engine.onDiscreteTouchFrame(snapshot)
+        delivery.didProcessFrame { engine.applyDiscreteInput($0, at: $1, frame: snapshot) }
     }
 }

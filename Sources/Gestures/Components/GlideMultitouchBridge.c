@@ -31,7 +31,7 @@ typedef struct {
     int32_t hand_id;
     MTVector normalized;
     float size;
-    int32_t zero1;
+    float pressure;
     float angle;
     float major_axis;
     float minor_axis;
@@ -39,6 +39,9 @@ typedef struct {
     int32_t zero2[2];
     float unknown;
 } MTTouch;
+
+_Static_assert(sizeof(MTTouch) == 96, "MTTouch stride must remain 96 bytes");
+_Static_assert(offsetof(MTTouch, pressure) == 52, "MTTouch.pressure must remain at byte offset 52");
 
 typedef int (*MTContactCallback)(MTDeviceRef, MTTouch *, int32_t, double, int32_t);
 typedef MTDeviceRef (*MTDeviceCreateDefaultFunction)(void);
@@ -51,6 +54,7 @@ typedef bool (*MTDeviceIsRunningFunction)(MTDeviceRef);
 /// `int MTDeviceGetSensorSurfaceDimensions(MTDeviceRef, int32_t *w, int32_t *h)`.
 /// Reports hundredths of a millimetre; a built-in trackpad answers e.g. 15780 x 9780.
 typedef int32_t (*MTDeviceGetSurfaceDimensionsFunction)(MTDeviceRef, int32_t *, int32_t *);
+typedef int32_t (*MTDeviceSupportsForceFunction)(MTDeviceRef);
 
 static const char *framework_path =
     "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport";
@@ -65,21 +69,30 @@ static MTDeviceStopFunction stop_device = NULL;
 static MTDeviceReleaseFunction release_device = NULL;
 static MTDeviceIsRunningFunction device_is_running = NULL;
 static MTDeviceGetSurfaceDimensionsFunction get_surface_dimensions = NULL;
+static bool device_supports_force = false;
 static bool forwarding_gesture = false;
 static double last_forwarded_timestamp = 0;
 static int32_t last_forwarded_active_count = 0;
 static int32_t last_forwarded_identifiers[32];
 static float last_forwarded_x[32];
 static float last_forwarded_y[32];
+static float last_forwarded_force_sum = 0;
 static GLDTStatus last_start_status = GLDTStatusStartFailed;
-// Gesture rules all need 3+ contacts, so that is the default floor and sparser
-// frames never reach Swift. GLDTSetMinimumContactCount lowers it for features
-// that read fewer fingers (the corner TrackPoint).
+// Three contacts is the legacy gesture floor. Low-finger bindings, TrackPoint,
+// Edge Controls and Surface Feel can request a lower floor.
 static int32_t minimum_contact_count = 3;
 static bool discrete_enabled = false;
+// At floor 2, a 2->1 boundary is forwarded but does not close the physical
+// session. Its final all-up still has to reach Swift.
+static bool discrete_session_open = false;
 // Track the physical session even below the forwarding floor. Enabling a rule
 // halfway through a contact must not turn the next movement into a new down.
 static double session_start_uptime = 0;
+static double session_start_timestamp = 0;
+static double last_all_up_uptime = 0;
+static int32_t leading_contact_id;
+static bool waiting_for_pair;
+static bool valid_pair_landing;
 
 // MultitouchSupport can deliver substantially faster than the app can display or act on.
 // A 60 Hz ceiling preserves one update per display frame and prevents raw input from
@@ -89,9 +102,9 @@ static const double gesture_frame_interval = 1.0 / 60.0;
 // against the last delivered positions so genuine slow movement still accumulates.
 static const float gesture_position_delta = 0.0015f;
 
-// Sparse frames — fewer contacts than any gesture rule needs — exist only for the
-// TrackPoint, which integrates a direction continuously rather than matching a
-// discrete gesture, and so wants every sample the hardware produces.
+// One- and two-contact frames are shared with TrackPoint, which integrates a
+// direction continuously. Individual Swift consumers can stop dispatching
+// rejected motion without reducing the rate seen by an active driver.
 //
 // The ceiling matters more than it looks: capping at 60 Hz against a trackpad that
 // reports at ~82 Hz beats down to 41 Hz, because every second frame lands inside the
@@ -147,6 +160,10 @@ static bool resolve_symbol(void *handle, const char *name, void **result) {
     return *result != NULL;
 }
 
+static float sanitize_contact_pressure(float value) {
+    return (isfinite(value) && value >= 0.0f && value <= 50000.0f) ? value : 0.0f;
+}
+
 static int contact_frame_callback(
     MTDeviceRef callback_device,
     MTTouch *touches,
@@ -164,11 +181,13 @@ static int contact_frame_callback(
     int32_t active_identifiers[32];
     float active_x[32];
     float active_y[32];
+    float active_force_sum = 0.0f;
     for (int32_t index = 0; index < count; index++) {
         if (touches[index].state == 3 || touches[index].state == 4) {
             active_identifiers[active_count] = touches[index].identifier;
             active_x[active_count] = touches[index].normalized.position.x;
             active_y[active_count] = touches[index].normalized.position.y;
+            active_force_sum += sanitize_contact_pressure(touches[index].pressure);
             active_count++;
         }
     }
@@ -178,11 +197,36 @@ static int contact_frame_callback(
         pthread_mutex_unlock(&state_lock);
         return 0;
     }
+    bool supports_force = device_supports_force;
     if (active_count > 0 && session_start_uptime == 0) {
-        session_start_uptime = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        double received = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        // HID dates pressure at acquisition. If the device reports host uptime,
+        // preserve it instead of dating the down at callback delivery. Devices
+        // with a different epoch use a host anchor plus sensor elapsed time.
+        session_start_uptime = timestamp > last_all_up_uptime && timestamp <= received && received - timestamp <= 0.100
+            ? timestamp : received;
+        session_start_timestamp = timestamp;
+        leading_contact_id = active_identifiers[0];
+        waiting_for_pair = active_count == 1;
+        valid_pair_landing = active_count <= 2;
     }
+    // At floor 2 Swift never sees the leading singleton. Preserve its original
+    // sensor timestamp and require that same finger to survive until the pair.
+    if (waiting_for_pair && active_count > 0) {
+        if (active_count > 2 || (active_identifiers[0] != leading_contact_id &&
+            (active_count == 1 || active_identifiers[1] != leading_contact_id))) {
+            valid_pair_landing = false;
+        }
+        waiting_for_pair = active_count == 1;
+    }
+    double landing_interval = valid_pair_landing ? timestamp - session_start_timestamp : -1;
     double start_uptime = session_start_uptime;
-    if (active_count == 0) session_start_uptime = 0;
+    if (active_count == 0 && start_uptime > 0) {
+        double received = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        last_all_up_uptime = isfinite(landing_interval) && landing_interval >= 0
+            ? fmin(received, start_uptime + landing_interval) : received;
+        session_start_uptime = 0;
+    }
     GLDTFrameCallback callback = client_callback;
     void *context = client_context;
     bool should_forward = false;
@@ -208,11 +252,27 @@ static int contact_frame_callback(
             minimum_position_delta
         );
         forwarding_gesture = true;
-        bool single_id_changed = discrete_enabled && active_count == 1 &&
-            last_forwarded_active_count == 1 && active_identifiers[0] != last_forwarded_identifiers[0];
-        should_forward = started || contact_count_changed || single_id_changed || (interval_elapsed && moved);
+        // ID replacement is a contact boundary for TrackPoint too.
+        bool sparse_id_changed = false;
+        if (active_count == last_forwarded_active_count) {
+            if (active_count == 1) {
+                sparse_id_changed = active_identifiers[0] != last_forwarded_identifiers[0];
+            } else if (active_count == 2) {
+                int32_t a = active_identifiers[0], b = active_identifiers[1];
+                int32_t p = last_forwarded_identifiers[0], q = last_forwarded_identifiers[1];
+                sparse_id_changed = !((a == p && b == q) || (a == q && b == p));
+            }
+        }
+        // Forward meaningful force changes during a stationary 2-finger press
+        // so secondary-route Force Click observes rising pressure without
+        // waking Swift during idle or light resting touches.
+        bool force_changed = discrete_enabled && active_count == 2 && supports_force &&
+            (active_force_sum >= 80.0f || last_forwarded_force_sum >= 80.0f) &&
+            fabsf(active_force_sum - last_forwarded_force_sum) >= 15.0f;
+        should_forward = started || contact_count_changed || sparse_id_changed || (interval_elapsed && (moved || force_changed));
         if (should_forward) {
             last_forwarded_timestamp = timestamp;
+            last_forwarded_force_sum = (active_count == 2 && supports_force) ? active_force_sum : 0.0f;
             remember_forwarded_contacts(
                 active_identifiers,
                 active_x,
@@ -225,6 +285,14 @@ static int contact_frame_callback(
         should_forward = true;
         last_forwarded_timestamp = 0;
         last_forwarded_active_count = 0;
+        last_forwarded_force_sum = 0.0f;
+    }
+    if (active_count == 0) {
+        should_forward = should_forward || (discrete_enabled && discrete_session_open);
+        discrete_session_open = false;
+        last_forwarded_force_sum = 0.0f;
+    } else if (discrete_enabled && should_forward) {
+        discrete_session_open = true;
     }
     pthread_mutex_unlock(&state_lock);
 
@@ -242,9 +310,10 @@ static int contact_frame_callback(
             points[output_index].vx = touches[index].normalized.velocity.x;
             points[output_index].vy = touches[index].normalized.velocity.y;
             points[output_index].size = touches[index].size;
+            points[output_index].pressure = supports_force ? sanitize_contact_pressure(touches[index].pressure) : 0.0f;
             output_index++;
         }
-        callback(points, output_index, timestamp, start_uptime, context);
+        callback(points, output_index, timestamp, start_uptime, landing_interval, context);
     }
     return 0;
 }
@@ -301,12 +370,14 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
     }
     pthread_mutex_lock(&state_lock);
     discrete_enabled = discrete;
+    if (!discrete) discrete_session_open = false;
     if (minimum_contact_count != count) {
         minimum_contact_count = count;
         // Refresh the sample baseline, but keep an open stream open: the
         // next frame may be its only terminal after the floor changes.
         last_forwarded_timestamp = 0;
         last_forwarded_active_count = 0;
+        last_forwarded_force_sum = 0.0f;
     }
     pthread_mutex_unlock(&state_lock);
 }
@@ -371,6 +442,8 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
     // Optional: without it, callers fall back to a nominal trackpad size.
     MTDeviceGetSurfaceDimensionsFunction resolved_dimensions = NULL;
     resolve_symbol(handle, "MTDeviceGetSensorSurfaceDimensions", (void **)&resolved_dimensions);
+    MTDeviceSupportsForceFunction resolved_supports_force = NULL;
+    resolve_symbol(handle, "MTDeviceSupportsForce", (void **)&resolved_supports_force);
 
     if (!resolved) {
         if (opened_here) dlclose(handle);
@@ -389,6 +462,8 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
         return false;
     }
 
+    bool supports_force = resolved_supports_force != NULL && resolved_supports_force(created_device) != 0;
+
     pthread_mutex_lock(&state_lock);
     framework_handle = handle;
     device = created_device;
@@ -397,11 +472,13 @@ bool GLDTStart(GLDTFrameCallback callback, void *context) {
     forwarding_gesture = false;
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;
+    last_forwarded_force_sum = 0.0f;
     unregister_callback = resolved_unregister;
     stop_device = resolved_stop;
     release_device = resolved_release;
     device_is_running = resolved_is_running;
     get_surface_dimensions = resolved_dimensions;
+    device_supports_force = supports_force;
     last_start_status = GLDTStatusAvailable;
     pthread_mutex_unlock(&state_lock);
 
@@ -431,6 +508,13 @@ bool GLDTGetSurfaceDimensions(double *width_mm, double *height_mm) {
     return true;
 }
 
+bool GLDTDeviceSupportsForce(void) {
+    pthread_mutex_lock(&state_lock);
+    bool supported = device != NULL && device_supports_force;
+    pthread_mutex_unlock(&state_lock);
+    return supported;
+}
+
 void GLDTStop(void) {
     pthread_mutex_lock(&state_lock);
     MTDeviceRef current_device = device;
@@ -440,11 +524,15 @@ void GLDTStop(void) {
 
     client_callback = NULL;
     client_context = NULL;
+    discrete_session_open = false;
     session_start_uptime = 0;
+    last_all_up_uptime = 0;
     forwarding_gesture = false;
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;
+    last_forwarded_force_sum = 0.0f;
     device = NULL;
+    device_supports_force = false;
     unregister_callback = NULL;
     stop_device = NULL;
     release_device = NULL;

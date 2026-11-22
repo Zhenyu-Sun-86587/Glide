@@ -50,6 +50,16 @@ final class WindowTargeting {
     /// Tracks in-flight async work so we can cancel a restore if minimize fires again.
     private var pendingRestoreWorkItems: [DispatchWorkItem] = []
 
+    /// Tracks in-flight fullscreen transitions per window so rapid repeated toggles
+    /// invert parity cleanly instead of re-sending the stale pre-animation state.
+    private struct FullscreenTransition {
+        let expectedState: Bool
+        let expiresAt: TimeInterval
+        var deferredWorkItem: DispatchWorkItem?
+    }
+    private var fullscreenTransitions: [WindowKey: FullscreenTransition] = [:]
+    private var fullscreenRequestCounter: UInt64 = 0
+
     // MARK: - App under cursor
 
     func quitAppAtCursor(_ location: NSPoint) {
@@ -115,16 +125,83 @@ final class WindowTargeting {
             let rect = CGRect(x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0,
                               width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0)
             guard rect.contains(cgPt) else { continue }
+            let targetID = (win[kCGWindowNumber as String] as? NSNumber).map { CGWindowID($0.uint32Value) }
             let appEl = AXUIElementCreateApplication(pid)
             var wRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &wRef) == .success,
                   let windows = wRef as? [AXUIElement] else { continue }
+            if let targetID, let exact = windows.first(where: { cgWindowID(for: $0) == targetID }) {
+                return exact
+            }
+            let boundsMatches = windows.filter { w in
+                guard let f = axFrame(w) else { return false }
+                return abs(f.minX - rect.minX) < 20 && abs(f.minY - rect.minY) < 20
+                    && abs(f.width - rect.width) < 24 && abs(f.height - rect.height) < 24
+            }
+            if boundsMatches.count == 1 { return boundsMatches[0] }
             for w in windows {
                 if let f = axFrame(w), abs(f.minX - rect.minX) < 20, abs(f.minY - rect.minY) < 20 { return w }
             }
-            return windows.first
+            if windows.count == 1 { return windows[0] }
         }
         return nil
+    }
+
+    /// Captures the intended fullscreen target at press onset before a forwarded native click
+    /// can shift focus. Honors `windowTargetingMode`, skipping Glide's own unsupported panels
+    /// when a valid target exists via the secondary lookup.
+    func captureFullscreenTarget() -> AXUIElement? {
+        resolveFullscreenTarget().window
+    }
+
+    private func resolveFullscreenTarget(capturedTarget: AXUIElement? = nil) -> (window: AXUIElement?, source: String) {
+        if let capturedTarget, isLiveAXWindow(capturedTarget) {
+            return (capturedTarget, "captured")
+        }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let focused = focusedWindow()
+        let underCursor = windowAtCursor()
+        func isAcceptable(_ w: AXUIElement?) -> Bool {
+            guard let w else { return false }
+            var pid: pid_t = 0
+            AXUIElementGetPid(w, &pid)
+            if pid == myPID && !supportsFullscreen(w) { return false }
+            return true
+        }
+        switch Settings.shared.windowTargetingMode {
+        case .focusedThenCursor:
+            if isAcceptable(focused) { return (focused, "focused") }
+            if isAcceptable(underCursor) { return (underCursor, "cursor_fallback") }
+            return (focused ?? underCursor, focused != nil ? "focused_unverified" : "none")
+        case .cursorThenFocused:
+            if isAcceptable(underCursor) { return (underCursor, "cursor") }
+            if isAcceptable(focused) { return (focused, "focused_fallback") }
+            return (underCursor ?? focused, underCursor != nil ? "cursor_unverified" : "none")
+        }
+    }
+
+    private func isLiveAXWindow(_ window: AXUIElement) -> Bool {
+        axRole(window) == (kAXWindowRole as String)
+    }
+
+    private func supportsFullscreen(_ window: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(window, "AXFullScreen" as CFString, &settable) == .success && settable.boolValue {
+            return true
+        }
+        return fullscreenActionButton(on: window) != nil
+    }
+
+    private func fullscreenActionButton(on window: AXUIElement) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, "AXFullScreenButton" as CFString, &ref) == .success,
+              let btn = axElement(from: ref) else { return nil }
+        if axBool(btn, attribute: kAXEnabledAttribute as CFString) == false { return nil }
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(btn, &actionsRef) == .success,
+              let actions = actionsRef as? [String],
+              actions.contains(kAXPressAction as String) else { return nil }
+        return btn
     }
 
     private func pidAtLocation(_ loc: NSPoint) -> pid_t? {
@@ -355,15 +432,99 @@ final class WindowTargeting {
         }
     }
 
-    func setFullscreen(_ targetState: Bool?) {
-        guard let w = targetWindow() else { return }
+    func setFullscreen(_ targetState: Bool?, capturedTarget: AXUIElement? = nil) {
+        fullscreenRequestCounter &+= 1
+        let reqID = fullscreenRequestCounter
+        let resolved = resolveFullscreenTarget(capturedTarget: capturedTarget)
+        guard let w = resolved.window else {
+            AppLogger.diagnostic("[Window] fullscreen req=#\(reqID) skipped: no target window (mode=\(Settings.shared.windowTargetingMode.rawValue))")
+            return
+        }
+        let key = windowKey(for: w)
+        let now = ProcessInfo.processInfo.systemUptime
+        fullscreenTransitions = fullscreenTransitions.filter { $0.value.expiresAt > now }
+
+        if var inFlight = fullscreenTransitions[key], now < inFlight.expiresAt {
+            let next = targetState ?? !inFlight.expectedState
+            inFlight.deferredWorkItem?.cancel()
+            let delay = min(0.65, max(0.25, inFlight.expiresAt - now + 0.05))
+            let work = DispatchWorkItem { [weak self] in
+                self?.fullscreenTransitions.removeValue(forKey: key)
+                self?.applyFullscreen(window: w, key: key, targetState: next, source: "\(resolved.source)+queued", reqID: reqID)
+            }
+            inFlight.deferredWorkItem = work
+            fullscreenTransitions[key] = FullscreenTransition(expectedState: next, expiresAt: now + delay + 0.9, deferredWorkItem: work)
+            AppLogger.diagnostic("[Window] fullscreen req=#\(reqID) queued during transition target=\(next) delayMs=\(Int(delay * 1000))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            return
+        }
+
+        applyFullscreen(window: w, key: key, targetState: targetState, source: resolved.source, reqID: reqID)
+    }
+
+    private func applyFullscreen(window w: AXUIElement, key: WindowKey, targetState: Bool?, source: String, reqID: UInt64) {
         if axBool(w, attribute: kAXMinimizedAttribute as CFString) == true {
             _ = setAXBool(w, attribute: kAXMinimizedAttribute as CFString, value: false)
         }
-        let isFS = axBool(w, attribute: "AXFullScreen" as CFString) ?? false
-        let next = targetState ?? !isFS
-        guard next != isFS else { return }
-        _ = setAXBool(w, attribute: "AXFullScreen" as CFString, value: next)
+        var rawRef: CFTypeRef?
+        let readErr = AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &rawRef)
+        let knownState: Bool? = (readErr == .success) ? (rawRef as? Bool) : nil
+
+        let desiredState: Bool?
+        if let targetState {
+            if let knownState, knownState == targetState {
+                AppLogger.diagnostic("[Window] fullscreen req=#\(reqID) noop src=\(source) already=\(knownState)")
+                return
+            }
+            desiredState = targetState
+        } else {
+            desiredState = knownState.map { !$0 }
+        }
+
+        var settable: DarwinBoolean = false
+        let settableErr = AXUIElementIsAttributeSettable(w, "AXFullScreen" as CFString, &settable)
+        var writeErr: AXError = .attributeUnsupported
+        var usedFallback = false
+        var succeeded = false
+
+        if let next = desiredState, settableErr == .success, settable.boolValue {
+            writeErr = AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, next as CFTypeRef)
+            succeeded = (writeErr == .success)
+        }
+
+        if !succeeded {
+            // Fall back to pressing an enabled AXFullScreenButton when AXFullScreen is unsupported
+            // or non-settable. Explicit enter/exit requires a known opposite state to avoid inverting.
+            let allowButtonToggle = (targetState == nil) || (knownState != nil && knownState != targetState)
+            if allowButtonToggle, let btn = fullscreenActionButton(on: w) {
+                let pressErr = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                usedFallback = true
+                writeErr = pressErr
+                succeeded = (pressErr == .success)
+            }
+        }
+
+        let expectedNext = desiredState ?? true
+        if succeeded {
+            let now = ProcessInfo.processInfo.systemUptime
+            fullscreenTransitions[key] = FullscreenTransition(expectedState: expectedNext, expiresAt: now + 0.95, deferredWorkItem: nil)
+        }
+
+        if Settings.shared.debugLoggingEnabled {
+            let token = String(format: "%04x", abs(key.identity) & 0xFFFF)
+            let initialDesc = knownState.map { $0 ? "true" : "false" } ?? "unknown(\(readErr.rawValue))"
+            let reqDesc = desiredState.map { $0 ? "true" : "false" } ?? "toggle"
+            AppLogger.diagnostic("[Window] fullscreen req=#\(reqID) win=\(token) src=\(source) initial=\(initialDesc) req=\(reqDesc) settable=\(settable.boolValue) axErr=\(writeErr.rawValue) fallbackBtn=\(usedFallback) ok=\(succeeded)")
+            if succeeded {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    guard self != nil else { return }
+                    var verifyRef: CFTypeRef?
+                    let vErr = AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &verifyRef)
+                    let observed = (vErr == .success) ? ((verifyRef as? Bool).map { $0 ? "true" : "false" } ?? "nil") : "err(\(vErr.rawValue))"
+                    AppLogger.diagnostic("[Window] fullscreen req=#\(reqID) win=\(token) verified=\(observed)")
+                }
+            }
+        }
     }
 
     // MARK: - Snapping

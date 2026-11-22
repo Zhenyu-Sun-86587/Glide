@@ -54,10 +54,22 @@ final class GestureEngine {
     private var holdStartCentroid: (x: Float, y: Float)?
     private var holdMaxMovement: Float = 0
 
-    /// Discrete low-finger recognizer (Stage 1: 1-finger corner Tap & stationary Hold).
+    /// Discrete low-finger recognizer (Stage 1: 1-finger corner Tap/Hold;
+    /// Stage 2: 1-finger corner Click/Force Click & 2-finger Force Click).
     private let discreteRecognizer = DiscreteGestureRecognizer()
+    // A HID transition can reach main just before MT publishes the corresponding
+    // frame. Retain only a short, bounded set and replay by the original timestamp.
+    private var pendingInput: [(input: DiscreteInput, uptime: TimeInterval, diagnose: Bool)] = []
+    private var inputFlush: DispatchWorkItem?
+    private(set) var discretePressSession: TimeInterval?
+    private var loggedSession: TimeInterval?
+    private var loggedCount = -1
     private var discreteSettingsUptime: TimeInterval = 0
     private var discreteHoldWorkItem: DispatchWorkItem?
+    private var discretePressTimeoutWorkItem: DispatchWorkItem?
+    /// Snapshot of the intended fullscreen target captured at press onset before
+    /// a forwarded native click can alter window focus.
+    private var capturedFullscreenTarget: AXUIElement?
 
     // MARK: - Observable state
     private(set) var currentPhaseName: String = "Idle"
@@ -80,7 +92,7 @@ final class GestureEngine {
     // MARK: - Lifecycle
 
     func start() {
-        guard AXIsProcessTrusted() else { AppLogger.debug("[Engine] Not trusted"); return }
+        guard AXIsProcessTrusted() else { AppLogger.diagnostic("[Engine] Not trusted"); return }
         guard !isRunning else { return }
 
         TouchTracker.resetGlobalMTState()
@@ -91,6 +103,7 @@ final class GestureEngine {
         pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
+        cancelDiscretePressTimeout()
         touchSessionStart = nil; touchSessionMovement = 0
         lastThreeFingerTapEnd = 0; isSystemZoomSession = false
 
@@ -102,12 +115,16 @@ final class GestureEngine {
         inputManager.setupTaps()
         MultitouchBridge.shared.start(callback: glideMTCallback)
         inputManager.installMonitors()
-        inputManager.setDiscretePressureObservation(discreteRecognizer.capabilities.isActive)
+        inputManager.setDiscreteInputObservation(
+            pressure: discreteRecognizer.capabilities.isActive,
+            pressActions: discreteRecognizer.capabilities.observesPressActions
+        )
         AppSwitcherState.shared.startMRUTracking()
 
         isRunning = true
         updateObservableState()
-        AppLogger.debug("[Engine] Started")
+        AppLogger.diagnostic("[Engine] Started")
+        AppLogger.logDiagnosticSnapshot(reason: "Engine started")
     }
 
     /// Backstop for the input paths macOS can take away without telling anyone: the
@@ -117,11 +134,14 @@ final class GestureEngine {
         guard isRunning else { return }
         inputManager.checkHealth()
         guard !MultitouchBridge.shared.isDeviceRunning else { return }
-        AppLogger.debug("[Engine] Multitouch device not running — rebuilding")
+        AppLogger.diagnostic("[Engine] Multitouch device not running — rebuilding")
         let nextGeneration = TouchTracker.advanceBridgeGeneration()
         TrackPointController.shared.reset()
         EdgeControlsController.shared.reset()
         cancelDiscreteHoldTimer()
+        cancelDiscretePressTimeout()
+        resetDiscreteInput()
+        loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: nextGeneration)
         MultitouchBridge.shared.restart(callback: glideMTCallback)
     }
@@ -143,16 +163,20 @@ final class GestureEngine {
         pendingClickTimeout?.cancel(); pendingClickTimeout = nil; pendingClick = nil
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
+        cancelDiscretePressTimeout()
+        resetDiscreteInput()
+        loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         isRunning = false
         AppSwitcherState.shared.stopMRUTracking()
         updateObservableState()
-        AppLogger.debug("[Engine] Stopped")
+        AppLogger.diagnostic("[Engine] Stopped")
     }
 
     // MARK: - Touch update
 
     func onTouches(_ frame: TouchFrameData) {
+        guard isRunning else { return }
         let now = ProcessInfo.processInfo.systemUptime
 
         if frame.count >= 3 {
@@ -282,51 +306,186 @@ final class GestureEngine {
         // zone sets identical. Require a fresh physical session for every edit.
         discreteSettingsUptime = ProcessInfo.processInfo.systemUptime
         cancelDiscreteHoldTimer()
+        cancelDiscretePressTimeout()
+        resetDiscreteInput()
+        loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         discreteRecognizer.capabilities = capabilities
-        discreteRecognizer.configuration.cornerMargin = tuning.forceClickMargin
+        discreteRecognizer.configuration.singleFingerCornerMargin = tuning.singleFingerCornerMargin
+        discreteRecognizer.configuration.forceClickMargin = tuning.forceClickMargin
         discreteRecognizer.configuration.holdDuration = tuning.tapHoldDuration
-        if isRunning { inputManager.setDiscretePressureObservation(capabilities.isActive) }
+        var surfaceW: Double = 0
+        var surfaceH: Double = 0
+        if GLDTGetSurfaceDimensions(&surfaceW, &surfaceH), surfaceW > 0, surfaceH > 0 {
+            discreteRecognizer.configuration.verticalScale = Float(min(1.0, max(0.4, surfaceH / surfaceW)))
+        } else {
+            discreteRecognizer.configuration.verticalScale = 0.625
+        }
+        if isRunning {
+            inputManager.setDiscreteInputObservation(
+                pressure: capabilities.isActive,
+                pressActions: capabilities.observesPressActions
+            )
+        }
         TouchTracker.updateDiscreteGestureCache(enabled: capabilities.isActive, since: discreteSettingsUptime)
         MultitouchBridge.shared.updateMinimumContactCount()
+        if Settings.shared.debugLoggingEnabled {
+            AppLogger.diagnostic("[Diag] Discrete caps synced: tap=\(capabilities.tapZones.map(\.rawValue).sorted()) hold=\(capabilities.holdZones.map(\.rawValue).sorted()) click=\(capabilities.clickZones.map(\.rawValue).sorted()) force1=\(capabilities.forceClickZones.map(\.rawValue).sorted()) force2=\(capabilities.twoFingerForceZones.map(\.rawValue).sorted()) | cornerW=\(String(format: "%.2f", tuning.singleFingerCornerWidth)) cornerH=\(String(format: "%.2f", tuning.singleFingerCornerHeight)) vScale=\(String(format: "%.3f", discreteRecognizer.configuration.verticalScale))")
+        }
     }
 
     /// Consumes a raw-contact snapshot copied ahead of the 3+ finger edge filter.
     func onDiscreteTouchFrame(_ snapshot: ContactFrameSnapshot) {
-        guard isRunning, discreteRecognizer.capabilities.isActive,
+        guard isRunning, discreteRecognizer.capabilities.isActive, snapshot.bridgeGeneration == TouchTracker.currentBridgeGeneration(),
               snapshot.sessionStartUptime >= discreteSettingsUptime else { return }
+        // Apply older pressure while the previous contact state is still live.
+        // In particular, a pressure on a leading singleton must precede 1 → 2.
+        flushDiscreteInput(before: snapshot.hostUptime)
+        if loggedSession != snapshot.sessionStartUptime || loggedCount != snapshot.rawActiveCount {
+            loggedSession = snapshot.sessionStartUptime
+            loggedCount = snapshot.rawActiveCount
+            AppLogger.diagnostic("[Discrete] session=\(snapshot.sessionStartUptime) count=\(snapshot.rawActiveCount) sample=\(snapshot.hostUptime)")
+        }
+        let stick = TrackPointController.shared
+        let reserved = stick.isClaimingSession || EdgeControlsController.shared.isSuppressingPointer
         let result = discreteRecognizer.ingest(frame: snapshot, externalOwnerActive: isExternalDiscreteOwnerActive,
-                                               reserveTap: TrackPointController.shared.reservesFirstTap,
-                                               reserveHold: TrackPointController.shared.reservesHold)
+                                               reserveTap: reserved || stick.reservesFirstTap,
+                                               reserveHold: reserved || stick.reservesHold)
+        applyDiscreteResult(result)
+        flushDiscreteInput(before: snapshot.hostUptime.nextUp)
+        if discreteRecognizer.finishedSessionStart == snapshot.sessionStartUptime {
+            TouchTracker.finishDiscreteMotion(for: snapshot)
+        }
+    }
+
+    private func resetDiscreteInput() {
+        discretePressSession = nil
+        capturedFullscreenTarget = nil
+        inputFlush?.cancel()
+        inputFlush = nil
+        pendingInput.removeAll(keepingCapacity: true)
+    }
+
+    func observeDiscreteInput(_ input: DiscreteInput, uptime: TimeInterval, diagnose: Bool = true) {
+        guard isRunning, discreteRecognizer.capabilities.isActive, uptime.isFinite, uptime >= discreteSettingsUptime else { return }
+        if let last = pendingInput.last, last.input == input, last.uptime == uptime { return }
+        if pendingInput.count >= 32 { flushDiscreteInput() }
+        pendingInput.append((input, uptime, diagnose))
+        guard inputFlush == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flushDiscreteInput() }
+        inputFlush = work
+        // HID can arrive before MT publishes a landing (including the second
+        // finger). Wait at most one 60 Hz frame; stationary contacts need no
+        // follow-up raw sample. Keep original timestamps throughout.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(17), execute: work)
+    }
+
+    func flushDiscreteInput(before cutoff: TimeInterval = .infinity) {
+        guard !pendingInput.isEmpty else { return }
+        let due = pendingInput.filter { $0.uptime < cutoff }
+        guard !due.isEmpty else { return }
+        pendingInput.removeAll { $0.uptime < cutoff }
+        if pendingInput.isEmpty {
+            inputFlush?.cancel()
+            inputFlush = nil
+        }
+        for (input, uptime, diagnose) in due.sorted(by: { $0.uptime < $1.uptime }) {
+            correlate(input, at: uptime, diagnose: diagnose)
+        }
+    }
+
+    private func correlate(_ input: DiscreteInput, at uptime: TimeInterval, diagnose: Bool) {
+        guard let delivery = TouchTracker.discreteFrame(at: uptime) else {
+            if diagnose {
+                AppLogger.diagnostic("[Discrete] miss \(input) t=\(uptime) \(TouchTracker.correlationDiagnostic(at: uptime))")
+            }
+            if case .pressure(let stage, _) = input, stage >= 1 {
+                discreteRecognizer.noteUnassociatedPress(at: uptime)
+            }
+            return
+        }
+        if diagnose {
+            AppLogger.diagnostic("[Discrete] hit \(input) session=\(delivery.frame.sessionStartUptime) n=\(delivery.frame.rawActiveCount) event-sample=\(String(format: "%+.1f", (uptime - delivery.frame.hostUptime) * 1000))ms")
+        }
+        delivery.observe(input, at: uptime) { applyDiscreteInput($0, at: $1, frame: delivery.frame) }
+    }
+
+    func applyDiscreteInput(_ input: DiscreteInput, at uptime: TimeInterval, frame: ContactFrameSnapshot) {
+        guard isRunning, frame.sessionStartUptime >= discreteSettingsUptime else { return }
+        let owner = isExternalDiscreteOwnerActive
+        let result: DiscreteRecognitionResult
+        switch input {
+        case .pressure(let stage, let secondary):
+            result = discreteRecognizer.notePressure(stage: stage, secondary: secondary,
+                                                     bridgeGeneration: frame.bridgeGeneration,
+                                                     sessionStartUptime: frame.sessionStartUptime,
+                                                     eventUptime: uptime, observedFrame: frame, externalOwnerActive: owner)
+        case .secondaryDown:
+            result = discreteRecognizer.noteSecondaryDown(bridgeGeneration: frame.bridgeGeneration,
+                                                          sessionStartUptime: frame.sessionStartUptime,
+                                                          eventUptime: uptime, observedFrame: frame, externalOwnerActive: owner)
+        case .mouseUp(let secondary):
+            result = discreteRecognizer.noteMouseUp(secondary: secondary,
+                                                    bridgeGeneration: frame.bridgeGeneration,
+                                                    sessionStartUptime: frame.sessionStartUptime,
+                                                    eventUptime: uptime, externalOwnerActive: owner)
+        case .cancel:
+            result = discreteRecognizer.cancelInput(bridgeGeneration: frame.bridgeGeneration,
+                                                 sessionStartUptime: frame.sessionStartUptime, eventUptime: uptime)
+        }
+        if result.claimsPhysicalPress {
+            discretePressSession = frame.sessionStartUptime
+            let edge = EdgeControlsController.shared
+            if edge.isSuppressingPointer, !edge.hasCommittedGesture,
+               TouchTracker.isLiveDiscreteSession(frame) { edge.reset() }
+            TrackPointController.shared.yieldToPhysicalPress(sessionStart: frame.sessionStartUptime)
+        }
+        applyDiscreteResult(result)
+    }
+
+    func cancelDiscreteCandidate() {
+        capturedFullscreenTarget = nil
+        let result = discreteRecognizer.cancelCandidate()
+        if result.cancelHold { cancelDiscreteHoldTimer() }
+        if result.cancelPressTimeout { cancelDiscretePressTimeout() }
+    }
+
+    private func applyDiscreteResult(_ result: DiscreteRecognitionResult) {
+        if result.pressOnset, hasActiveFullscreenRule() {
+            capturedFullscreenTarget = WindowTargeting.shared.captureFullscreenTarget()
+        }
         if result.cancelHold {
             cancelDiscreteHoldTimer()
+        }
+        if result.cancelPressTimeout {
+            cancelDiscretePressTimeout()
         }
         if let hold = result.scheduleHold {
             scheduleDiscreteHoldTimer(hold)
         }
+        if let timeout = result.schedulePressTimeout {
+            scheduleDiscretePressTimeout(timeout)
+        }
         if let trigger = result.trigger {
-            handleDiscreteTrigger(trigger)
+            handleDiscreteTrigger(trigger, forceSource: result.forceSource)
+            capturedFullscreenTarget = nil
+        } else if result.cancelPressTimeout {
+            capturedFullscreenTarget = nil
         }
     }
 
-    /// Cancels an active light-Tap or stationary-Hold candidate when a verified
-    /// hardware pressure event (`NSEvent.type == .pressure`, `stage >= 1`) arrives.
-    func noteDiscretePhysicalPress(stage: Int, uptime: TimeInterval) {
-        guard isRunning, stage >= 1, discreteRecognizer.capabilities.isActive,
-              let session = TouchTracker.discreteSession(at: uptime),
-              discreteRecognizer.notePhysicalPress(stage: stage, bridgeGeneration: session.generation,
-                                                   sessionStartUptime: session.start) else { return }
-        cancelDiscreteHoldTimer()
-    }
-
-    func cancelDiscreteCandidate() {
-        discreteRecognizer.cancelCandidate()
-        cancelDiscreteHoldTimer()
+    private func hasActiveFullscreenRule() -> Bool {
+        Settings.shared.rules.contains { rule in
+            rule.isActive && !rule.isKeyboardBinding && (
+                rule.action == .toggleFullscreen ||
+                rule.action == .enterFullscreen ||
+                rule.action == .exitFullscreen
+            )
+        }
     }
 
     private var isExternalDiscreteOwnerActive: Bool {
-        TrackPointController.shared.isClaimingSession ||
-        EdgeControlsController.shared.hasCommittedGesture || EdgeControlsController.shared.isSuppressingPointer
+        TrackPointController.shared.isEngaged || EdgeControlsController.shared.hasCommittedGesture
     }
 
     private func scheduleDiscreteHoldTimer(_ schedule: DiscreteHoldSchedule) {
@@ -345,40 +504,99 @@ final class GestureEngine {
         discreteHoldWorkItem = nil
     }
 
+    private func scheduleDiscretePressTimeout(_ schedule: DiscretePressTimeoutSchedule) {
+        cancelDiscretePressTimeout()
+        let work = DispatchWorkItem { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isRunning else { return }
+                self.flushDiscreteInput(before: schedule.deadlineUptime)
+                if self.discreteRecognizer.evaluatePressTimeout(
+                    sessionID: schedule.sessionID,
+                    cycleID: schedule.cycleID,
+                    bridgeGeneration: schedule.bridgeGeneration,
+                    now: ProcessInfo.processInfo.systemUptime
+                ) {
+                    self.discretePressTimeoutWorkItem = nil
+                    self.capturedFullscreenTarget = nil
+                }
+            }
+        }
+        discretePressTimeoutWorkItem = work
+        let remaining = max(0, schedule.deadlineUptime - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    private func cancelDiscretePressTimeout() {
+        discretePressTimeoutWorkItem?.cancel()
+        discretePressTimeoutWorkItem = nil
+    }
+
     private func fireDiscreteHoldIfStillValid(_ schedule: DiscreteHoldSchedule) {
         let now = ProcessInfo.processInfo.systemUptime
+        flushDiscreteInput(before: now.nextUp)
         guard isRunning, TouchTracker.isLiveHold(schedule),
               let trigger = discreteRecognizer.evaluateHoldTimer(
                 sessionID: schedule.sessionID, bridgeGeneration: schedule.bridgeGeneration, now: now,
-                externalOwnerActive: isExternalDiscreteOwnerActive || TrackPointController.shared.reservesHold
+                externalOwnerActive: isExternalDiscreteOwnerActive || TrackPointController.shared.reservesHold || EdgeControlsController.shared.isSuppressingPointer
               ) else { return }
         discreteHoldWorkItem = nil
-        handleDiscreteTrigger(trigger)
+        handleDiscreteTrigger(trigger, forceSource: nil)
     }
 
-    private func handleDiscreteTrigger(_ trigger: DiscreteGestureTrigger) {
-        guard isRunning, AXIsProcessTrusted() else { return }
-        if case .switchingApps = phase { return }
+    private func handleDiscreteTrigger(_ trigger: DiscreteGestureTrigger, forceSource: DiscreteForceSource?) {
+        let sourceTag = forceSource.map { " source=\($0)" } ?? ""
+        AppLogger.diagnostic("[Discrete] trigger \(trigger)\(sourceTag)")
+        guard isRunning, AXIsProcessTrusted() else { AppLogger.diagnostic("[Discrete] action skipped: engine or AX unavailable"); return }
+        if case .switchingApps = phase { AppLogger.diagnostic("[Discrete] action skipped: switching apps"); return }
         let modifiers = captureModifiers()
+        let capturedWindow = capturedFullscreenTarget
         switch trigger {
         case .tap(let fingers, let zone):
             guard let rule = GestureRuleResolver.discreteCornerRule(
                 fingers: fingers, direction: .tap, zone: zone, modifiers: modifiers
-            ) else { return }
+            ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             Haptic.forRule(rule)
-            executeClickLikeRule(rule, label: "Tap (\(zone.rawValue))", fingerCount: fingers)
+            executeClickLikeRule(rule, label: "Tap (\(zone.rawValue))", fingerCount: fingers, capturedWindow: nil)
         case .tapHold(let fingers, let zone):
             guard let rule = GestureRuleResolver.discreteCornerRule(
                 fingers: fingers, direction: .tapHold, zone: zone, modifiers: modifiers
-            ) else { return }
+            ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             Haptic.forRule(rule)
-            executeClickLikeRule(rule, label: "Hold (\(zone.rawValue))", fingerCount: fingers)
+            executeClickLikeRule(rule, label: "Hold (\(zone.rawValue))", fingerCount: fingers, capturedWindow: nil)
+        case .click(let fingers, let zone):
+            guard let rule = GestureRuleResolver.discreteCornerRule(
+                fingers: fingers, direction: .click, zone: zone, modifiers: modifiers
+            ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
+            Haptic.forRule(rule)
+            executeClickLikeRule(rule, label: "Click (\(zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
+        case .forceClick(let fingers, let zone, let cx, let cy):
+            let rule: GestureRule?
+            if fingers == 1 {
+                rule = GestureRuleResolver.discreteCornerRule(
+                    fingers: 1, direction: .forceClick, zone: zone, modifiers: modifiers
+                )
+            } else {
+                rule = GestureRuleResolver.forceClickRule(
+                    fingers: fingers, cx: cx, cy: cy,
+                    margin: Settings.shared.tuning.forceClickMargin,
+                    modifiers: modifiers
+                )
+            }
+            guard let matchedRule = rule else { AppLogger.diagnostic("[Discrete] action skipped: no matching force rule"); return }
+            // When macOS suppressed its native stage-2 actuator click (2-finger secondary route),
+            // emit one immediate crisp MTActuator Force detent instead of stacking Haptic.forRule.
+            if forceSource == .hardwareForceThreshold {
+                HapticEngine.shared.playForceDetent()
+            } else {
+                Haptic.forRule(matchedRule)
+            }
+            executeClickLikeRule(matchedRule, label: "Force Click (\(matchedRule.zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
         }
     }
 
     /// Dispatches the action; each recognizer owns its own one-shot state.
-    private func executeClickLikeRule(_ rule: GestureRule, label: String, fingerCount n: Int) {
-        AppLogger.debug("[Engine] \(label) — \(n) finger(s) → \(rule.action.rawValue)")
+    private func executeClickLikeRule(_ rule: GestureRule, label: String, fingerCount n: Int, capturedWindow: AXUIElement? = nil) {
+        AppLogger.diagnostic("[Engine] \(label) — \(n) finger(s) → \(rule.action.rawValue)")
         clearReciprocalToken()
 
         if rule.action == .quitApp {
@@ -388,12 +606,19 @@ final class GestureEngine {
                                           menuItemPath: rule.menuItemPath, menuTargetBundleID: rule.appFilter,
                                           customShortcut: rule.customShortcut,
                                           advancedKeyboard: rule.advancedKeyboard,
-                                          shortcutName: rule.shortcutName, script: rule.script)
+                                          shortcutName: rule.shortcutName, script: rule.script,
+                                          capturedWindow: capturedWindow)
         }
         updateObservableState()
     }
 
     // MARK: - Actions
+
+    func allowsLegacyPress(for frame: ContactFrameSnapshot?) -> Bool {
+        guard isRunning else { return false }
+        if let frame, frame.sessionStartUptime < discreteSettingsUptime { return false }
+        return discreteRecognizer.allowsLegacyPress(for: frame)
+    }
 
     func processClick(fingerCount n: Int) {
         if case .switchingApps = phase { return }

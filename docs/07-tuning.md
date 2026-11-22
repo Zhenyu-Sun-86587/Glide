@@ -21,7 +21,8 @@ For continuous gestures (see [Smart filters & conditions](02-filters-and-conditi
 
 ### Trackpad Regions
 - **Edge margins:** Establish border zones along each edge (0 to 20%, configured independently) where touches are excluded from gesture processing. This provides palm and thumb rejection. A **live visual preview** displays touch coordinates in real time: green denotes active tracking, while orange indicates an excluded margin.
-- **Force-click zones:** Adjust the dimensional boundaries for corner and perimeter force-click triggers.
+- **Corner Width** and **Corner Height** independently set the horizontal and vertical reach of single-finger Tap, Hold, Click and Force Click. Each slider ranges from 5% to 30% and defaults to 15% (2.25% of the pad per corner). The preview outlines these corners in purple. Hold is the first choice for a new one-finger binding. With Tap to Click enabled, a corner Tap can also click the item under the pointer.
+- **Multi-Finger Force Click Zones** control the reach of each edge independently for two or more fingers. The default is 35% along each axis.
 
 ---
 [← Previous: TrackPoint](06-trackpoint.md) · [Back to manual](../USAGE.md) · [Next: General preferences →](08-general-preferences.md)

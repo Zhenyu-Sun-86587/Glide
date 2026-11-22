@@ -28,10 +28,11 @@ enum GestureDirection: String, Codable, CaseIterable {
         switch self {
         case .tap:
             return [1]
-        case .tapHold:
+        case .click, .tapHold:
             return [1, 3, 4, 5]
-        case .click, .forceClick,
-             .swipeLeftRight, .swipeUpDown,
+        case .forceClick:
+            return [1, 2, 3, 4, 5]
+        case .swipeLeftRight, .swipeUpDown,
              .swipeLeft, .swipeRight, .swipeUp, .swipeDown:
             return [3, 4, 5]
         }
@@ -39,7 +40,9 @@ enum GestureDirection: String, Codable, CaseIterable {
 
     /// Legal gesture types for a given finger count.
     static func supportedDirections(forFingers fingers: Int) -> [GestureDirection] {
-        allCases.filter { $0.supportedFingers.contains(fingers) }
+        let available = allCases.filter { $0.supportedFingers.contains(fingers) }
+        // The editor uses the first legal direction for a new binding.
+        return fingers == 1 ? [.tapHold] + available.filter { $0 != .tapHold } : available
     }
 
     /// Whether this gesture + finger count uses a `TrackpadZone`.
@@ -47,7 +50,7 @@ enum GestureDirection: String, Codable, CaseIterable {
         switch self {
         case .forceClick:
             return true
-        case .tap, .tapHold:
+        case .tap, .click, .tapHold:
             return fingers == 1
         default:
             return false
@@ -58,8 +61,8 @@ enum GestureDirection: String, Codable, CaseIterable {
     func availableZones(forFingers fingers: Int) -> [TrackpadZone] {
         switch self {
         case .forceClick:
-            return TrackpadZone.allCases
-        case .tap, .tapHold:
+            return fingers == 1 ? TrackpadZone.cornerCases : TrackpadZone.allCases
+        case .tap, .click, .tapHold:
             return fingers == 1 ? TrackpadZone.cornerCases : [.any]
         default:
             return [.any]
@@ -909,6 +912,21 @@ struct GestureTuning: Codable, Equatable {
     var swipeAngleTolerance:        Float        = 45
     /// Motionless contact time (seconds) before a Tap & Hold gesture fires.
     var tapHoldDuration:            TimeInterval = 0.5
+    static let defaultSingleFingerCornerReach: Float = 0.15
+    static let singleFingerCornerRange: ClosedRange<Float> = 0.05...0.30
+    var singleFingerCornerWidth:    Float        = Self.defaultSingleFingerCornerReach
+    var singleFingerCornerHeight:   Float        = Self.defaultSingleFingerCornerReach
+    var singleFingerCornerReach: Float {
+        get { singleFingerCornerWidth }
+        set {
+            singleFingerCornerWidth = newValue
+            singleFingerCornerHeight = newValue
+        }
+    }
+    var singleFingerCornerMargin: EdgeMargin {
+        EdgeMargin(left: singleFingerCornerWidth, right: singleFingerCornerWidth,
+                   top: singleFingerCornerHeight, bottom: singleFingerCornerHeight)
+    }
     /// Each corner's reach (normalized) for zoned force-clicks. 0.35 → outer 35%
     /// on each axis counts as that corner; the middle stays position-blind.
     var forceClickMargin:           EdgeMargin   = EdgeMargin(left: 0.35, right: 0.35, top: 0.35, bottom: 0.35)
@@ -945,6 +963,11 @@ struct GestureTuning: Codable, Equatable {
             init?(stringValue: String) { self.stringValue = stringValue }
             init?(intValue: Int) { nil }
         }
+        let legacyCornerReach = (try? decoder.container(keyedBy: AnyKey.self))
+            .flatMap { try? $0.decodeIfPresent(Float.self, forKey: AnyKey(stringValue: "singleFingerCornerReach")!) }
+            ?? Self.defaultSingleFingerCornerReach
+        singleFingerCornerWidth   = try c.decodeIfPresent(Float.self, forKey: .singleFingerCornerWidth)  ?? legacyCornerReach
+        singleFingerCornerHeight  = try c.decodeIfPresent(Float.self, forKey: .singleFingerCornerHeight) ?? legacyCornerReach
         if let fm = try? c.decodeIfPresent(EdgeMargin.self, forKey: .forceClickMargin) {
             forceClickMargin = fm
         } else if let fallbackContainer = try? decoder.container(keyedBy: AnyKey.self),
@@ -994,6 +1017,7 @@ final class Settings {
     private var _debugLogging:    Bool                = false
     private var _launchAtLogin:   Bool                = false
     private var _autoDisableNativeGestures: Bool      = false
+    private var _language:        AppLanguage         = .system
 
     // MARK: Public interface
 
@@ -1013,7 +1037,12 @@ final class Settings {
 
     var trackPoint: TrackPointSettings {
         get { _trackPoint }
-        set { _trackPoint = TrackPointSettings.normalized(newValue); GlideConfigStore.shared.scheduleSave() }
+        set {
+            _trackPoint = TrackPointSettings.normalized(newValue)
+            TrackPointController.shared.applySettings()
+            EdgeControlsController.shared.applySettings() // Recompute the reserved TrackPoint corner.
+            GlideConfigStore.shared.scheduleSave()
+        }
     }
 
     var edgeControls: EdgeControlsSettings {
@@ -1101,6 +1130,11 @@ final class Settings {
         set { _autoDisableNativeGestures = newValue; GlideConfigStore.shared.scheduleSave() }
     }
 
+    var language: AppLanguage {
+        get { _language }
+        set { _language = newValue; GlideConfigStore.shared.scheduleSave() }
+    }
+
     func resetTuning() { tuning = GestureTuning() }
 
     /// Keeps `enabled` — resetting the feel of the stick shouldn't switch it off.
@@ -1146,10 +1180,13 @@ final class Settings {
         _debugLogging    = config.preferences.debugLogging
         _launchAtLogin   = config.preferences.launchAtLogin
         _autoDisableNativeGestures = config.preferences.autoDisableNativeGestures
+        _language        = AppLanguage(yamlValue: config.preferences.language) ?? .system
         surfaceFeelLock.lock()
         _surfaceFeel = SurfaceFeelSettings.normalized(config.toSurfaceFeel())
         surfaceFeelLock.unlock()
         SurfaceFeelEngine.settingsDidChange()
+        TrackPointController.shared.applySettings()
+        EdgeControlsController.shared.applySettings()
         GestureEngine.shared.syncDiscreteGestureSettings()
     }
 
@@ -1251,6 +1288,12 @@ final class Settings {
         n.swipeCoherenceThreshold  = max(0.0, min(n.swipeCoherenceThreshold, 0.95))
         n.swipeAngleTolerance      = max(20, min(n.swipeAngleTolerance, 45))
         n.tapHoldDuration          = max(0.3, min(n.tapHoldDuration, 3.0))
+        n.singleFingerCornerWidth = n.singleFingerCornerWidth.isFinite
+            ? n.singleFingerCornerWidth.clamped(to: GestureTuning.singleFingerCornerRange)
+            : GestureTuning.defaultSingleFingerCornerReach
+        n.singleFingerCornerHeight = n.singleFingerCornerHeight.isFinite
+            ? n.singleFingerCornerHeight.clamped(to: GestureTuning.singleFingerCornerRange)
+            : GestureTuning.defaultSingleFingerCornerReach
         let clampForce = { (v: Float) in max(0.15, min(v, 0.45)) }
         n.forceClickMargin.left   = clampForce(n.forceClickMargin.left)
         n.forceClickMargin.right  = clampForce(n.forceClickMargin.right)
@@ -1324,8 +1367,8 @@ final class Settings {
 
             // Screenshots are silent: the shutter is the feedback, and a haptic
             // on top of it reads as a second, phantom capture.
-            forceClick(3, .topLeft,  .screenshotFullClipboard, haptic: .none),
-            forceClick(3, .topRight, .screenshotAreaClipboard, haptic: .none),
+            forceClick(3, .topLeft,  .screenshotFullClipboard, haptic: HapticPattern.none),
+            forceClick(3, .topRight, .screenshotAreaClipboard, haptic: HapticPattern.none),
 
             // ── 4 fingers — the window layer ──
             // A ladder, one rung per swipe: up grows the window (normal →

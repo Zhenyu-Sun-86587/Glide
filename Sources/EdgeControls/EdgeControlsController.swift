@@ -62,7 +62,7 @@ final class EdgeControlsController: ObservableObject {
         MultitouchBridge.shared.updateMinimumContactCount()
         refreshSurfaceSize()
 
-        if !settings.enabled {
+        if !hasActiveEdgeControls {
             reset()
         }
     }
@@ -73,7 +73,7 @@ final class EdgeControlsController: ObservableObject {
         let measured = TrackpadSurfaceSize.measured()
         guard measured != engine.surfaceSize else { return }
         engine.surfaceSize = measured
-        AppLogger.debug("[Edge] trackpad surface \(measured.width) x \(measured.height) mm")
+        AppLogger.diagnostic("[Edge] trackpad surface \(measured.width) x \(measured.height) mm")
     }
 
     /// The surface the engine is working against, for the preferences diagram and the
@@ -109,6 +109,7 @@ final class EdgeControlsController: ObservableObject {
                          left: leftEdge != .none,
                          right: rightEdge != .none))
         MultitouchBridge.shared.updateMinimumContactCount()
+        if !hasActiveEdgeControls { reset() }
     }
 
     func reset() {
@@ -134,11 +135,16 @@ final class EdgeControlsController: ObservableObject {
 
     // MARK: - Ingestion
 
-    func ingest(touch: GLDTouchPoint?, contacts: Int, timestamp: TimeInterval) {
-        guard isEnabled else { return }
+    /// Returns true when further motion from this singleton can be skipped.
+    func ingest(touch: GLDTouchPoint?, contacts: Int, timestamp: TimeInterval) -> Bool {
+        guard isEnabled else { return false }
+        // TrackPoint runs first for this frame. Its surviving driver can be
+        // inside an assigned edge, including the 2 → 1 activation frame.
+        if contacts == 1 && TrackPointController.shared.isEngaged { return false }
         engine.consume(touch: touch, contacts: contacts, timestamp: timestamp)
         if activeEdge != engine.activeEdge {
             activeEdge = engine.activeEdge
         }
+        return touch.map { engine.disqualifiedTouchIds.contains($0.identifier) } ?? false
     }
 }

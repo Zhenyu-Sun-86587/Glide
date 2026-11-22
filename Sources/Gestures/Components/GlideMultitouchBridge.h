@@ -12,6 +12,7 @@ typedef struct {
     float vx;
     float vy;
     float size;
+    float pressure;
 } GLDTouchPoint;
 
 typedef void (*GLDTFrameCallback)(
@@ -19,6 +20,7 @@ typedef void (*GLDTFrameCallback)(
     int32_t count,
     double timestamp,
     double session_start_uptime,
+    double landing_interval, // Device seconds since first contact; negative if its ID was lost.
     void *context
 );
 
@@ -60,5 +62,8 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete);
 /// any trackpad. Assuming a nominal size instead makes that a lie on every machine
 /// whose trackpad differs — the setting silently means something else.
 bool GLDTGetSurfaceDimensions(double *width_mm, double *height_mm);
+
+/// Whether the active multitouch device advertises Force Touch pressure support.
+bool GLDTDeviceSupportsForce(void);
 
 #endif

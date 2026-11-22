@@ -11,6 +11,12 @@ struct TrackPointSample {
     let x: Float
     let y: Float
 
+    var position: CGPoint { CGPoint(x: CGFloat(x), y: CGFloat(y)) }
+
+    func distance(to anchor: CGPoint) -> CGFloat {
+        TrackPointController.correctedMagnitude(CGPoint(x: position.x - anchor.x, y: position.y - anchor.y))
+    }
+
     init(_ touch: GLDTouchPoint) {
         id = touch.identifier
         x = touch.x
@@ -62,11 +68,9 @@ final class TrackPointController {
     private enum State {
         case idle
         /// Waiting out the activation delay. `anchor` is where the finger landed.
-        case arming(id: Int32, anchor: CGPoint)
-        /// Two-finger hold: waiting out the activation delay while both fingers rest still.
-        case twoFingerArming(id1: Int32, id2: Int32, anchor1: CGPoint, anchor2: CGPoint)
-        /// Two-finger hold: delay expired, fingers held still! Ready for one finger to lift to engage.
-        case twoFingerArmed(id1: Int32, id2: Int32, anchor1: CGPoint, anchor2: CGPoint)
+        case arming(id: Int32, anchor: CGPoint, deadline: TimeInterval)
+        /// Only the two original contacts may complete this hold, in either order.
+        case twoFingerHold(first: TrackPointSample, second: TrackPointSample, deadline: TimeInterval, ready: Bool)
         /// Double-tap & hold: a lone contact is down and may turn out to be the
         /// first of the two taps. `landed` is when it arrived, so its duration can
         /// be measured on lift.
@@ -75,23 +79,33 @@ final class TrackPointController {
         /// landing inside `doubleTapWindow` starts the hold.
         case awaitingSecondTap(liftedAt: TimeInterval)
         /// This contact moved too far to be a stick; ignore it until it lifts.
-        case rejected(id: Int32)
+        case rejected(id: Int32, reason: String)
         case engaged(id: Int32, anchor: CGPoint, mode: TrackPointMode)
 
+        var diagnosticName: String {
+            switch self {
+            case .idle: return "idle"
+            case .arming(let id, _, _): return "arming(\(id))"
+            case .twoFingerHold(let a, let b, _, let ready): return "pair(\(a.id),\(b.id),ready=\(ready))"
+            case .firstTapDown(let id, _, _): return "firstTap(\(id))"
+            case .awaitingSecondTap: return "awaitSecondTap"
+            case .rejected(_, let reason): return "rejected(\(reason))"
+            case .engaged(let id, _, let mode): return "engaged(\(id),\(mode.rawValue))"
+            }
+        }
+
         /// The contact this feature is following, or -1. Published to the
-        /// multitouch thread so frames keep arriving for it: without that the
-        /// state machine would stop hearing about the finger it is waiting on.
+        /// multitouch thread so Surface Feel can skip this contact.
         var trackedID: Int32 {
             switch self {
             case .idle:                        return -1
-            case .arming(let id, _):           return id
-            case .twoFingerArming:             return -1
-            case .twoFingerArmed:              return -1
+            case .arming(let id, _, _):        return id
+            case .twoFingerHold:               return -1
             case .firstTapDown(let id, _, _):  return id
             // Nothing is on the pad between the taps; the next contact will be a
             // fresh identifier, so there is nothing to follow.
             case .awaitingSecondTap:           return -1
-            case .rejected(let id):            return id
+            case .rejected(let id, _):            return id
             case .engaged(let id, _, _):       return id
             }
         }
@@ -121,19 +135,30 @@ final class TrackPointController {
         didSet {
             // A trailing anchor rewrites `state` on most frames; only the contact
             // being followed needs publishing, and that rarely changes.
+            if Settings.shared.debugLoggingEnabled, oldValue.diagnosticName != state.diagnosticName {
+                AppLogger.diagnostic("[TrackPoint] \(oldValue.diagnosticName) -> \(state.diagnosticName) session=\(lastSessionStart ?? 0)")
+            }
             let tracked = state.trackedID
             if tracked != oldValue.trackedID { TouchTracker.trackPointAnchoredID = tracked }
+            if case .rejected = state, let lastSessionStart {
+                TouchTracker.rejectTrackPointMotion(for: lastSessionStart)
+            }
         }
     }
+    private var lastSessionStart: TimeInterval?
+    // After arming, one contact can roll while peeling away. Only its stationary
+    // partner can take over, within a short device-time window.
+    private var secondLanding: (origin: CGPoint, until: TimeInterval)?
+    private var peel: (id: Int32, since: TimeInterval)?
+    private static let peelWindow: TimeInterval = 0.12
     private var lastSample: TrackPointSample?
     private var offset: CGPoint = .zero
     /// Time-filtered view of `offset`, and what actually drives the cursor. Kept
     /// separate so the raw push stays available for the dead-zone re-arm check.
     private var smoothedOffset: CGPoint = .zero
     private var armTimer: DispatchWorkItem?
-    /// Expires `awaitingSecondTap`. With nothing on the pad no frames arrive, so
-    /// the way back to idle has to be driven by the clock.
-    private var tapGapTimer: DispatchWorkItem?
+    private var appliedSettings: TrackPointSettings?
+    private var settingsSince: TimeInterval = 0
     private var driveTimer: DispatchSourceTimer?
     private var lastTick: TimeInterval = 0
 
@@ -146,7 +171,7 @@ final class TrackPointController {
     /// so discrete corner gestures should yield instead of firing alongside it.
     var isClaimingSession: Bool {
         switch state {
-        case .engaged, .twoFingerArming, .twoFingerArmed:
+        case .engaged, .twoFingerHold:
             return true
         case .arming:
             return Settings.shared.trackPoint.activationMode != .anywhere
@@ -180,49 +205,50 @@ final class TrackPointController {
 
     // MARK: - Settings
 
-    /// Publishes the zone and mode to the multitouch thread and opens or closes the
-    /// contact frame path in the C bridge. Call after any settings change
-    /// and on engine start.
+    /// Publish the input floor and retire sessions opened under different activation settings.
     func applySettings() {
         let settings = Settings.shared.trackPoint
-        TouchTracker.updateTrackPointCache(enabled: settings.enabled,
-                                           mode: settings.activationMode,
-                                           zone: settings.zone,
-                                           reach: settings.zoneSize)
-        // Gesture rules all need three fingers; stick and edge controls need one or two.
-        // Coordinate forwarding window so neither feature overrides the other.
+        let previous = appliedSettings
+        if previous?.enabled != settings.enabled || previous?.activationMode != settings.activationMode ||
+            previous?.zone != settings.zone || previous?.zoneSize != settings.zoneSize ||
+            previous?.activationDelay != settings.activationDelay || previous?.activationMovement != settings.activationMovement ||
+            previous?.doubleTapWindow != settings.doubleTapWindow {
+            reset()
+            settingsSince = ProcessInfo.processInfo.systemUptime
+            TouchTracker.updateTrackPointCache(settings)
+        }
+        appliedSettings = settings
         MultitouchBridge.shared.updateMinimumContactCount()
-        if !settings.enabled { reset() }
     }
 
     /// Drops any session and returns the cursor to macOS.
     func reset() {
         cancelArmTimer()
-        cancelTapGapTimer()
         if isEngaged { releaseControl(playHaptic: false) }
         state = .idle
+        lastSessionStart = nil
+        secondLanding = nil
+        peel = nil
         lastSample = nil
         offset = .zero
     }
 
     // MARK: - Touch input
 
-    /// - Parameters:
-    ///   - candidate: a lone contact eligible to start a single-finger session.
-    ///   - tracked: the contact currently driving an engaged session, if still present.
-    ///   - sample1: first active contact sample, if any.
-    ///   - sample2: second active contact sample, if any.
-    ///   - contacts: total active contacts this frame.
-    func ingest(candidate: TrackPointSample?,
-                tracked: TrackPointSample?,
-                sample1: TrackPointSample?,
-                sample2: TrackPointSample?,
-                contacts: Int) {
-        guard Settings.shared.trackPoint.enabled else {
-            reset()
-            return
+    /// Timestamp measures intervals on the sensor clock. Arrival is host uptime
+    /// for the corresponding acquisition, used to schedule a stationary hold.
+    func ingest(first: TrackPointSample?, second: TrackPointSample?, contacts: Int,
+                timestamp: TimeInterval, arrival: TimeInterval, sessionStart: TimeInterval) {
+        let settings = Settings.shared.trackPoint
+        guard settings.enabled, sessionStart >= settingsSince, timestamp.isFinite else { return }
+        lastSessionStart = sessionStart
+        let candidate: TrackPointSample?
+        if contacts == 1, let first, settings.activationMode != .twoFingerHold,
+           settings.activationMode != .cornerZone || settings.zone.contains(x: first.x, y: first.y, reach: settings.zoneSize) {
+            candidate = first
+        } else {
+            candidate = nil
         }
-        if let sample = tracked ?? candidate { lastSample = sample }
 
         switch state {
         case .engaged(let id, let anchor, let activeMode):
@@ -232,22 +258,14 @@ final class TrackPointController {
                 // The contact stays rejected until it lifts, so releasing the
                 // gesture doesn't silently re-engage under their fingers.
                 releaseControl(playHaptic: false)
-                state = .rejected(id: id)
+                state = .rejected(id: id, reason: "third contact while driving")
                 offset = .zero
-            } else if let tracked, tracked.id == id {
+            } else if let tracked = first?.id == id ? first : second, tracked.id == id {
                 let wanted = mode(forContacts: contacts)
                 if wanted != activeMode {
                     switchMode(to: wanted, at: tracked, id: id)
                 } else {
                     updateOffset(from: tracked, anchor: anchor, id: id, mode: activeMode)
-                }
-            } else if contacts == 2, let s1 = sample1, let s2 = sample2, (s1.id == id || s2.id == id) {
-                let matched = s1.id == id ? s1 : s2
-                let wanted = mode(forContacts: contacts)
-                if wanted != activeMode {
-                    switchMode(to: wanted, at: matched, id: id)
-                } else {
-                    updateOffset(from: matched, anchor: anchor, id: id, mode: activeMode)
                 }
             } else if let candidate {
                 // The driving contact dropped out of the multitouch state and
@@ -255,7 +273,7 @@ final class TrackPointController {
                 // do this). Re-anchor instead of letting a stale offset fling
                 // the cursor, and keep the session alive.
                 reanchor(to: candidate)
-            } else if contacts == 1, let s1 = sample1, Settings.shared.trackPoint.activationMode != .cornerZone {
+            } else if contacts == 1, let s1 = first, Settings.shared.trackPoint.activationMode != .cornerZone {
                 // In anywhere modes, re-anchor to the lone contact if the identifier dropped
                 reanchor(to: s1)
             } else {
@@ -264,69 +282,91 @@ final class TrackPointController {
                 offset = .zero
             }
 
-        case .twoFingerArming(let id1, let id2, let a1, let a2):
-            guard contacts == 2, let s1 = sample1, let s2 = sample2 else {
+        case .twoFingerHold(let a, let b, let deadline, let ready):
+            // A timer can run ahead of a delayed sample acquired before the
+            // deadline. Judge motion and lift on the sensor clock.
+            let armed = timestamp >= deadline
+            let limit = CGFloat(settings.activationMovement) * (armed ? 2 : 1)
+            if contacts == 0 {
                 cancelArmTimer()
-                state = contacts > 0 ? .rejected(id: -1) : .idle
-                return
-            }
-            let match1 = (s1.id == id1) ? s1 : ((s2.id == id1) ? s2 : nil)
-            let match2 = (s2.id == id2) ? s2 : ((s1.id == id2) ? s1 : nil)
-            guard let m1 = match1, let m2 = match2 else {
-                cancelArmTimer()
-                state = .rejected(id: -1)
-                return
-            }
-            let dx1 = CGFloat(m1.x) - a1.x
-            let dy1 = CGFloat(m1.y) - a1.y
-            let dist1 = (dx1 * dx1 + dy1 * dy1).squareRoot()
-            let dx2 = CGFloat(m2.x) - a2.x
-            let dy2 = CGFloat(m2.y) - a2.y
-            let dist2 = (dx2 * dx2 + dy2 * dy2).squareRoot()
-            let limit = CGFloat(Settings.shared.trackPoint.activationMovement)
-            if dist1 > limit || dist2 > limit {
-                // Moving before delay expired: normal 2-finger scroll/gesture. Reject.
-                cancelArmTimer()
-                state = .rejected(id: -1)
-            }
-
-        case .twoFingerArmed(_, _, let a1, let a2):
-            if contacts == 1, let remaining = sample1 {
-                // One finger lifted! Engage the remaining finger as the pointing stick!
-                engage(with: remaining)
-            } else if contacts == 0 {
                 state = .idle
-            } else if contacts == 2, let s1 = sample1, let s2 = sample2 {
-                // Still 2 fingers resting. If pushed beyond limit, user chose to scroll instead.
-                let dx1 = CGFloat(s1.x) - a1.x, dy1 = CGFloat(s1.y) - a1.y
-                let dist1 = (dx1 * dx1 + dy1 * dy1).squareRoot()
-                let dx2 = CGFloat(s2.x) - a2.x, dy2 = CGFloat(s2.y) - a2.y
-                let dist2 = (dx2 * dx2 + dy2 * dy2).squareRoot()
-                let limit = CGFloat(Settings.shared.trackPoint.activationMovement * 2.0)
-                if dist1 > limit || dist2 > limit {
-                    state = .rejected(id: -1)
+                return
+            }
+            if contacts == 1, let first {
+                let anchor = first.id == a.id ? a : b
+                let reason: String
+                if !armed { reason = "one lifted before hold deadline" }
+                else if first.id != anchor.id { reason = "survivor ID changed" }
+                else if first.distance(to: anchor.position) > limit { reason = "survivor moved" }
+                else if let peel, peel.id == first.id || timestamp - peel.since > Self.peelWindow {
+                    reason = "moving finger survived or peel timed out"
+                } else {
+                    engage(with: first)
+                    return
                 }
-            } else if contacts >= 3 {
-                state = .rejected(id: -1)
+                rejectPair(reason)
+                return
             }
+            guard contacts == 2, let first, let second, first.id != second.id else {
+                rejectPair("count=\(contacts) or duplicate ID")
+                return
+            }
+            let (one, two) = first.id == a.id ? (first, second) : (second, first)
+            guard one.id == a.id, two.id == b.id else { rejectPair("pair IDs replaced"); return }
+            let movedA = one.distance(to: a.position) > limit
+            let movedB = two.distance(to: b.position) > limit
+            if movedA || movedB {
+                guard armed, movedA != movedB else { rejectPair("pair moved before ready or both moved"); return }
+                let moving = movedA ? one.id : two.id
+                if let peel {
+                    guard peel.id == moving, timestamp - peel.since <= Self.peelWindow else {
+                        rejectPair("sustained pair motion")
+                        return
+                    }
+                } else {
+                    peel = (moving, timestamp)
+                }
+            } else {
+                peel = nil
+            }
+            if armed && !ready { markPairReady() }
 
-        case .arming(let id, let anchor):
-            guard let candidate else {
-                cancelArmTimer()
-                state = contacts > 0 ? .rejected(id: id) : .idle
+        case .arming(let id, let anchor, let deadline):
+            // A second tap rolls onto the pad differently from an already
+            // resting finger. Allow the contact centroid to settle briefly,
+            // bounded from the original down so a slow drag cannot ratchet it.
+            if let landing = secondLanding, timestamp < landing.until, let candidate {
+                let radius = min(Self.tapMaxMovement, CGFloat(settings.activationMovement) * 2)
+                guard candidate.distance(to: landing.origin) <= radius else {
+                    cancelArmTimer()
+                    state = .rejected(id: id, reason: "second landing moved beyond \(radius)")
+                    return
+                }
+                state = .arming(id: candidate.id, anchor: candidate.position, deadline: deadline)
+                lastSample = candidate
                 return
             }
-            guard candidate.id == id else {
-                arm(candidate)
+            secondLanding = nil
+            // A resting singleton can acquire a new ID without an all-up.
+            // Keep its original deadline only while it remains at the anchor.
+            guard let candidate, candidate.id == id || candidate.distance(to: anchor) <= CGFloat(settings.activationMovement) else {
+                cancelArmTimer()
+                state = contacts == 0 ? .idle : .rejected(id: id, reason: "arming contact count, ID or zone changed")
                 return
             }
-            let dx = CGFloat(candidate.x) - anchor.x
-            let dy = CGFloat(candidate.y) - anchor.y
-            let travelled = (dx * dx + dy * dy).squareRoot()
-            if travelled > CGFloat(Settings.shared.trackPoint.activationMovement) {
-                // Moving before committing means this is a normal swipe or drag.
+            if timestamp >= deadline, let lastSample {
+                // A queued movement after the deadline is the first push.
+                let driver = candidate.id == id ? lastSample : candidate
+                engage(with: driver)
+                if isEngaged {
+                    updateOffset(from: candidate, anchor: driver.position, id: driver.id, mode: .pointer)
+                }
+            } else if candidate.distance(to: anchor) > CGFloat(settings.activationMovement) {
                 cancelArmTimer()
-                state = .rejected(id: id)
+                state = .rejected(id: id, reason: "hold drift \(candidate.distance(to: anchor)) > \(settings.activationMovement)")
+            } else {
+                if candidate.id != id { state = .arming(id: candidate.id, anchor: anchor, deadline: deadline) }
+                lastSample = candidate
             }
 
         case .firstTapDown(let id, let anchor, let landed):
@@ -334,68 +374,72 @@ final class TrackPointController {
                 // The tap is over. Only a brief, near-motionless contact counts as
                 // the opening half; a long press or a drag is someone using the
                 // trackpad normally, and gets no window.
-                let held = ProcessInfo.processInfo.systemUptime - landed
-                if held <= Self.tapMaxDuration {
-                    awaitSecondTap()
-                } else {
-                    state = .idle
-                }
-                return
-            }
-            guard contacts == 1, let candidate else {
-                // A second finger joined, so this is a scroll or a gesture.
-                state = .rejected(id: id)
-                return
-            }
-            guard candidate.id == id else {
-                // Identifier churn on a barely-moving contact. Same tap, new name:
-                // adopt it without restarting the clock.
+                let duration = timestamp - landed
+                AppLogger.diagnostic("[TrackPoint] first tap duration=\(duration)s max=\(Self.tapMaxDuration)s")
+                state = (0...Self.tapMaxDuration).contains(duration) ? .awaitingSecondTap(liftedAt: timestamp) : .idle
+            } else if let candidate, candidate.distance(to: anchor) <= Self.tapMaxMovement {
+                // A stationary finger can be renumbered. Keep the original down time and anchor.
                 state = .firstTapDown(id: candidate.id, anchor: anchor, landed: landed)
-                return
-            }
-            let dx = CGFloat(candidate.x) - anchor.x
-            let dy = CGFloat(candidate.y) - anchor.y
-            if (dx * dx + dy * dy).squareRoot() > Self.tapMaxMovement {
-                state = .rejected(id: id)
+            } else {
+                state = .rejected(id: id, reason: candidate == nil ? "first tap count/zone changed" : "first tap moved")
             }
 
         case .awaitingSecondTap(let liftedAt):
             guard contacts > 0 else { return }
-            guard contacts == 1, let candidate else {
-                cancelTapGapTimer()
-                state = .rejected(id: -1)
+            guard let candidate else {
+                state = .rejected(id: -1, reason: "second landing not a singleton")
                 return
             }
-            if ProcessInfo.processInfo.systemUptime - liftedAt <= Settings.shared.trackPoint.doubleTapWindow {
-                // Second tap landed in time. Holding it still now engages, and
-                // pushing off early hands the touch back to macOS — the same
-                // contract every other hold mode honours.
-                arm(candidate)
+            // Expire on the next down. A wall-clock timeout could overtake a
+            // valid second contact waiting to be delivered on the main queue.
+            AppLogger.diagnostic("[TrackPoint] second landing gap=\(timestamp - liftedAt)s window=\(settings.doubleTapWindow)s")
+            if (0...settings.doubleTapWindow).contains(timestamp - liftedAt) {
+                arm(candidate, timestamp: timestamp, arrival: arrival)
             } else {
-                // The timer that would have expired this hasn't run yet.
-                beginFirstTap(candidate)
+                beginFirstTap(candidate, timestamp: timestamp)
             }
 
-        case .rejected(let id):
-            if contacts == 0 {
-                state = .idle
-            } else if let candidate, candidate.id != id {
-                beginSingleFingerSession(candidate)
-            }
+        case .rejected:
+            if contacts == 0 { state = .idle }
 
         case .idle:
             guard contacts > 0 else { return }
-            let mode = Settings.shared.trackPoint.activationMode
-            switch mode {
-            case .twoFingerHold:
-                if contacts == 2, let s1 = sample1, let s2 = sample2 {
-                    armTwoFinger(s1, s2)
+            if settings.activationMode == .twoFingerHold {
+                if contacts == 2, let first, let second, first.id != second.id {
+                    peel = nil
+                    let delay = settings.activationDelay
+                    state = .twoFingerHold(first: first, second: second, deadline: timestamp + delay, ready: false)
+                    scheduleArm(at: arrival + delay) { [weak self] in self?.markPairReady() }
+                } else if contacts >= 2 {
+                    state = .rejected(id: -1, reason: "ineligible initial contact count/IDs: \(contacts)")
                 }
-            case .cornerZone, .anywhere, .doubleTapHold:
-                if let candidate {
-                    beginSingleFingerSession(candidate)
+            } else if let candidate {
+                if settings.activationMode == .doubleTapHold {
+                    beginFirstTap(candidate, timestamp: timestamp)
+                } else {
+                    arm(candidate, timestamp: timestamp, arrival: arrival)
                 }
+            } else if contacts > 1 {
+                state = .rejected(id: -1, reason: "ineligible initial contact count/IDs: \(contacts)")
             }
+        }
+    }
+
+    private func rejectPair(_ reason: String) {
+        cancelArmTimer()
+        peel = nil
+        state = .rejected(id: -1, reason: reason)
+    }
+
+    /// A verified physical action beats a provisional hold on the same touch.
+    func yieldToPhysicalPress(sessionStart: TimeInterval) {
+        guard lastSessionStart == sessionStart else { return }
+        switch state {
+        case .firstTapDown, .arming, .twoFingerHold:
+            cancelArmTimer()
+            state = .rejected(id: state.trackedID, reason: "discrete physical press")
+        case .awaitingSecondTap: state = .idle
+        case .idle, .engaged, .rejected: break
         }
     }
 
@@ -404,60 +448,46 @@ final class TrackPointController {
 
     // MARK: - State transitions
 
-    private func armTwoFinger(_ s1: TrackPointSample, _ s2: TrackPointSample) {
+    private func scheduleArm(at deadline: TimeInterval, action: @escaping () -> Void) {
         cancelArmTimer()
-        let a1 = CGPoint(x: CGFloat(s1.x), y: CGFloat(s1.y))
-        let a2 = CGPoint(x: CGFloat(s2.x), y: CGFloat(s2.y))
-        state = .twoFingerArming(id1: s1.id, id2: s2.id, anchor1: a1, anchor2: a2)
-        offset = .zero
-
-        let delay = Settings.shared.trackPoint.activationDelay
-        let work = DispatchWorkItem { [weak self] in self?.armTwoFingerReady(id1: s1.id, id2: s2.id) }
+        let work = DispatchWorkItem(block: action)
         armTimer = work
-        if delay <= 0 {
-            work.perform()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        }
+        // Queue even an overdue timer behind already captured frames so an
+        // early lift or a movement in the backlog can still cancel it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime), execute: work)
     }
 
-    private func armTwoFingerReady(id1: Int32, id2: Int32) {
-        guard case .twoFingerArming(let armed1, let armed2, let a1, let a2) = state,
-              armed1 == id1, armed2 == id2 else { return }
-        armTimer = nil
-        state = .twoFingerArmed(id1: id1, id2: id2, anchor1: a1, anchor2: a2)
+    private func markPairReady() {
+        guard case .twoFingerHold(let first, let second, let deadline, false) = state else { return }
+        cancelArmTimer()
+        state = .twoFingerHold(first: first, second: second, deadline: deadline, ready: true)
         playHaptic(.softTick)
-        AppLogger.debug("[TrackPoint] Two-finger armed — awaiting lift of one finger")
+        AppLogger.diagnostic("[TrackPoint] Two-finger armed — awaiting lift of one finger")
     }
 
-    private func arm(_ sample: TrackPointSample) {
-        cancelArmTimer()
-        cancelTapGapTimer()
-        let anchor = CGPoint(x: CGFloat(sample.x), y: CGFloat(sample.y))
-        state = .arming(id: sample.id, anchor: anchor)
-        offset = .zero
-
+    private func arm(_ sample: TrackPointSample, timestamp: TimeInterval, arrival: TimeInterval) {
         let delay = Settings.shared.trackPoint.activationDelay
-        // A motionless finger produces no further frames, so the transition out
-        // of `arming` has to be driven by the clock rather than by input.
-        let work = DispatchWorkItem { [weak self] in self?.engageIfStillArming(id: sample.id) }
-        armTimer = work
-        if delay <= 0 {
-            work.perform()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        secondLanding = Settings.shared.trackPoint.activationMode == .doubleTapHold
+            ? (sample.position, timestamp + min(delay, 0.05)) : nil
+        state = .arming(id: sample.id, anchor: sample.position, deadline: timestamp + delay)
+        lastSample = sample
+        offset = .zero
+        scheduleArm(at: arrival + delay) { [weak self] in
+            guard let self, case .arming(let id, _, _) = self.state,
+                  let last = self.lastSample, last.id == id else { return }
+            self.engage(with: last)
         }
-    }
-
-    private func engageIfStillArming(id: Int32) {
-        guard case .arming(let armedID, _) = state, armedID == id else { return }
-        guard let sample = lastSample, sample.id == id else { return }
-        engage(with: sample)
     }
 
     private func engage(with sample: TrackPointSample) {
         cancelArmTimer()
-        cancelTapGapTimer()
+        GestureEngine.shared.flushDiscreteInput()
+        if case .rejected = state { return } // A queued physical press won.
+        let edges = EdgeControlsController.shared
+        guard !edges.hasCommittedGesture else {
+            state = .rejected(id: sample.id, reason: "edge gesture committed")
+            return
+        }
         let startMode = mode(forContacts: 1)
         let anchor = CGPoint(x: CGFloat(sample.x), y: CGFloat(sample.y))
         lastSample = sample
@@ -470,9 +500,10 @@ final class TrackPointController {
 
         prepareDriver(for: startMode)
         GestureEngine.shared.inputManager?.setTrackPointSuppression(true)
+        if edges.isSuppressingPointer { edges.reset() }
         startDriveTimer()
         playHaptic(.softTick)
-        AppLogger.debug("[TrackPoint] Engaged with finger \(sample.id) at (\(sample.x), \(sample.y))")
+        AppLogger.diagnostic("[TrackPoint] pointer suppression=\(GestureEngine.shared.inputManager?.trackPointSuppressionEnabled == true)")
     }
 
     /// Swaps what the stick drives without ending the session. Re-anchors so the
@@ -485,7 +516,7 @@ final class TrackPointController {
         prepareDriver(for: newMode)
         // The mode is invisible on screen, so it gets its own confirmation.
         playHaptic(.softTick)
-        AppLogger.debug("[TrackPoint] Mode → \(newMode.rawValue)")
+        AppLogger.diagnostic("[TrackPoint] Mode → \(newMode.rawValue)")
     }
 
     private func prepareDriver(for newMode: TrackPointMode) {
@@ -509,7 +540,7 @@ final class TrackPointController {
         stopDriveTimer()
         GestureEngine.shared.inputManager?.setTrackPointSuppression(false)
         if shouldPlay { playHaptic(.softTick) }
-        AppLogger.debug("[TrackPoint] Released")
+        AppLogger.diagnostic("[TrackPoint] Released")
     }
 
     private func cancelArmTimer() {
@@ -517,48 +548,9 @@ final class TrackPointController {
         armTimer = nil
     }
 
-    private func cancelTapGapTimer() {
-        tapGapTimer?.cancel()
-        tapGapTimer = nil
-    }
-
-    /// A lone eligible contact has appeared with no session in progress. In
-    /// `.doubleTapHold` that contact is only ever the *first* half of the
-    /// activation; every other single-finger mode arms the hold straight away.
-    private func beginSingleFingerSession(_ sample: TrackPointSample) {
-        if Settings.shared.trackPoint.activationMode == .doubleTapHold {
-            beginFirstTap(sample)
-        } else {
-            arm(sample)
-        }
-    }
-
-    private func beginFirstTap(_ sample: TrackPointSample) {
-        cancelArmTimer()
-        cancelTapGapTimer()
-        state = .firstTapDown(id: sample.id,
-                              anchor: CGPoint(x: CGFloat(sample.x), y: CGFloat(sample.y)),
-                              landed: ProcessInfo.processInfo.systemUptime)
+    private func beginFirstTap(_ sample: TrackPointSample, timestamp: TimeInterval) {
+        state = .firstTapDown(id: sample.id, anchor: sample.position, landed: timestamp)
         offset = .zero
-    }
-
-    /// The first tap lifted cleanly. Open the window for its partner.
-    private func awaitSecondTap() {
-        cancelArmTimer()
-        cancelTapGapTimer()
-        let now = ProcessInfo.processInfo.systemUptime
-        state = .awaitingSecondTap(liftedAt: now)
-        offset = .zero
-
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            guard case .awaitingSecondTap(let liftedAt) = self.state, liftedAt == now else { return }
-            self.tapGapTimer = nil
-            self.state = .idle
-        }
-        tapGapTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Settings.shared.trackPoint.doubleTapWindow,
-                                     execute: work)
     }
 
     /// Measures the push, and lets the anchor trail a finger that has pushed past
@@ -608,7 +600,7 @@ final class TrackPointController {
 
     /// Push magnitude with the trackpad's aspect ratio taken out, so a given
     /// physical distance reads the same in every direction.
-    private static func correctedMagnitude(_ push: CGPoint) -> CGFloat {
+    fileprivate static func correctedMagnitude(_ push: CGPoint) -> CGFloat {
         let x = Double(push.x)
         let y = Double(push.y) * verticalScale
         return CGFloat((x * x + y * y).squareRoot())
@@ -671,7 +663,10 @@ final class TrackPointController {
             // zone never trips this guard, so holding a deflection keeps the cursor
             // gliding without depending on new frames — only a finger settled on the
             // anchor stops the wake-ups, which is exactly when they were pure waste.
-            stopDriveTimer()
+            // Smoothing may still be catching up to a real, stationary push.
+            // The bridge suppresses identical frames, so parking here would
+            // leave that push stuck until the finger moved a second time.
+            if Double(Self.correctedMagnitude(offset)) <= deadZone { stopDriveTimer() }
             return
         }
 

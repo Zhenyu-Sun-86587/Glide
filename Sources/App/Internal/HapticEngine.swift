@@ -193,6 +193,14 @@ final class HapticEngine {
         play(Settings.shared.hapticPattern(for: event))
     }
 
+    /// Fires a single immediate crisp Force Touch stage-2 detent pulse when macOS
+    /// suppresses native deep-click actuation (e.g., 2-finger secondary-route Force Click).
+    func playForceDetent() {
+        guard Settings.shared.hapticFeedbackEnabled else { return }
+        AppLogger.diagnostic("[Haptic] Synthetic force detent (privateActuator=\(actuator != nil))")
+        pulse(.strong)
+    }
+
     func play(_ pattern: HapticPattern) {
         guard Settings.shared.hapticFeedbackEnabled, pattern != .none else { return }
         guard Thread.isMainThread else {

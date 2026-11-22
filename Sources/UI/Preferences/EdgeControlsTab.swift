@@ -15,6 +15,7 @@ struct EdgeControlsTab: View {
     private var settings: EdgeControlsSettings { store.edgeControls }
 
     var body: some View {
+        let _ = store.language
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 introCard
@@ -30,7 +31,7 @@ struct EdgeControlsTab: View {
 
                     HStack {
                         Spacer()
-                        Button("Reset Edge Controls to Defaults") {
+                        Button(L("Reset Edge Controls to Defaults", "恢复边缘控制默认设置")) {
                             withAnimation { store.resetEdgeControls() }
                         }
                         .buttonStyle(.bordered)
@@ -45,24 +46,25 @@ struct EdgeControlsTab: View {
     // MARK: - Intro Card
 
     private var introCard: some View {
-        TuningSection(title: "Edge Controls", icon: "rectangle.inset.filled") {
-            Toggle("Enable trackpad edge sliding controls", isOn: Binding(
+        TuningSection(title: L("Edge Controls", "边缘控制"), icon: "rectangle.inset.filled") {
+            Toggle(L("Enable trackpad edge sliding controls", "启用触控板边缘滑动控制"), isOn: Binding(
                 get: { settings.enabled },
                 set: { val in store.updateEdgeControls { $0.enabled = val } }
             ))
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
 
-            explainer("Slide a single finger along any outer edge of your trackpad to smoothly adjust volume, display brightness, scroll the window under the cursor, or scrub through open apps.\n\nThe pointer holds still once an edge gesture takes over, and ordinary cursor movement near the rim is left alone until you clearly commit to sliding along it.\n\nVolume and brightness use the native macOS bezel overlays with zero idle CPU overhead.")
+            explainer(L("Slide a single finger along any outer edge of your trackpad to smoothly adjust volume, display brightness, scroll the window under the cursor, or scrub through open apps.\n\nThe pointer holds still once an edge gesture takes over, and ordinary cursor movement near the rim is left alone until you clearly commit to sliding along it.\n\nVolume and brightness use the native macOS bezel overlays with zero idle CPU overhead.",
+                        "单指沿触控板任意外边缘滑动，即可平滑调节音量、屏幕亮度、滚动指针下窗口或切换应用。\n\n边缘控制接管时会冻结光标位置；若只是靠近边缘正常移动光标则不会被误触发。"))
         }
     }
 
     // MARK: - Interactive Trackpad Diagram Card
 
     private var diagramCard: some View {
-        TuningSection(title: "Trackpad Surface", icon: "aspectratio") {
+        TuningSection(title: L("Trackpad Surface", "触控板示意图"), icon: "aspectratio") {
             VStack(spacing: 12) {
-                Text("Click an edge or slide on your trackpad to highlight it:")
+                Text(L("Click an edge or slide on your trackpad to highlight it:", "点击下方边缘或在触控板上滑动以高亮对应边："))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -84,7 +86,7 @@ struct EdgeControlsTab: View {
     // MARK: - Edge Assignments Card
 
     private var edgeAssignmentsCard: some View {
-        TuningSection(title: "Edge Actions", icon: "slider.horizontal.below.rectangle") {
+        TuningSection(title: L("Edge Actions", "各边缘动作"), icon: "slider.horizontal.below.rectangle") {
             VStack(spacing: 0) {
                 edgeRow(for: .top, action: binding(\.topEdge))
                 Divider().padding(.leading, 36)
@@ -109,7 +111,7 @@ struct EdgeControlsTab: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(edge.displayName)
+                    Text(edge.localizedName)
                         .font(.body)
                         .fontWeight(isSelected ? .semibold : .regular)
 
@@ -117,12 +119,14 @@ struct EdgeControlsTab: View {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 7, height: 7)
-                        Text("Active")
+                        Text(L("Active", "触发中"))
                             .font(.caption2)
                             .foregroundColor(.green)
                     }
                 }
-                Text(edge.isHorizontal ? "Slide horizontally (left ⇄ right)" : "Slide vertically (up ⇄ down)")
+                Text(edge.isHorizontal
+                     ? L("Slide horizontally (left ⇄ right)", "水平滑动（左 ⇄ 右）")
+                     : L("Slide vertically (up ⇄ down)", "垂直滑动（上 ⇄ 下）"))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -131,7 +135,7 @@ struct EdgeControlsTab: View {
 
             Picker("", selection: action) {
                 ForEach(EdgeAction.allCases) { item in
-                    Label(item.displayName, systemImage: item.iconName)
+                    Label(item.localizedName, systemImage: item.iconName)
                         .tag(item)
                 }
             }
@@ -150,11 +154,11 @@ struct EdgeControlsTab: View {
     // MARK: - Tuning Card
 
     private var tuningCard: some View {
-        TuningSection(title: "Sensitivity & Margin", icon: "ruler") {
+        TuningSection(title: L("Sensitivity & Margin", "灵敏度与边缘宽度"), icon: "ruler") {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Edge Margin Depth")
+                        Text(L("Edge Margin Depth", "边缘感应宽度"))
                             .font(.body)
                         Spacer()
                         Text("\(String(format: "%.1f", settings.marginMm)) mm")
@@ -173,13 +177,14 @@ struct EdgeControlsTab: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
 
-                explainer("How far inward from each physical edge a swipe can begin. Drifting past it before the gesture takes over hands control straight back to normal cursor motion.\n\nOnce a gesture has taken over it gets 10 mm more room than this, so ordinary finger wander partway through a slide doesn't drop it.")
+                explainer(L("How far inward from each physical edge a swipe can begin. Drifting past it before the gesture takes over hands control straight back to normal cursor motion.\n\nOnce a gesture has taken over it gets 10 mm more room than this, so ordinary finger wander partway through a slide doesn't drop it.",
+                            "从触控板物理外沿向内多少毫米可触发边缘滑动。接管后会额外放宽 10 mm，避免滑动途中轻易断触。"))
 
                 Divider().padding(.horizontal, 12)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Activation Travel")
+                        Text(L("Activation Travel", "激活滑动距离"))
                             .font(.body)
                         Spacer()
                         Text("\(String(format: "%.1f", settings.activationTravelMm)) mm")
@@ -197,7 +202,8 @@ struct EdgeControlsTab: View {
                 }
                 .padding(.horizontal, 12)
 
-                explainer("How far you must slide along an edge before it takes over. This is the main dial for accidental triggers: raise it if edge controls fire while you are just moving the pointer near the rim, lower it if they feel slow to engage.\n\nThe slide also has to run roughly parallel to the edge, so moving diagonally away from it keeps controlling the cursor no matter how far you go.")
+                explainer(L("How far you must slide along an edge before it takes over. Raise it if edge controls fire while you are just moving the pointer near the rim, lower it if they feel slow to engage.",
+                            "沿边缘滑动多远才正式接管。若靠近边缘移动光标容易误触，请调大此值。"))
             }
             .padding(.bottom, 6)
         }
@@ -206,11 +212,11 @@ struct EdgeControlsTab: View {
     // MARK: - Scroll Card
 
     private var scrollCard: some View {
-        TuningSection(title: "Edge Scrolling", icon: "arrow.up.arrow.down") {
+        TuningSection(title: L("Edge Scrolling", "边缘滚动"), icon: "arrow.up.arrow.down") {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Scroll Speed")
+                        Text(L("Scroll Speed", "滚动速度"))
                             .font(.body)
                         Spacer()
                         Text("\(String(format: "%.0f", settings.scrollSpeed)) pt/mm")
@@ -229,29 +235,31 @@ struct EdgeControlsTab: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
 
-                explainer("How much the page moves for each millimetre your finger travels along the edge. Lower is more precise, higher covers a long document in one slide.")
+                explainer(L("How much the page moves for each millimetre your finger travels along the edge. Lower is more precise, higher covers a long document in one slide.",
+                            "手指沿边缘每滑动 1 毫米对应的页面滚动点数。"))
 
                 Divider().padding(.horizontal, 12)
 
-                Toggle("Glide after lifting your finger", isOn: binding(\.scrollMomentum))
+                Toggle(L("Glide after lifting your finger", "松手后惯性滑行"), isOn: binding(\.scrollMomentum))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
 
                 explainer(settings.scrollMomentum
-                          ? "A flick keeps scrolling and coasts to a stop, the way two-finger scrolling does."
-                          : "Scrolling stops the moment you lift, for tighter control over exactly where you land.")
+                          ? L("A flick keeps scrolling and coasts to a stop, the way two-finger scrolling does.", "快速轻扫后保留惯性减速滚动。")
+                          : L("Scrolling stops the moment you lift, for tighter control over exactly where you land.", "抬起手指立即停止，定位更精准。"))
 
                 Divider().padding(.horizontal, 12)
 
-                Toggle("Reverse scroll direction", isOn: binding(\.invertScroll))
+                Toggle(L("Reverse scroll direction", "反转滚动方向"), isOn: binding(\.invertScroll))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
 
                 explainer(settings.invertScroll
-                          ? "Sliding up a side edge, or right along a top or bottom edge, moves up the page — the scrollbar convention."
-                          : "Sliding up a side edge, or right along a top or bottom edge, moves down the page, matching the system's natural scrolling.")
+                          ? L("Sliding up a side edge, or right along a top or bottom edge, moves up the page — the scrollbar convention.", "向上/向右滑动使页面向上滚动（滚动条方向）。")
+                          : L("Sliding up a side edge, or right along a top or bottom edge, moves down the page, matching the system's natural scrolling.", "向上/向右滑动使页面向下滚动（自然滚动方向）。"))
 
-                explainer("Every edge scrolls vertically, including the top and bottom. The pointer holds still while you scroll, so it always lands on the window it started over.")
+                explainer(L("Every edge scrolls vertically, including the top and bottom. The pointer holds still while you scroll, so it always lands on the window it started over.",
+                            "四条边缘均驱动垂直滚动，且滚动期间指针保持静止。"))
                     .padding(.bottom, 2)
             }
             .padding(.bottom, 6)
@@ -316,7 +324,7 @@ private struct InteractiveEdgeDiagram: View {
                     Image(systemName: "hand.point.up.fill")
                         .font(.system(size: 20))
                         .foregroundColor(.secondary.opacity(0.5))
-                    Text("Standard Cursor Area")
+                    Text(L("Standard Cursor Area", "常规光标操作区"))
                         .font(.caption2)
                         .foregroundColor(.secondary.opacity(0.6))
                 }

@@ -8,17 +8,18 @@ struct MenuBarView: View {
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
-        Button("Open Preferences…") {
+        let _ = preferencesStore.language
+        Button(L("Open Preferences…", "打开偏好设置…")) {
             showPreferences()
         }
         .keyboardShortcut(",", modifiers: .command)
 
         Divider()
 
-        Toggle("Enable Gestures", isOn: $engineBridge.isEnabled)
+        Toggle(L("Enable Gestures", "启用手势"), isOn: $engineBridge.isEnabled)
 
         if !preferencesStore.accessibilityGranted {
-            Button("⚠️ Grant Accessibility Access…") {
+            Button(L("⚠️ Grant Accessibility Access…", "⚠️ 授予辅助功能权限…")) {
                 let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
                 NSWorkspace.shared.open(url)
             }
@@ -26,7 +27,8 @@ struct MenuBarView: View {
 
         Divider()
 
-        Text("\(preferencesStore.rules.filter(\.isActive).count) active gestures")
+        let activeCount = preferencesStore.rules.filter { $0.isActive && !$0.isKeyboardBinding }.count
+        Text(L("\(activeCount) active gestures", "\(activeCount) 个生效手势"))
             .foregroundStyle(.secondary)
 
         Divider()
@@ -38,7 +40,7 @@ struct MenuBarView: View {
 
         Divider()
 
-        Button("Quit Glide") {
+        Button(L("Quit Glide", "退出 Glide")) {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
@@ -50,22 +52,22 @@ struct MenuBarView: View {
     private var updateItem: some View {
         switch updater.state {
         case .available(let update):
-            Button("Install Update \(update.tag)…") {
+            Button(L("Install Update \(update.tag)…", "安装更新 \(update.tag)…")) {
                 showPreferences(tab: .general)
                 updater.downloadAndInstall(update)
             }
 
         case .installed:
-            Button("Relaunch to Finish Update") {
+            Button(L("Relaunch to Finish Update", "重启以完成更新")) {
                 updater.relaunch()
             }
 
         case .downloading, .installing:
-            Text("Updating Glide…")
+            Text(L("Updating Glide…", "正在更新 Glide…"))
                 .foregroundStyle(.secondary)
 
         case .idle, .checking, .upToDate, .failed, .manualInstall:
-            Button("Check for Updates…") {
+            Button(L("Check for Updates…", "检查更新…")) {
                 showPreferences(tab: .general)
                 updater.check()
             }

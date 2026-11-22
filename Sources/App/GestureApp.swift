@@ -682,6 +682,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             gen: UInt64 = 1,
             t: TimeInterval,
             start: TimeInterval? = nil,
+            host: TimeInterval? = nil,
+            landingInterval: TimeInterval? = nil,
             rawCount: Int? = nil,
             contacts: [(id: Int32, x: Float, y: Float, size: Float)]
         ) -> ContactFrameSnapshot {
@@ -692,7 +694,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             activeStart = snaps.isEmpty ? nil : sessionStart
             return ContactFrameSnapshot(
                 bridgeGeneration: gen,
-                timestamp: t, sessionStartUptime: sessionStart,
+                timestamp: t,
+                sessionStartUptime: sessionStart,
+                hostUptime: host ?? (start != nil ? sessionStart : t),
+                landingInterval: landingInterval ?? (t - sessionStart),
                 rawActiveCount: rawCount ?? snaps.count,
                 contacts: snaps
             )
@@ -700,7 +705,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let allCorners = Set(TrackpadZone.cornerCases)
         var config = DiscreteGestureConfiguration()
-        config.cornerMargin = EdgeMargin(left: 0.35, right: 0.35, top: 0.35, bottom: 0.35)
         config.holdDuration = 0.50
 
         // 1. Tap normal trigger across all 4 corners + duplicate terminal one-shot
@@ -756,8 +760,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             // 2d. Verified physical press (stage >= 1) cancels Tap
             _ = rec.ingest(frame: frame(t: 4.0, contacts: [(4, 0.10, 0.90, 1.0)]))
-            let cancelled = rec.notePhysicalPress(stage: 1, bridgeGeneration: 1, sessionStartUptime: 4.0)
-            check(cancelled, "Physical press stage 1 must cancel active candidate")
+            let cancelled = rec.notePressure(stage: 1, bridgeGeneration: 1, sessionStartUptime: 4.0, eventUptime: 4.02)
+            check(cancelled.cancelHold, "Physical press stage 1 must cancel active candidate")
             let pressedLift = rec.ingest(frame: frame(t: 4.08, contacts: []))
             check(pressedLift.trigger == nil, "Tap must not fire after physical press")
 
@@ -822,7 +826,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // 3d. A pressure stage of zero supplies no physical press evidence.
             let d4 = rec.ingest(frame: frame(gen: 2, t: 40.0, contacts: [(13, 0.90, 0.10, 1.0)]))
             let s4 = d4.scheduleHold!
-            check(!rec.notePhysicalPress(stage: 0, bridgeGeneration: 2, sessionStartUptime: 40),
+            check(!rec.notePressure(stage: 0, bridgeGeneration: 2, sessionStartUptime: 40, eventUptime: 40.1).cancelHold,
                   "Stage zero must leave Hold armed")
             check(rec.evaluateHoldTimer(sessionID: s4.sessionID, bridgeGeneration: 2, now: 40.5) != nil,
                   "Stationary Hold requires no mouse-button evidence")
@@ -845,8 +849,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 capabilities: DiscreteGestureCapabilities(tapZones: allCorners, holdZones: allCorners),
                 configuration: config
             )
-            // 4a. Exact TrackpadZone.at boundary (strict `<` / `>`): x == 0.35 is NOT inside bottomLeft
-            _ = rec.ingest(frame: frame(t: 1.0, contacts: [(20, 0.35, 0.10, 1.0)]))
+            // 4a. Exact TrackpadZone.at boundary (strict `<` / `>`): x == 0.15 is NOT inside bottomLeft
+            _ = rec.ingest(frame: frame(t: 1.0, contacts: [(20, 0.15, 0.10, 1.0)]))
             check(rec.ingest(frame: frame(t: 1.08, contacts: [])).trigger == nil,
                   "Exact margin boundary x == margin.left must not trigger corner Tap")
             // Center and edge strip must not trigger
@@ -917,7 +921,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(rec.ingest(frame: oldDown) == DiscreteRecognitionResult(), "Queued old down must be ignored after restart")
             check(rec.ingest(frame: frame(t: 1000.1, start: 2, contacts: [])).trigger == nil, "Old lift must not fire")
             check(rec.evaluateHoldTimer(sessionID: old.sessionID, bridgeGeneration: 1, now: 3.6) == nil, "Old timer after new down")
-            check(!rec.notePhysicalPress(stage: 2, bridgeGeneration: 1, sessionStartUptime: 2), "Old pressure after restart")
+            check(!rec.notePressure(stage: 2, bridgeGeneration: 1, sessionStartUptime: 2, eventUptime: 2.1).cancelHold, "Old pressure after restart")
             check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 3.499) == nil, "Hold cannot fire early")
             check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 3.5) != nil,
                   "Stale frames must leave the new Hold intact; use host uptime for its deadline")
@@ -926,13 +930,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let next = rec.ingest(frame: frame(gen: 2, t: 2002, start: 4, contacts: point)).scheduleHold!
             check(rec.evaluateHoldTimer(sessionID: live.sessionID, bridgeGeneration: 2, now: 4.6) == nil,
                   "Stale timer in same generation with reused contact ID")
-            check(!rec.notePhysicalPress(stage: 1, bridgeGeneration: 2, sessionStartUptime: 3), "Stale press with reused ID")
+            check(!rec.notePressure(stage: 1, bridgeGeneration: 2, sessionStartUptime: 3, eventUptime: 3.1).cancelHold, "Stale press with reused ID")
             _ = rec.ingest(frame: frame(gen: 2, t: 2002.10, start: 4, contacts: point))
             check(rec.ingest(frame: frame(gen: 2, t: 2002.05, start: 4, contacts: [])).trigger == nil,
                   "Lift older than last move must not fire Tap")
             check(rec.evaluateHoldTimer(sessionID: next.sessionID, bridgeGeneration: 2, now: 4.6) == nil, "Regressed lift cancels Hold")
-            _ = rec.notePhysicalPress(stage: 1, bridgeGeneration: 2, sessionStartUptime: 5)
-            check(rec.ingest(frame: frame(gen: 2, t: 2003, start: 5, contacts: point)).scheduleHold == nil, "Press before queued down")
+            let queued = DiscreteFrameDelivery(frame(gen: 2, t: 2003, start: 5, contacts: point))
+            queued.observe(.pressure(stage: 1, secondary: false), at: 5.01) { _, _ in check(false, "Input overtook its queued frame") }
+            _ = rec.ingest(frame: queued.frame)
+            queued.didProcessFrame { input, uptime in
+                if case .pressure(let stage, let secondary) = input {
+                    check(rec.notePressure(stage: stage, secondary: secondary, bridgeGeneration: 2, sessionStartUptime: 5,
+                                           eventUptime: uptime).cancelHold, "Queued pressure cancels Hold")
+                }
+            }
             check(rec.ingest(frame: frame(gen: 2, t: 2003.1, start: 5, contacts: [])).trigger == nil, "Pressed session cannot Tap")
             let first = rec.ingest(frame: frame(gen: 2, t: 2004, start: 6, contacts: point), reserveTap: true)
             check(first.scheduleHold != nil, "TrackPoint's first tap permits a stationary Hold")
@@ -954,7 +965,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             TouchTracker.resetGlobalMTState()
             let gen = TouchTracker.currentBridgeGeneration()
             let context = UnsafeMutableRawPointer(bitPattern: UInt(gen))
-            TouchTracker.updateTuningCache(edgeMarginEnabled: true, edgeMargin: config.cornerMargin)
+            TouchTracker.updateTuningCache(edgeMarginEnabled: true, edgeMargin: config.forceClickMargin)
             TouchTracker.updateDiscreteGestureCache(enabled: true, since: 1)
             var point = GLDTouchPoint()
             point.identifier = 17
@@ -963,24 +974,55 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             point.y = 0.05
             let hold = DiscreteHoldSchedule(sessionID: 1, bridgeGeneration: gen, sessionStartUptime: 2,
                                             contactID: point.identifier, deadlineUptime: 2.5)
-            glideMTCallback(&point, 1, 100, 2, context)
+            glideMTCallback(&point, 1, 100, 2, 0, context)
             check(TouchTracker.glideActiveTouches == 0 && TouchTracker.isLiveHold(hold),
                   "A raw corner contact must survive only on the discrete path")
-            check(TouchTracker.discreteSession(at: 1.99) == nil && TouchTracker.discreteSession(at: 2.05)?.start == 2,
+            check(TouchTracker.discreteFrame(at: 1.99) == nil && TouchTracker.discreteFrame(at: 2.05)?.frame.sessionStartUptime == 2,
                   "Pressure must fall inside the current session in host uptime")
-            var second = point
-            second.identifier = 18
-            [point, second].withUnsafeBufferPointer { buffer in
-                glideMTCallback(buffer.baseAddress, 2, 100.1, 2, context)
+            let rec = DiscreteGestureRecognizer(capabilities: .init(holdZones: [.topLeft]))
+            check(!rec.allowsLegacyPress(for: nil) && DiscreteGestureRecognizer().allowsLegacyPress(for: nil),
+                  "Missing history must not turn delayed low-finger pressure into a legacy action")
+            rec.reset(newBridgeGeneration: gen)
+            let landing = TouchTracker.discreteFrame(at: 2)!.frame
+            _ = rec.ingest(frame: landing)
+            check(rec.finishedSessionStart == 2, "An unbound corner must finish the singleton session")
+            TouchTracker.finishDiscreteMotion(for: landing)
+            for index in 1...120 {
+                let dt = Double(index) / 120
+                point.x = Float(dt) * 0.3 + 0.05
+                glideMTCallback(&point, 1, 100 + dt, 2, dt, context)
+                let delivery = TouchTracker.discreteFrame(at: 2 + dt)
+                check(delivery?.isRedundantMotion == true && delivery?.frame.contacts.first?.x == point.x,
+                      "Rejected motion must bypass the main queue and retain the acquisition sample")
             }
+            check(TouchTracker.discreteFrame(at: 3.01, throughLatestSampleOnly: true) == nil,
+                  "A gesture ahead of the raw stream can belong to a new landing")
+            point.identifier += 1
+            glideMTCallback(&point, 1, 101.01, 2, 1.01, context)
+            check(TouchTracker.discreteFrame(at: 3.01)?.isRedundantMotion == false && !TouchTracker.isLiveHold(hold),
+                  "ID replacement must pass the gate and invalidate the old hold")
+            var second = point
+            second.identifier += 1
+            [point, second].withUnsafeBufferPointer { buffer in
+                glideMTCallback(buffer.baseAddress, 2, 101.02, 2, 1.02, context)
+            }
+            check(TouchTracker.discreteFrame(at: 3.02)?.isRedundantMotion == false,
+                  "The next count boundary must reach the recognizer")
+            [point, second].withUnsafeBufferPointer { buffer in
+                glideMTCallback(buffer.baseAddress, 2, 101.03, 2, 1.03, context)
+            }
+            let scrollUptime = 2.0 + 1.03
+            check(TouchTracker.discreteFrame(at: scrollUptime.nextDown)?.isRedundantMotion == false &&
+                  TouchTracker.discreteFrame(at: scrollUptime)?.isRedundantMotion == true,
+                  "Scrolling with a rejected pair must not schedule a discrete motion job")
             check(!TouchTracker.isLiveHold(hold), "A queued second contact must block the old Hold")
             TouchTracker.updateDiscreteGestureCache(enabled: true, since: 3)
-            glideMTCallback(&point, 1, 100.2, 2, context)
-            check(TouchTracker.discreteSession(at: 3.1) == nil, "Rules edited mid-touch must wait for a new session")
-            glideMTCallback(nil, 0, 100.3, 2, context)
-            glideMTCallback(&point, 1, 101, 4, context)
-            check(TouchTracker.discreteSession(at: 4.1)?.start == 4, "New session after editing must be observed")
-            glideMTCallback(nil, 0, 101.1, 4, context)
+            glideMTCallback(&point, 1, 100.2, 2, 0, context)
+            check(TouchTracker.discreteFrame(at: 3.1) == nil, "Rules edited mid-touch must wait for a new session")
+            glideMTCallback(nil, 0, 100.3, 2, 0, context)
+            glideMTCallback(&point, 1, 101, 4, 0, context)
+            check(TouchTracker.discreteFrame(at: 4.1)?.frame.sessionStartUptime == 4, "New session after editing must be observed")
+            glideMTCallback(nil, 0, 101.1, 4, 0, context)
             TouchTracker.updateDiscreteGestureCache(enabled: false, since: 5)
             print("[TEST-DISCRETE] Raw frame bypass, live contact count and rule-edit boundary passed.")
         }
@@ -1106,7 +1148,733 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[TEST-DISCRETE] Legacy config, zone round-trip & disable fallback passed.")
         }
 
-        print("[TEST-DISCRETE] ✅ Stage 1 discrete gesture verification PASSED.")
+        // 6. Stage 2: 1-finger corner Click & Force Click mutual exclusion, dedup, release ordering, timeout & cleanup
+        do {
+            activeStart = nil
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(
+                    tapZones: [.topLeft],
+                    holdZones: [.topLeft],
+                    clickZones: [.topLeft, .bottomRight],
+                    forceClickZones: [.topLeft]
+                ),
+                configuration: config
+            )
+            rec.reset(newBridgeGeneration: 10)
+
+            // 6a. Normal release via pressure stage 0 triggers Click once; subsequent mouseUp & raw lift do not duplicate
+            let down1 = rec.ingest(frame: frame(gen: 10, t: 100.0, contacts: [(1, 0.10, 0.90, 1.0)]))
+            check(down1.scheduleHold != nil, "Corner with Hold+Click+Force arms Hold initially")
+            let press1 = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 100.0, eventUptime: 100.05)
+            check(press1.cancelHold && press1.schedulePressTimeout != nil && press1.trigger == nil,
+                  "Stage 1 cancels Hold, enters Pressed, and schedules press timeout")
+            // Duplicate stage 1 must be idempotent and not reschedule timeout
+            let dupStage1 = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 100.0, eventUptime: 100.08)
+            check(dupStage1.trigger == nil && dupStage1.schedulePressTimeout == nil, "Duplicate stage 1 must be ignored")
+            // Stage 0 release fires Click once
+            let rel1 = rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 100.0, eventUptime: 100.12)
+            check(rel1.trigger == .click(fingers: 1, zone: .topLeft) && rel1.cancelPressTimeout,
+                  "Stage 0 release must fire 1-finger corner Click")
+            // Follow-up mouseUp and raw lift must NOT fire Click or Tap again
+            check(rec.noteMouseUp(bridgeGeneration: 10, sessionStartUptime: 100.0, eventUptime: 100.13).trigger == nil,
+                  "mouseUp after stage 0 release must not double-fire Click")
+            check(rec.ingest(frame: frame(gen: 10, t: 100.15, contacts: [])).trigger == nil,
+                  "Raw lift after Click resolved must not double-fire Click or Tap")
+
+            // 6b. Release order variation: leftMouseUp arrives BEFORE stage 0 and raw lift
+            _ = rec.ingest(frame: frame(gen: 10, t: 101.0, contacts: [(2, 0.10, 0.90, 1.0)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 101.0, eventUptime: 101.04)
+            let upFirst = rec.noteMouseUp(bridgeGeneration: 10, sessionStartUptime: 101.0, eventUptime: 101.10)
+            check(upFirst.trigger == .click(fingers: 1, zone: .topLeft), "mouseUp before stage 0 must fire Click once")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 101.0, eventUptime: 101.11).trigger == nil,
+                  "Subsequent stage 0 must not duplicate Click")
+            check(rec.ingest(frame: frame(gen: 10, t: 101.12, contacts: [])).trigger == nil,
+                  "Subsequent raw lift must not duplicate Click")
+
+            // 6c. Release order variation: raw lift arrives BEFORE stage 0 / leftMouseUp
+            _ = rec.ingest(frame: frame(gen: 10, t: 102.0, contacts: [(3, 0.10, 0.90, 1.0)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 102.0, eventUptime: 102.04)
+            let rawLiftFirst = rec.ingest(frame: frame(gen: 10, t: 102.09, contacts: []))
+            check(rawLiftFirst.trigger == .click(fingers: 1, zone: .topLeft), "Raw lift while Pressed must fire Click once")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 102.0, eventUptime: 102.10).trigger == nil,
+                  "Late stage 0 after raw lift must not duplicate Click")
+            check(rec.noteMouseUp(bridgeGeneration: 10, sessionStartUptime: 102.0, eventUptime: 102.11).trigger == nil,
+                  "Late mouseUp after raw lift must not duplicate Click")
+
+            // 6d. Stage 1 -> Stage 2 fires Force Click ONLY; release does NOT fire Click; duplicate stage 2 deduped
+            _ = rec.ingest(frame: frame(gen: 10, t: 103.0, contacts: [(4, 0.10, 0.90, 1.0)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 103.0, eventUptime: 103.04)
+            let force1 = rec.notePressure(stage: 2, bridgeGeneration: 10, sessionStartUptime: 103.0, eventUptime: 103.10)
+            check(force1.trigger == .forceClick(fingers: 1, zone: .topLeft, cx: 0.10, cy: 0.90) && force1.cancelPressTimeout,
+                  "Stage 2 must fire Force Click and cancel pending Click")
+            check(rec.notePressure(stage: 2, bridgeGeneration: 10, sessionStartUptime: 103.0, eventUptime: 103.12).trigger == nil,
+                  "Duplicate stage 2 must not double-fire Force Click")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 103.0, eventUptime: 103.18).trigger == nil,
+                  "Stage 2->0 release must not also fire Click")
+            check(rec.noteMouseUp(bridgeGeneration: 10, sessionStartUptime: 103.0, eventUptime: 103.19).trigger == nil,
+                  "mouseUp after Force Click must not also fire Click")
+            check(rec.ingest(frame: frame(gen: 10, t: 103.20, contacts: [])).trigger == nil,
+                  "Raw lift after Force Click must not fire Click or Tap")
+
+            // 6e. Direct stage 2 as first trusted pressure event (without observing stage 1 first)
+            _ = rec.ingest(frame: frame(gen: 10, t: 104.0, contacts: [(5, 0.10, 0.90, 1.0)]))
+            let directForce = rec.notePressure(stage: 2, bridgeGeneration: 10, sessionStartUptime: 104.0, eventUptime: 104.05)
+            check(directForce.trigger == .forceClick(fingers: 1, zone: .topLeft, cx: 0.10, cy: 0.90) && directForce.cancelHold,
+                  "First trusted stage 2 without prior stage 1 must fire Force Click")
+            check(rec.ingest(frame: frame(gen: 10, t: 104.12, contacts: [])).trigger == nil,
+                  "Release after direct Force Click must not fire anything else")
+
+            // 6f. Drag movement while Pressed cancels Click and Force Click
+            _ = rec.ingest(frame: frame(gen: 10, t: 105.0, contacts: [(6, 0.10, 0.90, 1.0)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 105.0, eventUptime: 105.03)
+            let dragged = rec.ingest(frame: frame(gen: 10, t: 105.06, contacts: [(6, 0.15, 0.90, 1.0)]))
+            check(dragged.cancelPressTimeout, "Dragging past threshold while Pressed must cancel press timeout")
+            check(rec.notePressure(stage: 2, bridgeGeneration: 10, sessionStartUptime: 105.0, eventUptime: 105.09).trigger == nil,
+                  "Dragged session must not fire Force Click")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 105.0, eventUptime: 105.12).trigger == nil,
+                  "Dragged session must not fire Click on release")
+            _ = rec.ingest(frame: frame(gen: 10, t: 105.15, contacts: []))
+
+            // 6g. Press timeout cancels stale pending Click; old generation pressure rejected
+            _ = rec.ingest(frame: frame(gen: 10, t: 106.0, contacts: [(7, 0.90, 0.10, 1.0)]))
+            let press7 = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 106.0, eventUptime: 106.05)
+            let timeoutSched = press7.schedulePressTimeout!
+            check(!rec.evaluatePressTimeout(sessionID: timeoutSched.sessionID, bridgeGeneration: 10, now: 106.50),
+                  "Press timeout must not fire before clickMaxPressDuration")
+            check(rec.evaluatePressTimeout(sessionID: timeoutSched.sessionID, bridgeGeneration: 10, now: 107.00),
+                  "Press timeout must cancel long held press")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 106.0, eventUptime: 107.10).trigger == nil,
+                  "Timed-out press must not fire Click on release")
+            _ = rec.ingest(frame: frame(gen: 10, t: 107.15, contacts: []))
+
+            // 6h. Reset/stop clears pending press cleanly with no residual state
+            _ = rec.ingest(frame: frame(gen: 10, t: 108.0, contacts: [(8, 0.90, 0.10, 1.0)]))
+            let press8 = rec.notePressure(stage: 1, bridgeGeneration: 10, sessionStartUptime: 108.0, eventUptime: 108.02)
+            let sched8 = press8.schedulePressTimeout!
+            rec.reset(newBridgeGeneration: 11)
+            activeStart = nil
+            check(!rec.evaluatePressTimeout(sessionID: sched8.sessionID, bridgeGeneration: 10, now: 109.5),
+                  "Old generation press timeout must be ignored after reset")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 10, sessionStartUptime: 108.0, eventUptime: 108.10).trigger == nil,
+                  "Old generation stage 0 must be ignored after reset")
+
+            // 6i. Tap to Click synthetic mouseUp without stage 1 never triggers Click
+            _ = rec.ingest(frame: frame(gen: 11, t: 110.0, contacts: [(9, 0.90, 0.10, 1.0)]))
+            check(rec.noteMouseUp(bridgeGeneration: 11, sessionStartUptime: 110.0, eventUptime: 110.05).trigger == nil,
+                  "mouseUp without verified stage 1 pressure must never trigger Click")
+            _ = rec.ingest(frame: frame(gen: 11, t: 110.06, contacts: []))
+
+            // Deep pressure on a Click-only binding cannot produce a normal Click.
+            _ = rec.ingest(frame: frame(gen: 11, t: 111, contacts: [(1, 0.9, 0.1, 1)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 11, sessionStartUptime: 111, eventUptime: 111.02)
+            check(rec.notePressure(stage: 2, bridgeGeneration: 11, sessionStartUptime: 111, eventUptime: 111.03).trigger == nil,
+                  "No Force rule in this corner")
+            check(rec.ingest(frame: frame(gen: 11, t: 111.1, contacts: [])).trigger == nil, "Deep press cannot fall back to Click")
+
+            _ = rec.ingest(frame: frame(gen: 11, t: 112, contacts: [(1, 0.1, 0.9, 1)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 11, sessionStartUptime: 112, eventUptime: 112.1)
+            check(rec.noteMouseUp(bridgeGeneration: 11, sessionStartUptime: 112, eventUptime: 112.05).trigger == nil,
+                  "Release timestamp before press cannot trigger Click")
+            check(rec.notePressure(stage: 2, bridgeGeneration: 11, sessionStartUptime: 112, eventUptime: 113.2).trigger == nil,
+                  "An expired press cannot fire Force even if its timer has not run")
+            _ = rec.ingest(frame: frame(gen: 11, t: 113.3, contacts: []))
+
+            _ = rec.ingest(frame: frame(gen: 11, t: 114, contacts: [(1, 0.1, 0.9, 1)]))
+            _ = rec.notePressure(stage: 1, bridgeGeneration: 11, sessionStartUptime: 114, eventUptime: 114.1)
+            check(rec.cancelInput(bridgeGeneration: 11, sessionStartUptime: 114, eventUptime: 114.12).cancelPressTimeout,
+                  "Observed native drag cancels a pending press before raw movement reaches threshold")
+            check(rec.noteMouseUp(bridgeGeneration: 11, sessionStartUptime: 114, eventUptime: 114.2).trigger == nil,
+                  "Drag release cannot Click")
+            _ = rec.ingest(frame: frame(gen: 11, t: 114.2, contacts: []))
+
+            print("[TEST-DISCRETE] Stage 2 1-finger Click/Force Click mutual exclusion & lifecycle passed.")
+        }
+
+        // 7. Stage 2: 2-finger Force Click session correlation, ordering, rejection & dedup
+        do {
+            activeStart = nil
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any, .topRight]),
+                configuration: config
+            )
+            rec.reset(newBridgeGeneration: 20)
+
+            // 7a. Simultaneous 2 contacts (0 -> 2) + array reorder + direct stage 2 -> fires once with fresh centroid
+            _ = rec.ingest(frame: frame(gen: 20, t: 200.0, start: 200.0, host: 200.0,
+                                        contacts: [(10, 0.45, 0.50, 1.0), (11, 0.55, 0.50, 1.0)]))
+            // Reordered contacts with identical IDs must keep session alive
+            _ = rec.ingest(frame: frame(gen: 20, t: 200.02, start: 200.0, host: 200.02,
+                                        contacts: [(11, 0.56, 0.50, 1.0), (10, 0.46, 0.50, 1.0)]))
+            // Stage 1 does not trigger or cancel 2-finger Force Click
+            check(rec.notePressure(stage: 1, bridgeGeneration: 20, sessionStartUptime: 200.0, eventUptime: 200.03).trigger == nil,
+                  "Stage 1 must not trigger 2-finger Force Click")
+            let twoForce = rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 200.0, eventUptime: 200.06)
+            check(twoForce.trigger == .forceClick(fingers: 2, zone: .any, cx: 0.51, cy: 0.50),
+                  "2-finger stage 2 must fire Force Click with fresh raw centroid")
+            // Duplicate stage 2 deduped
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 200.0, eventUptime: 200.08).trigger == nil,
+                  "Duplicate 2-finger stage 2 must be deduped")
+            _ = rec.ingest(frame: frame(gen: 20, t: 200.12, start: 200.0, host: 200.12, contacts: []))
+
+            // 7b. Staggered 1 -> 2 landing within simultaneity window (0.06s <= 0.15s) in .topRight corner
+            _ = rec.ingest(frame: frame(gen: 20, t: 201.0, start: 201.0, host: 201.0, contacts: [(12, 0.80, 0.85, 1.0)]))
+            _ = rec.ingest(frame: frame(gen: 20, t: 201.06, start: 201.0, host: 201.06,
+                                        contacts: [(12, 0.80, 0.85, 1.0), (13, 0.90, 0.85, 1.0)]))
+            let cornerTwoForce = rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 201.0, eventUptime: 201.10)
+            check(cornerTwoForce.trigger == .forceClick(fingers: 2, zone: .topRight, cx: 0.85, cy: 0.85),
+                  "2-finger Force Click in topRight must match exact zone")
+            _ = rec.ingest(frame: frame(gen: 20, t: 201.15, start: 201.0, host: 201.15, contacts: []))
+
+            // 7c. Late second finger (> 0.15s) must be rejected
+            _ = rec.ingest(frame: frame(gen: 20, t: 202.0, start: 202.0, host: 202.0, contacts: [(14, 0.45, 0.50, 1.0)]))
+            _ = rec.ingest(frame: frame(gen: 20, t: 202.30, start: 202.0, host: 202.30,
+                                        contacts: [(14, 0.45, 0.50, 1.0), (15, 0.55, 0.50, 1.0)]))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 202.0, eventUptime: 202.35).trigger == nil,
+                  "Late second finger must not trigger 2-finger Force Click")
+            _ = rec.ingest(frame: frame(gen: 20, t: 202.40, start: 202.0, host: 202.40, contacts: []))
+
+            // 7d. Finger count change (2 -> 3 -> 2) and ID swap must cancel 2-finger Force Click
+            _ = rec.ingest(frame: frame(gen: 20, t: 203.0, start: 203.0, host: 203.0,
+                                        contacts: [(16, 0.45, 0.50, 1.0), (17, 0.55, 0.50, 1.0)]))
+            _ = rec.ingest(frame: frame(gen: 20, t: 203.03, start: 203.0, host: 203.03,
+                                        contacts: [(16, 0.45, 0.50, 1.0), (17, 0.55, 0.50, 1.0), (18, 0.65, 0.50, 1.0)]))
+            _ = rec.ingest(frame: frame(gen: 20, t: 203.05, start: 203.0, host: 203.05,
+                                        contacts: [(16, 0.45, 0.50, 1.0), (17, 0.55, 0.50, 1.0)]))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 203.0, eventUptime: 203.08).trigger == nil,
+                  "2->3->2 finger count change must cancel 2-finger Force Click")
+            _ = rec.ingest(frame: frame(gen: 20, t: 203.10, start: 203.0, host: 203.10, contacts: []))
+
+            // ID swap on 2 contacts
+            _ = rec.ingest(frame: frame(gen: 20, t: 204.0, start: 204.0, host: 204.0,
+                                        contacts: [(19, 0.45, 0.50, 1.0), (20, 0.55, 0.50, 1.0)]))
+            _ = rec.ingest(frame: frame(gen: 20, t: 204.03, start: 204.0, host: 204.03,
+                                        contacts: [(19, 0.45, 0.50, 1.0), (21, 0.55, 0.50, 1.0)]))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 204.0, eventUptime: 204.06).trigger == nil,
+                  "Contact ID swap must cancel 2-finger Force Click")
+            _ = rec.ingest(frame: frame(gen: 20, t: 204.10, start: 204.0, host: 204.10, contacts: []))
+
+            // 7e. Large contact size WITHOUT stage 2 must NEVER trigger 2-finger Force Click
+            _ = rec.ingest(frame: frame(gen: 20, t: 205.0, start: 205.0, host: 205.0,
+                                        contacts: [(22, 0.45, 0.50, 9.9), (23, 0.55, 0.50, 9.9)]))
+            check(rec.notePressure(stage: 1, bridgeGeneration: 20, sessionStartUptime: 205.0, eventUptime: 205.04).trigger == nil,
+                  "High contact size with only stage 1 must never simulate stage 2")
+            _ = rec.ingest(frame: frame(gen: 20, t: 205.10, start: 205.0, host: 205.10, contacts: []))
+
+            let pair: [(id: Int32, x: Float, y: Float, size: Float)] = [(1, 0.4, 0.5, 1), (2, 0.6, 0.5, 1)]
+            for (index, counts) in [[2, 1, 2], [3, 2], [2, 3, 2]].enumerated() {
+                let start = 210.0 + Double(index)
+                for (step, count) in counts.enumerated() {
+                    let points = Array((pair + [(3, 0.5, 0.5, 1)]).prefix(count))
+                    let time = start + Double(step) * 0.01
+                    _ = rec.ingest(frame: frame(gen: 20, t: time, start: start, host: time, contacts: points))
+                }
+                check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: start, eventUptime: start + 0.05).trigger == nil,
+                      "Rejected contact sequence must not rearm before all-up")
+                _ = rec.ingest(frame: frame(gen: 20, t: start + 0.1, contacts: []))
+            }
+
+            _ = rec.ingest(frame: frame(gen: 20, t: 215.3, start: 215, host: 215.01, landingInterval: 0.3, contacts: pair))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 215, eventUptime: 215.04).trigger == nil,
+                  "A late second finger below the C floor is late on the device clock")
+            _ = rec.ingest(frame: frame(gen: 20, t: 215.4, contacts: []))
+
+            rec.noteUnassociatedPress(at: 216.01)
+            _ = rec.ingest(frame: frame(gen: 20, t: 216.04, start: 216, host: 216.04, contacts: pair))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 216, eventUptime: 216.08).trigger == nil,
+                  "A press already observed on the hidden singleton must not promote to a two-finger Force")
+            _ = rec.ingest(frame: frame(gen: 20, t: 216.1, contacts: []))
+
+            _ = rec.ingest(frame: frame(gen: 20, t: 217.04, start: 217, host: 217.04, contacts: pair))
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 217, eventUptime: 217.01).trigger == nil,
+                  "Delayed pressure that predates the pair cannot Force")
+            _ = rec.ingest(frame: frame(gen: 20, t: 217.1, contacts: []))
+
+            _ = rec.ingest(frame: frame(gen: 20, t: 218, contacts: pair))
+            let pressedPair = rec.notePressure(stage: 1, bridgeGeneration: 20, sessionStartUptime: 218, eventUptime: 218.01)
+            check(pressedPair.schedulePressTimeout != nil, "A pending two-contact press is bounded")
+            check(rec.notePressure(stage: 0, bridgeGeneration: 20, sessionStartUptime: 218, eventUptime: 218.05).cancelPressTimeout,
+                  "Pressure release closes the pair")
+            check(rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 218, eventUptime: 218.06).trigger == nil,
+                  "Release followed by a repeated stage 2 cannot Force")
+            _ = rec.ingest(frame: frame(gen: 20, t: 218.1, contacts: []))
+            // The midpoint crosses a zone boundary by less than the motion limit
+            // while AppKit is delivering stage 2 for the preceding raw sample.
+            let inCorner = frame(gen: 20, t: 219, contacts: [(1, 0.64, 0.8, 1), (2, 0.68, 0.8, 1)])
+            _ = rec.ingest(frame: inCorner)
+            _ = rec.ingest(frame: frame(gen: 20, t: 219.04, contacts: [(1, 0.62, 0.8, 1), (2, 0.66, 0.8, 1)]))
+            let delayed = rec.notePressure(stage: 2, bridgeGeneration: 20, sessionStartUptime: 219,
+                                           eventUptime: 219.02, observedFrame: inCorner)
+            let midpoint = (inCorner.contacts[0].x + inCorner.contacts[1].x) * 0.5
+            check(delayed.trigger == .forceClick(fingers: 2, zone: .topRight, cx: midpoint, cy: 0.8),
+                  "Delayed pressure must use its original midpoint and zone")
+            let third = frame(gen: 20, t: 219.08, start: 219, host: 219.08, contacts: pair + [(3, 0.5, 0.5, 1)])
+            _ = rec.ingest(frame: third)
+            check(!rec.allowsLegacyPress(for: third), "Repeated low-finger Force must not fire a second legacy action")
+            _ = rec.ingest(frame: frame(gen: 20, t: 219.1, contacts: []))
+            print("[TEST-DISCRETE] Stage 2 2-finger Force Click correlation & negative cases passed.")
+        }
+
+        // 8. Stage 2 rules, zone round-trip & bridge contact floor (1 vs 2 vs nil)
+        do {
+            let click1TL = GestureRule(fingers: 1, direction: .click, zone: .topLeft, action: .missionControl)
+            let force1TL = GestureRule(fingers: 1, direction: .forceClick, zone: .topLeft, action: .showDesktop)
+            let force2Any = GestureRule(fingers: 2, direction: .forceClick, zone: .any, action: .spotlight)
+            let force2BR = GestureRule(fingers: 2, direction: .forceClick, zone: .bottomRight, action: .lockScreen)
+            let badClick1NoZone = GestureRule(fingers: 1, direction: .click, zone: .any, action: .missionControl)
+            let badClick2 = GestureRule(fingers: 2, direction: .click, zone: .any, action: .missionControl)
+
+            check(click1TL.isActive && force1TL.isActive && force2Any.isActive && force2BR.isActive,
+                  "Valid Stage 2 rules must be active")
+            check(!badClick1NoZone.isActive, "1-finger Click without corner zone must stay inactive")
+            check(!badClick2.isActive, "Unsupported 2-finger Click must stay inactive")
+            check(click1TL.matchSignature != force1TL.matchSignature, "1-finger Click and Force Click must not shadow each other")
+            check(force2Any.matchSignature != force2BR.matchSignature, "2-finger Force Click .any and corner must have distinct signatures")
+
+            // Minimum contact floor: 2-finger Force Click alone requests 2; adding 1-finger rule requests 1
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [force2Any]) == 2,
+                  "2-finger Force Click alone must request minimum contact count 2")
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [force2Any, click1TL]) == 1,
+                  "Adding 1-finger Click must request minimum contact count 1")
+
+            var cfg = GlideConfig()
+            cfg.gestures = GlideConfig.gestures(from: [click1TL, force1TL, force2Any, force2BR])
+            let yaml = GlideConfigSerializer.serialize(cfg)
+            guard let reparsed = GlideConfigParser.parse(yaml: yaml) else {
+                check(false, "Stage 2 YAML failed to re-parse")
+                return
+            }
+            let rt = reparsed.toRules().map(Settings.normalizedRule)
+            check(rt.count == 4, "Stage 2 YAML round-trip must preserve all 4 rules")
+            check(rt.contains { $0.fingers == 1 && $0.direction == .click && $0.zone == .topLeft },
+                  "Stage 2 YAML round-trip must preserve 1-finger Click corner zone")
+            check(rt.contains { $0.fingers == 1 && $0.direction == .forceClick && $0.zone == .topLeft },
+                  "Stage 2 YAML round-trip must preserve 1-finger Force Click corner zone")
+            check(rt.contains { $0.fingers == 2 && $0.direction == .forceClick && $0.zone == .any },
+                  "Stage 2 YAML round-trip must preserve 2-finger Force Click .any zone")
+            check(rt.contains { $0.fingers == 2 && $0.direction == .forceClick && $0.zone == .bottomRight },
+                  "Stage 2 YAML round-trip must preserve 2-finger Force Click corner zone")
+
+            for zone in [nil, "botom_right"] as [String?] {
+                var imported = cfg
+                imported.gestures = GlideConfig.gestures(from: [force2BR])
+                imported.gestures[0].zone = zone
+                check(imported.toRules().first?.isActive == false, "Missing or mistyped scope must not enable a whole-pad action")
+            }
+            print("[TEST-DISCRETE] Stage 2 rules, YAML round-trip & 2-finger contact floor passed.")
+        }
+
+        do {
+            let legacy = GlideConfigParser.parse(yaml: """
+            touchpad:
+              tuning:
+                force_click_corner_margin: 0.28
+            """)!
+            let tuning = legacy.toTuning()
+            check(tuning.singleFingerCornerWidth == 0.15 && tuning.singleFingerCornerHeight == 0.15 && tuning.forceClickMargin.left == 0.28,
+                  "Legacy force margin only applies to multi-finger gestures")
+            let legacyScalarReach = GlideConfigParser.parse(yaml: """
+            touchpad:
+              tuning:
+                single_finger_corner_reach: 0.18
+            """)!.toTuning()
+            check(abs(legacyScalarReach.singleFingerCornerWidth - 0.18) < 0.001
+                  && abs(legacyScalarReach.singleFingerCornerHeight - 0.18) < 0.001,
+                  "Legacy single_finger_corner_reach scalar must populate both width and height")
+            var customized = legacy
+            customized.tuning.singleFingerCornerWidth = 0.22
+            customized.tuning.singleFingerCornerHeight = 0.09
+            customized.tuning.forceClickMarginRight = 0.41
+            customized.tuning.forceClickMarginTop = 0.35
+            customized.preferences.language = AppLanguage.chineseSimplified.rawValue
+            check(customized.toTuning().forceClickMargin.top == 0.35, "An explicit 35% side overrides the legacy scalar")
+            let legacyExport = GlideConfigSerializer.serialize(customized)
+            let reparsedCustom = GlideConfigParser.parse(yaml: legacyExport)!
+            check(reparsedCustom.toTuning() == customized.toTuning(),
+                  "Serializing an old config directly must retain every force-click margin and corner proportion")
+            check(AppLanguage(yamlValue: reparsedCustom.preferences.language) == .chineseSimplified,
+                  "Language preference must survive YAML serialization round-trip")
+            Settings.shared.apply(customized)
+            check(Settings.shared.language == .chineseSimplified && L("Gestures", "手势") == "手势" && GestureDirection.tapHold.localizedName == "轻触长按",
+                  "Chinese localization must reflect Settings.shared.language immediately")
+            // Apply in memory. The preference setter would schedule a debounced
+            // save of the test fixtures to the user's config during later replays.
+            customized.preferences.language = AppLanguage.english.rawValue
+            Settings.shared.apply(customized)
+            check(L("Gestures", "手势") == "Gestures" && GestureDirection.tapHold.localizedName == "Tap & Hold",
+                  "English localization must reflect Settings.shared.language immediately")
+            let exported = GlideConfigSerializer.serialize(GlideConfig.fromSettings())
+            let restored = GlideConfigParser.parse(yaml: exported)!.toTuning()
+            check(restored == Settings.normalizedTuning(customized.toTuning()), "Independent corner settings must survive YAML export and import")
+            customized.tuning.singleFingerCornerWidth = 1
+            customized.tuning.singleFingerCornerHeight = 0.01
+            let clampedCorner = Settings.normalizedTuning(customized.toTuning())
+            check(clampedCorner.singleFingerCornerWidth == 0.30 && clampedCorner.singleFingerCornerHeight == 0.05,
+                  "Out-of-range corner width/height must clamp to 0.05...0.30")
+            check(GestureDirection.supportedDirections(forFingers: 1).first == .tapHold, "Prefer Hold in new one-finger rules")
+
+            let rec = DiscreteGestureRecognizer(capabilities: DiscreteGestureCapabilities(tapZones: [], holdZones: allCorners),
+                                                configuration: config)
+            let outer = rec.ingest(frame: frame(t: 400, contacts: [(1, 0.24, 0.10, 1)]))
+            check(outer.scheduleHold == nil, "Legacy multi-finger zone must not arm single-finger Hold")
+            _ = rec.ingest(frame: frame(t: 400.1, contacts: []))
+            rec.configuration.singleFingerCornerMargin = EdgeMargin(left: 0.26, right: 0.26, top: 0.12, bottom: 0.12)
+            check(rec.ingest(frame: frame(t: 401, contacts: [(1, 0.24, 0.10, 1)])).scheduleHold != nil,
+                  "Wide-short corner rectangle must accept x=0.24, y=0.10")
+            _ = rec.ingest(frame: frame(t: 401.1, contacts: []))
+            check(rec.ingest(frame: frame(t: 402, contacts: [(1, 0.24, 0.14, 1)])).scheduleHold == nil,
+                  "Wide-short corner rectangle must reject y=0.14 above corner height 0.12")
+            _ = rec.ingest(frame: frame(t: 402.1, contacts: []))
+
+            // Repeated stage 1 must not move ordering watermark past delayed stage 2 or release.
+            let pressRec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(clickZones: [.topLeft], forceClickZones: [.topLeft]),
+                configuration: config
+            )
+            _ = pressRec.ingest(frame: frame(t: 410.0, contacts: [(1, 0.10, 0.90, 1)]))
+            let st1 = pressRec.notePressure(stage: 1, bridgeGeneration: 1, sessionStartUptime: 410.0, eventUptime: 410.02)
+            check(st1.claimsPhysicalPress && st1.schedulePressTimeout != nil, "Stage 1 must claim physical press")
+            _ = pressRec.notePressure(stage: 1, bridgeGeneration: 1, sessionStartUptime: 410.0, eventUptime: 410.08)
+            let delayedSt2 = pressRec.notePressure(stage: 2, bridgeGeneration: 1, sessionStartUptime: 410.0, eventUptime: 410.06)
+            check(delayedSt2.trigger == .forceClick(fingers: 1, zone: .topLeft, cx: 0.10, cy: 0.90),
+                  "Repeated stage 1 must not block an earlier-timestamped stage 2")
+            _ = pressRec.ingest(frame: frame(t: 410.2, contacts: []))
+            print("[TEST-DISCRETE] Independent corner proportions, localization, press dedup and YAML migration passed.")
+        }
+
+        // 9. EventClock normalization, repeat presses without lifting, super-corner settle & 2F secondary Force Anywhere
+        do {
+            // 9a. EventClock Apple Silicon (125/3) vs Intel (1/1) timestamp recovery
+            let machRaw: UInt64 = 2_233_621_570_002
+            let nsRaw: UInt64 = 93_067_565_618_041
+            let receipt: TimeInterval = 93_067.570
+            let decodedMach = EventClock.uptime(raw: machRaw, received: receipt, numer: 125, denom: 3)
+            let decodedNS = EventClock.uptime(raw: nsRaw, received: receipt, numer: 125, denom: 3)
+            check(decodedMach != nil && abs(decodedMach! - 93_067.565416750) < 0.000001,
+                  "EventClock must convert 24 MHz Apple Silicon Mach ticks to host uptime seconds")
+            check(decodedNS != nil && abs(decodedNS! - 93_067.565618041) < 0.000001,
+                  "EventClock must preserve nanosecond gesture/pressure timestamps verbatim")
+            check(EventClock.uptime(raw: nsRaw, received: receipt, numer: 1, denom: 1) != nil,
+                  "EventClock must accept nanosecond timestamps on 1:1 timebase")
+            check(EventClock.uptime(raw: 0, received: receipt, numer: 125, denom: 3) == nil,
+                  "EventClock must reject zero timestamps")
+            check(EventClock.uptime(raw: 93_065_000_000_000, received: receipt, numer: 125, denom: 3) == nil,
+                  "EventClock must reject stale timestamps beyond maxAge")
+            check(EventClock.uptime(raw: 93_067_600_000_000, received: receipt, numer: 125, denom: 3) == nil,
+                  "EventClock must reject future timestamps beyond 2ms tolerance")
+
+            // 9b. Repeated 1-finger corner Click without lifting finger + cycle timeout isolation + no Tap/Hold on lift
+            activeStart = nil
+            var repeatCfg = config
+            repeatCfg.singleFingerCornerMargin = EdgeMargin(left: 0.05, right: 0.05, top: 0.12, bottom: 0.12)
+            repeatCfg.verticalScale = 0.625
+            let clickRec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(
+                    tapZones: [.bottomRight],
+                    holdZones: [.bottomRight],
+                    clickZones: [.bottomRight],
+                    forceClickZones: [.bottomRight]
+                ),
+                configuration: repeatCfg
+            )
+            clickRec.reset(newBridgeGeneration: 30)
+            _ = clickRec.ingest(frame: frame(gen: 30, t: 500.0, contacts: [(1, 0.97, 0.05, 1.0)]))
+            // Vertical fingertip roll inside small corner (dy=0.04 => scaled 0.025 <= 0.05 pre-press budget)
+            _ = clickRec.ingest(frame: frame(gen: 30, t: 500.05, contacts: [(1, 0.97, 0.09, 1.0)]))
+            let c1Down = clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.10)
+            check(c1Down.pressOnset && c1Down.schedulePressTimeout != nil, "In-corner vertical roll must stay eligible for stage 1")
+            let c1Timeout = c1Down.schedulePressTimeout!
+            let c1Up = clickRec.notePressure(stage: 0, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.18)
+            check(c1Up.trigger == .click(fingers: 1, zone: .bottomRight), "First press release must fire Click")
+            check(clickRec.finishedSessionStart == nil, "Re-armed press session must not be marked finished")
+            // Isolated late stage 2 immediately after release without fresh stage 1 must stay inert
+            check(clickRec.notePressure(stage: 2, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.19).trigger == nil,
+                  "Isolated late stage 2 right after release must stay inert")
+            // Second click without lifting finger
+            let c2Down = clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.30)
+            check(c2Down.pressOnset && c2Down.schedulePressTimeout != nil, "Second click without lifting must arm")
+            check(c2Down.schedulePressTimeout!.cycleID != c1Timeout.cycleID, "Each press cycle must get a distinct cycleID")
+            check(!clickRec.evaluatePressTimeout(sessionID: c1Timeout.sessionID, cycleID: c1Timeout.cycleID, bridgeGeneration: 30, now: 501.2),
+                  "Stale cycle-1 timeout must never cancel cycle-2 press")
+            let c2Up = clickRec.notePressure(stage: 0, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.38)
+            check(c2Up.trigger == .click(fingers: 1, zone: .bottomRight), "Second press without lifting must fire Click")
+            // Third press escalates to Force Click with 2->1->2 bounce and release -> no Click, then 4th Force Click!
+            _ = clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.50)
+            let f1 = clickRec.notePressure(stage: 2, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.58)
+            check(f1.trigger == .forceClick(fingers: 1, zone: .bottomRight, cx: 0.97, cy: 0.09) && f1.forceSource == .nativeStage2,
+                  "Third press escalating to stage 2 must fire Force Click")
+            // Hardware bounce 2 -> 1 -> 2 must NOT re-fire Force Click
+            check(clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.61).trigger == nil,
+                  "Deep press descent to stage 1 must stay inert")
+            check(clickRec.notePressure(stage: 2, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.63).trigger == nil,
+                  "Deep press bounce 2->1->2 must never double-fire Force Click")
+            check(clickRec.notePressure(stage: 0, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.68).trigger == nil,
+                  "Deep press release to stage 0 must never fire Click")
+            // Fresh 1 -> 2 cycle without lifting fires a second Force Click
+            _ = clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.80)
+            let f2 = clickRec.notePressure(stage: 2, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.88)
+            check(f2.trigger == .forceClick(fingers: 1, zone: .bottomRight, cx: 0.97, cy: 0.09),
+                  "Repeat Force Click without lifting finger must trigger cleanly after stage 0")
+            _ = clickRec.notePressure(stage: 0, bridgeGeneration: 30, sessionStartUptime: 500.0, eventUptime: 500.95)
+            // Final lift must never fire Tap or Hold after physical press
+            check(clickRec.evaluateHoldTimer(sessionID: c1Timeout.sessionID, bridgeGeneration: 30, now: 501.0) == nil,
+                  "Hold must stay permanently disabled after any physical press")
+            check(clickRec.ingest(frame: frame(gen: 30, t: 501.0, contacts: [])).trigger == nil,
+                  "Final lift after press cycles must never fire Tap or Click")
+
+            // 9c. Actual drag after stage 1 still cancels Click
+            _ = clickRec.ingest(frame: frame(gen: 30, t: 505.0, contacts: [(2, 0.97, 0.06, 1.0)]))
+            _ = clickRec.notePressure(stage: 1, bridgeGeneration: 30, sessionStartUptime: 505.0, eventUptime: 505.03)
+            let activeDrag = clickRec.ingest(frame: frame(gen: 30, t: 505.06, contacts: [(2, 0.935, 0.06, 1.0)]))
+            check(activeDrag.cancelPressTimeout, "Horizontal drag > 0.03 during active press must cancel press")
+            check(clickRec.notePressure(stage: 0, bridgeGeneration: 30, sessionStartUptime: 505.0, eventUptime: 505.10).trigger == nil,
+                  "Cancelled drag press must not fire Click on release")
+            _ = clickRec.ingest(frame: frame(gen: 30, t: 505.12, contacts: []))
+
+            // 9d. 2-finger Force Click Anywhere via calibrated secondary-route hardware force (+ repeat without lifting)
+            func forceFrame(gen: UInt64, t: TimeInterval, start: TimeInterval, supportsForce: Bool = true,
+                            p0: Float, p1: Float, x0: Float = 0.45, y0: Float = 0.50, x1: Float = 0.55, y1: Float = 0.50) -> ContactFrameSnapshot {
+                ContactFrameSnapshot(
+                    bridgeGeneration: gen,
+                    timestamp: t,
+                    sessionStartUptime: start,
+                    hostUptime: t,
+                    landingInterval: t - start,
+                    rawActiveCount: 2,
+                    contacts: [
+                        ContactSnapshot(id: 50, state: 4, x: x0, y: y0, vx: 0, vy: 0, size: 1.0, pressure: p0),
+                        ContactSnapshot(id: 51, state: 4, x: x1, y: y1, vx: 0, vy: 0, size: 1.0, pressure: p1),
+                    ],
+                    deviceSupportsForce: supportsForce
+                )
+            }
+
+            let pairRec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any]),
+                configuration: repeatCfg
+            )
+            pairRec.reset(newBridgeGeneration: 40)
+
+            // Normal firm right-click (sum 180 -> 360) must NEVER trigger Force Click
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.00, start: 600.00, p0: 80, p1: 90))
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.02)
+            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.021)
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 600.04, start: 600.00, p0: 170, p1: 190)).trigger == nil,
+                  "Normal firm 2-finger right-click below force threshold must not trigger Force Click")
+            _ = pairRec.notePressure(stage: 0, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.08)
+
+            // Intentional 2-finger secondary deep squeeze in center (sum 190 -> 620 -> 880) fires once with .hardwareForceThreshold
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.15)
+            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.151)
+            // First above-threshold sample arms stability counter (needs 2 samples)
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 600.18, start: 600.00, p0: 300, p1: 320)).trigger == nil,
+                  "Single-frame force spike must wait for stability sample")
+            let secForce1 = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.19, start: 600.00, p0: 420, p1: 460))
+            check(secForce1.trigger == .forceClick(fingers: 2, zone: .any, cx: 0.50, cy: 0.50)
+                  && secForce1.forceSource == .hardwareForceThreshold,
+                  "Sustained 2-finger secondary force crossing must trigger Anywhere Force Click")
+            // Higher peak & bounce must NOT double-fire before stage 0
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 600.22, start: 600.00, p0: 650, p1: 660)).trigger == nil,
+                  "Peak after secondary crossing must not double-fire")
+            check(pairRec.notePressure(stage: 2, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.24).trigger == nil,
+                  "Late native stage 2 in same cycle must be deduped after secondary force crossing")
+            // Stage 0 re-arms without lifting fingers -> second deep squeeze fires a 2nd time!
+            _ = pairRec.notePressure(stage: 0, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.30)
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.31, start: 600.00, p0: 40, p1: 40))
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.40)
+            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.401)
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.43, start: 600.00, p0: 340, p1: 360))
+            let secForce2 = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.44, start: 600.00, p0: 450, p1: 470))
+            check(secForce2.trigger == .forceClick(fingers: 2, zone: .any, cx: 0.50, cy: 0.50)
+                  && secForce2.forceSource == .hardwareForceThreshold,
+                  "Repeat 2-finger secondary Force Click without lifting must fire cleanly")
+            _ = pairRec.ingest(frame: frame(gen: 40, t: 600.50, start: 600.00, host: 600.50, contacts: []))
+
+            // Heavy resting fingers (420) clicking softly to 560 must not false-trigger; squeezing to 700+ must trigger
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 602.00, start: 602.00, p0: 210, p1: 210))
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 602.00, eventUptime: 602.02)
+            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 602.00, eventUptime: 602.021)
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 602.04, start: 602.00, p0: 280, p1: 280)).trigger == nil,
+                  "Light delta (+140) above heavy resting baseline must not trigger")
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 602.05, start: 602.00, p0: 280, p1: 280)).trigger == nil,
+                  "Repeated light delta above heavy resting baseline must not trigger")
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 602.07, start: 602.00, p0: 350, p1: 350))
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 602.08, start: 602.00, p0: 390, p1: 390)).trigger != nil,
+                  "True squeeze (+280/+360) above heavy resting baseline must trigger")
+            _ = pairRec.ingest(frame: frame(gen: 40, t: 602.12, start: 602.00, host: 602.12, contacts: []))
+
+            // Tap-to-Click secondaryDown WITHOUT stage 1 OR unsupported force device must NEVER trigger
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 604.00, start: 604.00, p0: 100, p1: 100))
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 604.00, eventUptime: 604.02)
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 604.04, start: 604.00, p0: 500, p1: 500)).trigger == nil,
+                  "secondaryDown without stage 1 (e.g. Tap-to-Click) must never trigger Force Click")
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 604.05, start: 604.00, p0: 550, p1: 550)).trigger == nil,
+                  "Repeated high force without stage 1 must never trigger Force Click")
+            _ = pairRec.ingest(frame: frame(gen: 40, t: 604.08, start: 604.00, host: 604.08, contacts: []))
+
+            _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 606.00, start: 606.00, supportsForce: false, p0: 100, p1: 100))
+            _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 606.00, eventUptime: 606.02)
+            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 606.00, eventUptime: 606.021)
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 606.04, start: 606.00, supportsForce: false, p0: 600, p1: 600)).trigger == nil,
+                  "Device without Force Touch support must never fire secondary hardware force route")
+            check(pairRec.ingest(frame: forceFrame(gen: 40, t: 606.05, start: 606.00, supportsForce: false, p0: 650, p1: 650)).trigger == nil,
+                  "Device without Force Touch support must stay native-stage-only")
+            _ = pairRec.ingest(frame: frame(gen: 40, t: 606.08, start: 606.00, host: 606.08, contacts: []))
+
+            print("[TEST-DISCRETE] EventClock, repeat presses without lifting, super-corner settle & 2F secondary Force Anywhere passed.")
+        }
+
+        verifyTrackPointFrames(check)
+        print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 discrete gesture verification PASSED.")
+    }
+
+    @MainActor
+    private static func verifyTrackPointFrames(_ check: (Bool, String) -> Void) {
+        // Offline raw input only. The engine is stopped and no platform event
+        // taps, haptics, actions or persistent settings are needed.
+        var config = GlideConfig()
+        config.gestures = []
+        config.edgeControls.enabled = false
+        config.surfaceFeel.enabled = false
+        config.trackPoint.hapticFeedback = false
+        config.trackPoint.activationDelay = 0.5
+        Settings.shared.apply(config)
+        TouchTracker.resetGlobalMTState()
+        let controller = TrackPointController.shared
+        let context = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
+        let a = GLDTouchPoint(identifier: 5, state: 4, x: 0.05, y: 0.08, vx: 0, vy: 0, size: 1)
+        let b = GLDTouchPoint(identifier: 8, state: 4, x: 0.65, y: 0.70, vx: 0, vy: 0, size: 1)
+        var c = b
+        c.identifier = 9
+
+        var sessionStart: TimeInterval?
+        func send(_ timestamp: TimeInterval, _ contacts: [GLDTouchPoint]) {
+            let start = sessionStart ?? ProcessInfo.processInfo.systemUptime
+            contacts.withUnsafeBufferPointer { buffer in
+                glideMTCallback(buffer.baseAddress, Int32(buffer.count), timestamp, start, 0, context)
+            }
+            sessionStart = contacts.isEmpty ? nil : start
+        }
+        func drain() {
+            var delivered = false
+            DispatchQueue.main.async { delivered = true }
+            let limit = Date(timeIntervalSinceNow: 1)
+            while !delivered && Date() < limit {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
+            }
+            check(delivered, "Raw input must reach the main queue")
+        }
+
+        func replay(_ frames: (TimeInterval, [GLDTouchPoint])...) {
+            for (timestamp, contacts) in frames { send(timestamp, contacts) }
+            drain()
+        }
+
+        // All these frames can be waiting on main at once. ID reuse across
+        // the lift is legal, and the short gap is measured on the device.
+        replay((1, [a]), (1.1, []), (1.2, [a]), (1.71, [a]))
+        check(controller.isEngaged, "Double tap followed by a held contact must engage, including inside the palm margin")
+        replay((1.8, []))
+        check(!controller.isEngaged, "All-up must release the pointer")
+        replay((2, [a]), (2.4, []), (2.5, [b]), (3.1, [b]))
+        check(!controller.isEngaged, "A long first tap must fail even when all frames are dequeued together")
+        replay((3.2, []), (4, [a]), (4.1, []), (4.6, [b]), (5.2, [b]))
+        check(!controller.isEngaged, "Late second tap must start a new sequence")
+        replay((5.3, []), (5.4, [a]), (5.45, []), (5.5, [a]), (5.55, [b]), (5.9, [b]))
+        check(!controller.isClaimingSession, "A moving or replaced second contact must cancel the hold")
+        replay((5.95, []), (6, [a]), (6.1, []), (6.2, [b]))
+        check(controller.reservesHold, "A timely second tap must own the hold")
+        send(6.3, [b]) // Already in flight under the old mode.
+        config.trackPoint.activationMode = "two_finger_hold"
+        Settings.shared.apply(config)
+        replay((6.4, [a, b]))
+        check(!controller.isClaimingSession, "Changing mode must discard queued frames and the previous physical session")
+        replay((6.5, []))
+
+        replay((7, [a]), (7.01, [a, b]), (7.2, [b, a]), (7.52, [a, b]), (7.54, [b, a]), (7.6, [b]))
+        check(controller.isEngaged && TouchTracker.trackPointAnchoredID == b.identifier,
+              "Reordered original pair must engage the surviving finger")
+        replay((7.7, []), (8, [a, b]), (8.6, [c]))
+        check(!controller.isEngaged, "An unrelated survivor must never drive the pointer")
+        replay((8.7, []), (9, [a, b]), (9.1, [a, b, c]), (9.2, []), (10, [a, b]), (10.6, [a]))
+        check(controller.isEngaged, "A direct 2→3→0 cancellation must allow the very next pair, even if its timer is queued")
+        replay((10.7, []), (11, [a, b]), (11.1, [b]))
+        check(!controller.isEngaged, "An early lift must cancel")
+        replay((11.2, []), (12, [a, b]), (12.6, [a, c]), (12.7, [a]))
+        check(!controller.isEngaged, "Replacing an armed pair member must cancel")
+        replay((12.8, []))
+
+        // Run the readiness timer before delivering a lift acquired too early.
+        let lateArrival = ProcessInfo.processInfo.systemUptime
+        controller.ingest(first: TrackPointSample(a), second: TrackPointSample(b), contacts: 2,
+                          timestamp: 12.8, arrival: lateArrival - 1, sessionStart: lateArrival)
+        drain()
+        controller.ingest(first: TrackPointSample(b), second: nil, contacts: 1,
+                          timestamp: 12.81, arrival: lateArrival, sessionStart: lateArrival)
+        check(!controller.isEngaged, "A delayed pre-deadline lift must not engage an already armed pair")
+        controller.ingest(first: nil, second: nil, contacts: 0, timestamp: 12.82,
+                          arrival: lateArrival, sessionStart: lateArrival)
+
+        // Peeling finger rolls slightly while lifting after arming; stationary survivor must still engage.
+        var peelingA = a
+        peelingA.x += 0.04
+        replay((12.81, [a, b]), (13.33, [a, b]), (13.36, [peelingA, b]), (13.40, [b]))
+        check(controller.isEngaged && TouchTracker.trackPointAnchoredID == b.identifier,
+              "One finger peeling away after arming must engage its stationary partner")
+        replay((13.45, []))
+
+        // Double-tap & hold with brief fingertip roll during second-tap landing settle must still engage.
+        config.trackPoint.activationMode = "double_tap_hold"
+        config.trackPoint.activationDelay = 0.2
+        Settings.shared.apply(config)
+        var settledA = a
+        settledA.y += 0.022 // 0.022 * 0.625 = 0.01375 <= 2 * 0.012 settle radius
+        replay((13.50, [a]), (13.58, []), (13.68, [a]), (13.71, [settledA]), (13.90, [settledA]))
+        check(controller.isEngaged, "Slight fingertip roll on second-tap landing must settle and engage")
+        replay((13.95, []))
+        config.trackPoint.activationMode = "two_finger_hold"
+        config.trackPoint.activationDelay = 0.5
+        Settings.shared.apply(config)
+
+        var edgeFinger = a
+        edgeFinger.x = 0.02
+        edgeFinger.y = 0.5
+        config.edgeControls.enabled = true
+        Settings.shared.apply(config)
+        replay((12.9, [edgeFinger, b]), (13.41, [edgeFinger]))
+        check(controller.isEngaged && EdgeControlsController.shared.activeEdge == nil,
+              "The surviving pointer finger must not also open an edge control")
+        replay((13.5, []))
+
+        var center = edgeFinger
+        center.x = 0.5
+        replay((13.6, [center]))
+        replay((13.65, [edgeFinger]))
+        check(EdgeControlsController.shared.activeEdge == nil, "A rejected center contact cannot enter the edge by sliding")
+        replay((13.7, []), (13.8, [edgeFinger]))
+        check(EdgeControlsController.shared.activeEdge == .left, "A new landing at the edge can reuse the rejected ID")
+        replay((13.9, []))
+
+        // A completely stationary device need not publish another frame.
+        config.edgeControls.enabled = false
+        config.trackPoint.activationMode = "double_tap_hold"
+        config.trackPoint.activationDelay = 0.02
+        Settings.shared.apply(config)
+        replay((14, [a]), (14.08, []), (14.2, [b]))
+        let timeout = Date(timeIntervalSinceNow: 1)
+        while !controller.isEngaged && Date() < timeout {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
+        check(controller.isEngaged, "The stationary second tap must engage from its timer")
+        replay((14.5, []))
+        check(!controller.isEngaged, "A timer-driven hold must release on the terminal frame")
+        replay((15, [a]), (15.08, []), (15.2, [a]))
+        controller.engineWillStop()
+        TouchTracker.resetGlobalMTState()
+        send(15.8, [a]) // Queued callback from the old generation.
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(!controller.isClaimingSession && !controller.reservesFirstTap,
+              "Stop must retire timers and stale raw callbacks")
+        print("[TEST-DISCRETE] Raw TrackPoint double-tap and two-finger activation, cancellation and mode switches passed.")
     }
 }
 

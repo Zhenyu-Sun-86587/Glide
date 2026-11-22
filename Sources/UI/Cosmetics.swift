@@ -63,11 +63,12 @@ struct SquiggleDivider: View {
 
 private struct Shimmer: ViewModifier {
     var active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: CGFloat = -1
 
     func body(content: Content) -> some View {
         content.overlay {
-            if active {
+            if active && !reduceMotion {
                 GeometryReader { geo in
                     let w = geo.size.width
                     LinearGradient(
@@ -80,7 +81,8 @@ private struct Shimmer: ViewModifier {
                 }
                 .mask(content)
                 .onAppear {
-                    withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
+                    phase = -1
+                    withAnimation(.linear(duration: 1.6).repeatCount(2, autoreverses: false)) {
                         phase = 1
                     }
                 }

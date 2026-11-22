@@ -16,7 +16,8 @@ final class ActionExecutor {
     func execute(_ action: GestureAction, appPath: String? = nil, menuItemPath: [String]? = nil,
                  menuTargetBundleID: String? = nil, customShortcut: KeyboardShortcut? = nil,
                  advancedKeyboard: [KeyboardInputStep] = [],
-                 shortcutName: String? = nil, script: String? = nil) {
+                 shortcutName: String? = nil, script: String? = nil,
+                 capturedWindow: AXUIElement? = nil) {
         AppLogger.debug("[Action] \(action.rawValue)")
         switch action {
 
@@ -41,9 +42,9 @@ final class ActionExecutor {
         case .maximizeWindow:        WindowTargeting.shared.maximize()
         case .restoreWindow:         WindowTargeting.shared.restore()
         case .closeWindow:           WindowTargeting.shared.closeWindow()
-        case .enterFullscreen:       WindowTargeting.shared.setFullscreen(true)
-        case .exitFullscreen:        WindowTargeting.shared.setFullscreen(false)
-        case .toggleFullscreen:      WindowTargeting.shared.setFullscreen(nil)
+        case .enterFullscreen:       WindowTargeting.shared.setFullscreen(true, capturedTarget: capturedWindow)
+        case .exitFullscreen:        WindowTargeting.shared.setFullscreen(false, capturedTarget: capturedWindow)
+        case .toggleFullscreen:      WindowTargeting.shared.setFullscreen(nil, capturedTarget: capturedWindow)
         case .cycleWindows:          KeyboardEmulator.shared.sendKey(0x32, .maskCommand)
 
         // Window snapping

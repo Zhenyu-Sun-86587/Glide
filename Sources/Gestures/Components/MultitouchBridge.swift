@@ -1,5 +1,11 @@
 import Foundation
 
+extension GLDTouchPoint {
+    init(identifier: Int32, state: Int32, x: Float, y: Float, vx: Float, vy: Float, size: Float) {
+        self.init(identifier: identifier, state: state, x: x, y: y, vx: vx, vy: vy, size: size, pressure: 0)
+    }
+}
+
 // ─────────────────────────────────────────────
 // MARK: - MultitouchBridge
 // ─────────────────────────────────────────────
@@ -20,9 +26,9 @@ final class MultitouchBridge {
         let context = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
         if GLDTStart(callback, context) {
             isRunning = true
-            AppLogger.debug("[MT] Started C-Bridge")
+            AppLogger.diagnostic("[MT] Started C-Bridge")
         } else {
-            AppLogger.debug("[MT] Failed to start C-Bridge. Status: \(GLDTGetLastStartStatus())")
+            AppLogger.diagnostic("[MT] Failed to start C-Bridge. Status: \(GLDTGetLastStartStatus())")
         }
     }
 
@@ -32,7 +38,7 @@ final class MultitouchBridge {
         guard isRunning else { return }
         GLDTStop()
         isRunning = false
-        AppLogger.debug("[MT] Stopped C-Bridge")
+        AppLogger.diagnostic("[MT] Stopped C-Bridge")
     }
 
     // MARK: Recovery
@@ -47,7 +53,7 @@ final class MultitouchBridge {
     func restart(callback: @escaping GLDTFrameCallback) {
         stop()
         start(callback: callback)
-        AppLogger.debug("[MT] Rebuilt device (running: \(isDeviceRunning))")
+        AppLogger.diagnostic("[MT] Rebuilt device (running: \(isDeviceRunning))")
     }
 
     // MARK: Frame gating

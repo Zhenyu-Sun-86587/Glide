@@ -38,6 +38,7 @@ final class PreferencesStore: ObservableObject {
     @Published private(set) var hapticAssignments: [HapticEvent: HapticPattern] = HapticEvent.defaultAssignments
     @Published private(set) var debugLoggingEnabled = false
     @Published private(set) var launchAtLoginEnabled = false
+    @Published private(set) var language: AppLanguage = .system
     @Published private(set) var accessibilityGranted = false
     @Published private(set) var diagnostics = RuleDiagnostics()
     @Published private(set) var autoDisableNativeGestures = false
@@ -52,7 +53,6 @@ final class PreferencesStore: ObservableObject {
         rules = s.rules.map(sanitizedRule)
         appSwitcher = s.appSwitcher
         trackPoint = s.trackPoint
-        TrackPointController.shared.applySettings()
         edgeControls = s.edgeControls
         EdgeControlsController.shared.applySettings()
         surfaceFeel = s.surfaceFeel
@@ -61,6 +61,7 @@ final class PreferencesStore: ObservableObject {
         hapticFeedbackEnabled = s.hapticFeedbackEnabled
         hapticAssignments = s.hapticAssignments
         debugLoggingEnabled = s.debugLoggingEnabled
+        language = s.language
         // The login item can be toggled behind our back in System Settings —
         // SMAppService is the source of truth, the YAML value just mirrors it.
         let actuallyRegistered = SMAppService.mainApp.status == .enabled
@@ -183,6 +184,14 @@ final class PreferencesStore: ObservableObject {
     func updateDebugLogging(_ v: Bool) {
         debugLoggingEnabled = v
         Settings.shared.debugLoggingEnabled = v
+        if v {
+            AppLogger.logDiagnosticSnapshot(reason: "Debug logging enabled by user")
+        }
+    }
+
+    func updateLanguage(_ newLanguage: AppLanguage) {
+        language = newLanguage
+        Settings.shared.language = newLanguage
     }
 
     func updateLaunchAtLogin(_ v: Bool) {
@@ -224,17 +233,11 @@ final class PreferencesStore: ObservableObject {
         mutate(&copy)
         Settings.shared.trackPoint = copy       // TrackPointSettings.normalized runs here + saves
         trackPoint = Settings.shared.trackPoint // read back the clamped value
-        TrackPointController.shared.applySettings()
-        // Edge Controls size their corner exclusion from the TrackPoint's zone, so
-        // they have to be rebuilt when it moves or the two can overlap again.
-        EdgeControlsController.shared.applySettings()
     }
 
     func resetTrackPoint() {
         Settings.shared.resetTrackPoint()
         trackPoint = Settings.shared.trackPoint
-        TrackPointController.shared.applySettings()
-        EdgeControlsController.shared.applySettings()
     }
 
     func updateEdgeControls(_ mutate: (inout EdgeControlsSettings) -> Void) {
@@ -266,8 +269,8 @@ final class PreferencesStore: ObservableObject {
     // ── YAML Config Export — copies live file to user-chosen location ──
     func exportConfig() {
         let panel = NSSavePanel()
-        panel.title                    = "Export Glide Config"
-        panel.nameFieldLabel           = "Save As:"
+        panel.title                    = L("Export Glide Config", "导出 Glide 配置")
+        panel.nameFieldLabel           = L("Save As:", "存储为：")
         panel.nameFieldStringValue     = "glide_config.yaml"
         panel.allowedContentTypes      = [.yaml]
         panel.canCreateDirectories     = true
@@ -275,21 +278,21 @@ final class PreferencesStore: ObservableObject {
         if GlideConfigStore.shared.exportTo(url) {
             configAlert = .exportSuccess(url.lastPathComponent)
         } else {
-            configAlert = .error("Export failed — check file permissions.")
+            configAlert = .error(L("Export failed — check file permissions.", "导出失败 — 请检查文件权限。"))
         }
     }
 
     // ── YAML Config Import — loads file, applies, saves to live path ──
     func importConfig() {
         let panel = NSOpenPanel()
-        panel.title                   = "Import Glide Config"
+        panel.title                   = L("Import Glide Config", "导入 Glide 配置")
         panel.allowedContentTypes     = [.yaml]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories    = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         guard let config = GlideConfigStore.shared.inspect(url) else {
-            configAlert = .error("File is not a valid Glide config.")
+            configAlert = .error(L("File is not a valid Glide config.", "文件不是有效的 Glide 配置。"))
             return
         }
 
@@ -304,7 +307,7 @@ final class PreferencesStore: ObservableObject {
             reload()
             configAlert = .importSuccess
         } else {
-            configAlert = .error("File is not a valid Glide config.")
+            configAlert = .error(L("File is not a valid Glide config.", "文件不是有效的 Glide 配置。"))
         }
     }
 
@@ -327,15 +330,19 @@ final class PreferencesStore: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = actions.count == 1
-            ? "This config runs 1 command"
-            : "This config runs \(actions.count) commands"
-        alert.informativeText = """
+            ? L("This config runs 1 command", "此配置文件包含 1 条可执行命令")
+            : L("This config runs \(actions.count) commands", "此配置文件包含 \(actions.count) 条可执行命令")
+        alert.informativeText = L("""
         Importing it will let the following run on your Mac whenever the matching gesture is performed. Only continue if you trust where this file came from.
 
         \(detail)
-        """
-        alert.addButton(withTitle: "Import Anyway")
-        alert.addButton(withTitle: "Cancel")
+        """, """
+        导入后，触发对应手势时将在你的 Mac 上执行以下脚本或指令。仅在信任文件来源时继续。
+
+        \(detail)
+        """)
+        alert.addButton(withTitle: L("Import Anyway", "仍然导入"))
+        alert.addButton(withTitle: L("Cancel", "取消"))
         // Cancel is the safe default, so make Escape and Return both land there.
         alert.buttons.last?.keyEquivalent = "\r"
         alert.buttons.first?.keyEquivalent = ""
@@ -391,18 +398,18 @@ final class PreferencesStore: ObservableObject {
     }
 
     func appFilterLabel(for bundleID: String?) -> String {
-        guard let bundleID else { return "Any App" }
+        guard let bundleID else { return L("Any App", "任意应用") }
         return runningApps().first(where: { $0.bundleID == bundleID })?.name
             ?? bundleID.components(separatedBy: ".").last?.capitalized ?? bundleID
     }
 
     func appLabel(for path: String?) -> String {
-        guard let path else { return "Choose App…" }
+        guard let path else { return L("Choose App…", "选择应用…") }
         return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
     }
 
     func menuItemTargetLabel(bundleID: String?) -> String {
-        guard let bundleID else { return "Frontmost App" }
+        guard let bundleID else { return L("Frontmost App", "当前前台应用") }
         return appFilterLabel(for: bundleID)
     }
 

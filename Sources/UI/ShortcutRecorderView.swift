@@ -23,21 +23,21 @@ struct ShortcutRecorderView: View {
                         .stroke(isRecording ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: 1)
                 )
 
-            Button(isRecording ? "Stop" : "Record") {
+            Button(isRecording ? L("Stop", "停止") : L("Record", "录制")) {
                 if isRecording { stopRecording() } else { startRecording() }
             }
 
             if shortcut != nil {
-                Button("Clear") { shortcut = nil }
+                Button(L("Clear", "清除")) { shortcut = nil }
             }
         }
         .onDisappear { stopRecording() }
     }
 
     private var displayText: String {
-        if isRecording { return "Press keys…" }
+        if isRecording { return L("Press keys…", "请按下快捷键…") }
         if let s = shortcut, s.isValid { return s.displayString }
-        return "Not set"
+        return L("Not set", "未设置")
     }
 
     private func startRecording() {

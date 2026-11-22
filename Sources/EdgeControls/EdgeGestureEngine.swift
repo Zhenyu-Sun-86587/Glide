@@ -108,7 +108,7 @@ final class EdgeGestureEngine {
 
     /// Tracks touch identifiers that did not originate at an edge,
     /// preventing normal cursor movements from turning into edge controls.
-    private var disqualifiedTouchIds: Set<Int32> = []
+    private(set) var disqualifiedTouchIds: Set<Int32> = []
 
     private var activeGesture: ActiveGesture?
 
@@ -377,7 +377,7 @@ final class EdgeGestureEngine {
         // Logged with the outcome, not just the request: "asked for suppression" and
         // "the pointer is actually frozen" are different claims, and only the second
         // one is what the user sees.
-        AppLogger.debug("[Edge] committed on \(activeEdge?.rawValue ?? "?") — "
+        AppLogger.diagnostic("[Edge] committed on \(activeEdge?.rawValue ?? "?") — "
                         + "manager: \(manager == nil ? "MISSING" : "ok"), "
                         + "tap active: \(manager?.trackPointSuppressionEnabled ?? false)")
     }
@@ -390,7 +390,7 @@ final class EdgeGestureEngine {
         isSuppressingPointer = false
         GestureEngine.shared.inputManager?.setPointerSuppression(false, owner: .edgeControls)
         EdgeScrollSession.shared.end(momentum: Settings.shared.edgeControls.scrollMomentum)
-        AppLogger.debug("[Edge] released — pointer returned")
+        AppLogger.diagnostic("[Edge] released — pointer returned")
     }
 
     /// Vertical scroll points for one frame of travel along an edge.

@@ -13,6 +13,7 @@ struct KeyboardTab: View {
     @State private var selectedRule: GestureRule.ID? = nil
 
     var body: some View {
+        let _ = store.language
         HSplitView {
             // ── Left: shortcut list ──
             VStack(spacing: 0) {
@@ -21,7 +22,7 @@ struct KeyboardTab: View {
                         RuleRow(rule: rule)
                             .tag(rule.id)
                             .contextMenu {
-                                Button("Delete", role: .destructive) {
+                                Button(L("Delete", "删除"), role: .destructive) {
                                     if selectedRule == rule.id { selectedRule = nil }
                                     store.removeRule(rule.id)
                                 }
@@ -35,10 +36,11 @@ struct KeyboardTab: View {
                         Image(systemName: "keyboard")
                             .font(.system(size: 36))
                             .foregroundStyle(.secondary)
-                        Text("No Keyboard Shortcuts")
+                        Text(L("No Keyboard Shortcuts", "暂无全局快捷键"))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Add global shortcuts to run Glide actions from anywhere.")
+                        Text(L("Add global shortcuts to run Glide actions from anywhere.",
+                               "添加全局快捷键，在任意应用中触发 Glide 动作。"))
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                             .multilineTextAlignment(.center)
@@ -53,7 +55,7 @@ struct KeyboardTab: View {
                     Button {
                         selectedRule = store.addHotkey()
                     } label: {
-                        Label("Add Shortcut", systemImage: "plus")
+                        Label(L("Add Shortcut", "添加快捷键"), systemImage: "plus")
                     }
                     .buttonStyle(.plain)
                     .padding(8)
@@ -76,7 +78,7 @@ struct KeyboardTab: View {
                         Image(systemName: "keyboard")
                             .font(.system(size: 40))
                             .foregroundStyle(.tertiary)
-                        Text("Select or add a keyboard shortcut")
+                        Text(L("Select or add a keyboard shortcut", "选择或新增一条快捷键"))
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

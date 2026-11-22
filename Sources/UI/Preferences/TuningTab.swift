@@ -15,23 +15,26 @@ struct TuningTab: View {
     @State private var showAdvanced = false
 
     var body: some View {
+        let _ = store.language
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
 
                 presetsCard
 
-                TuningSection(title: "Swipes", icon: "hand.draw") {
+                TuningSection(title: L("Swipes", "轻扫"), icon: "hand.draw") {
                     FriendlySlider(
-                        title: "Sensitivity",
-                        subtitle: "How far your fingers travel before a swipe counts.",
-                        leftLabel: "Deliberate", rightLabel: "Featherlight",
+                        title: L("Sensitivity", "灵敏度"),
+                        subtitle: L("How far your fingers travel before a swipe counts.",
+                                    "手指需要移动多远才判定为一次轻扫。"),
+                        leftLabel: L("Deliberate", "沉稳"), rightLabel: L("Featherlight", "轻敏"),
                         value: mapped(\.initialThreshold, range: (0.035, 0.006))
                     )
                     Divider().padding(.horizontal, 12)
                     FriendlySlider(
-                        title: "Diagonal strictness",
-                        subtitle: "Stricter means a swipe must be clearly up, down, left, or right — sloppy diagonals are ignored.",
-                        leftLabel: "Easygoing", rightLabel: "Strict",
+                        title: L("Diagonal strictness", "方向严格度"),
+                        subtitle: L("Stricter means a swipe must be clearly up, down, left, or right — sloppy diagonals are ignored.",
+                                    "越严格则要求手势更接近正上下左右，斜向滑动会被忽略。"),
+                        leftLabel: L("Easygoing", "宽松"), rightLabel: L("Strict", "严格"),
                         value: mapped(\.swipeAngleTolerance, range: (45, 25))
                     )
                     AngleToleranceCompass(angleDegrees: Double(store.tuning.swipeAngleTolerance))
@@ -40,26 +43,30 @@ struct TuningTab: View {
                         .padding(.bottom, 8)
                 }
 
-                TuningSection(title: "Accident Protection", icon: "hand.raised.slash") {
+                TuningSection(title: L("Accident Protection", "防误触保护"), icon: "hand.raised.slash") {
                     FriendlySlider(
-                        title: "Protection level",
-                        subtitle: "Stops zooms, pinches, and resting fingers from being mistaken for swipes. Turn it up if gestures fire when you don't mean them to; turn it down if your real swipes get ignored.",
-                        leftLabel: "Off-ish", rightLabel: "Paranoid",
+                        title: L("Protection level", "防护等级"),
+                        subtitle: L("Stops zooms, pinches, and resting fingers from being mistaken for swipes. Turn it up if gestures fire when you don't mean them to; turn it down if your real swipes get ignored.",
+                                    "避免捏合缩放和手指停放被误判为轻扫。频繁误触请调高；正常轻扫容易丢失请调低。"),
+                        leftLabel: L("Off-ish", "宽松"), rightLabel: L("Paranoid", "严格"),
                         value: protectionBinding
                     )
                 }
 
-                TuningSection(title: "Swipe Speed", icon: "speedometer") {
-                    explainer("Only matters for gestures you've set to trigger on a Fast or Slow swipe.")
+                TuningSection(title: L("Swipe Speed", "轻扫速度分级"), icon: "speedometer") {
+                    explainer(L("Only matters for gestures you've set to trigger on a Fast or Slow swipe.",
+                                "仅对设置了“快速”或“慢速”触发条件的手势生效。"))
                     VStack(alignment: .leading, spacing: 4) {
-                        Picker("Detection method", selection: speedLogicBinding) {
-                            Text("Simple").tag(SpeedLogic.simple)
-                            Text("Classic").tag(SpeedLogic.classic)
+                        Picker(L("Detection method", "判定算法"), selection: speedLogicBinding) {
+                            Text(SpeedLogic.simple.localizedName).tag(SpeedLogic.simple)
+                            Text(SpeedLogic.classic.localizedName).tag(SpeedLogic.classic)
                         }
                         .pickerStyle(.segmented)
                         Text(store.tuning.speedLogic == .simple
-                             ? "Simple: one average-speed reading decides the tier. Predictable and consistent."
-                             : "Classic: reads peak speed, acceleration, and timing. Snappier flicks, more nuanced but less consistent.")
+                             ? L("Simple: one average-speed reading decides the tier. Predictable and consistent.",
+                                 "简洁模式：按触发距离内的平均速度判定，稳定且可预测。")
+                             : L("Classic: reads peak speed, acceleration, and timing. Snappier flicks, more nuanced but less consistent.",
+                                 "经典模式：综合峰值速度、加速度与耗时，轻弹更敏锐但略有波动。"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -67,41 +74,48 @@ struct TuningTab: View {
                     .padding(.top, 4)
                     Divider().padding(.horizontal, 12)
                     FriendlySlider(
-                        title: "Flick detection",
-                        subtitle: "How easily a quick flick counts as a “fast” swipe.",
-                        leftLabel: "Needs a real flick", rightLabel: "Easily fast",
+                        title: L("Flick detection", "快速轻弹判定"),
+                        subtitle: L("How easily a quick flick counts as a “fast” swipe.",
+                                    "调节快速轻扫被识别为“快速”档位的难易程度。"),
+                        leftLabel: L("Needs a real flick", "需明显快滑"), rightLabel: L("Easily fast", "容易触发"),
                         value: mapped(\.fastVelocityThreshold, range: (0.016, 0.005))
                     )
                     Divider().padding(.horizontal, 12)
                     FriendlySlider(
-                        title: "Slow swipe detection",
-                        subtitle: "How gentle a swipe can be and still count as “slow”.",
-                        leftLabel: "Very gentle only", rightLabel: "Easily slow",
+                        title: L("Slow swipe detection", "慢速轻扫判定"),
+                        subtitle: L("How gentle a swipe can be and still count as “slow”.",
+                                    "调节轻缓滑动被识别为“慢速”档位的门槛。"),
+                        leftLabel: L("Very gentle only", "仅极慢滑动"), rightLabel: L("Easily slow", "容易触发"),
                         value: mapped(\.slowVelocityThreshold, range: 0.002...0.007)
                     )
                 }
 
-                TuningSection(title: "Repeating Gestures", icon: "repeat") {
-                    explainer("For continuous gestures — ones that keep firing while you hold and swipe, like volume or brightness.")
+                TuningSection(title: L("Repeating Gestures", "连续触发手势"), icon: "repeat") {
+                    explainer(L("For continuous gestures — ones that keep firing while you hold and swipe, like volume or brightness.",
+                                "适用于按住并持续滑动时反复触发的连续手势（例如音量或亮度调节）。"))
                     FriendlySlider(
-                        title: "Repeat rate",
-                        subtitle: "How rapidly the action repeats as you keep swiping.",
-                        leftLabel: "Relaxed", rightLabel: "Rapid-fire",
+                        title: L("Repeat rate", "重复频率"),
+                        subtitle: L("How rapidly the action repeats as you keep swiping.",
+                                    "持续滑动时动作重复执行的快慢。"),
+                        leftLabel: L("Relaxed", "舒缓"), rightLabel: L("Rapid-fire", "高频"),
                         value: repeatRateBinding
                     )
                 }
 
-                TuningSection(title: "Trackpad Regions", icon: "rectangle.inset.filled") {
-                    Toggle("Ignore touches that start near the edges", isOn: tuningBinding(\.edgeMarginEnabled))
+                TuningSection(title: L("Trackpad Regions", "触控板区域"), icon: "rectangle.inset.filled") {
+                    Toggle(L("Ignore touches that start near the edges", "忽略从触控板边缘起始的误触"),
+                           isOn: tuningBinding(\.edgeMarginEnabled))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
 
                     if store.tuning.edgeMarginEnabled {
-                        explainer("Helps when your palm or thumb brushes the trackpad rim. Fingers already inside keep working normally.")
+                        explainer(L("Helps when your palm or thumb brushes the trackpad rim. Fingers already inside keep working normally.",
+                                    "防止掌心或拇指蹭到触控板边缘触发手势。已在中央区域的手指不受影响。"))
                         FriendlySlider(
-                            title: "Dead zone size",
-                            subtitle: "Set each edge separately under Advanced.",
-                            leftLabel: "Sliver", rightLabel: "Wide",
+                            title: L("Dead zone size", "防误触边缘宽度"),
+                            subtitle: L("Set each edge separately under Advanced.",
+                                        "可在下方“高级”中分别设置四条边的防误触范围。"),
+                            leftLabel: L("Sliver", "窄"), rightLabel: L("Wide", "宽"),
                             value: edgeSizeBinding
                         )
                     }
@@ -109,20 +123,52 @@ struct TuningTab: View {
                     Divider().padding(.horizontal, 12).padding(.vertical, 4)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Gesture Zones")
+                        Text(L("One-Finger Corner Zones", "单指角落热区（紫色框）"))
                             .font(.body.weight(.medium))
-                        Text("Set the corner reach for one-finger taps and holds, and the corner and edge reach for force-clicks.")
+                        Text(L("Adjust the horizontal width and vertical height independently for 1-finger corner Tap, Hold, Click, and Force Click. Outlined in purple below.",
+                               "可独立调整单指角落热区的水平宽度与垂直高度比例，适用于单指轻点、轻触长按、点按与用力按压。下图以紫色框显示。"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
 
-                    marginSlider(label: "Left Zone",   keyPath: \.forceClickMargin.left, range: 15...45, hint: "Left gesture zone reach.")
-                    marginSlider(label: "Right Zone",  keyPath: \.forceClickMargin.right, range: 15...45, hint: "Right gesture zone reach.")
-                    marginSlider(label: "Top Zone",    keyPath: \.forceClickMargin.top, range: 15...45, hint: "Top gesture zone reach.")
-                    marginSlider(label: "Bottom Zone", keyPath: \.forceClickMargin.bottom, range: 15...45, hint: "Bottom gesture zone reach.")
+                    marginSlider(
+                        label: L("Corner Width", "角落宽度（水平）"),
+                        keyPath: \.singleFingerCornerWidth,
+                        range: 5...30,
+                        hint: L("Horizontal reach of each single-finger corner.", "单指角落热区占触控板宽度的比例。")
+                    )
+                    marginSlider(
+                        label: L("Corner Height", "角落高度（垂直）"),
+                        keyPath: \.singleFingerCornerHeight,
+                        range: 5...30,
+                        hint: L("Vertical reach of each single-finger corner.", "单指角落热区占触控板高度的比例。")
+                    )
+
+                    Divider().padding(.horizontal, 12).padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("Multi-Finger Force Click Zones", "多指用力按压分区（蓝色区）"))
+                            .font(.body.weight(.medium))
+                        Text(L("Set the corner and edge reach for force-clicks with two or more fingers.",
+                               "设置两指及以上“用力按压”的角落与边缘分区范围。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+
+                    marginSlider(label: L("Left Zone", "左侧区域"),   keyPath: \.forceClickMargin.left, range: 15...45,
+                                 hint: L("Left gesture zone reach.", "左侧分区覆盖比例。"))
+                    marginSlider(label: L("Right Zone", "右侧区域"),  keyPath: \.forceClickMargin.right, range: 15...45,
+                                 hint: L("Right gesture zone reach.", "右侧分区覆盖比例。"))
+                    marginSlider(label: L("Top Zone", "顶部区域"),    keyPath: \.forceClickMargin.top, range: 15...45,
+                                 hint: L("Top gesture zone reach.", "顶部分区覆盖比例。"))
+                    marginSlider(label: L("Bottom Zone", "底部区域"), keyPath: \.forceClickMargin.bottom, range: 15...45,
+                                 hint: L("Bottom gesture zone reach.", "底部分区覆盖比例。"))
 
                     TrackpadPreview(
+                        singleCornerWidth:  Double(store.tuning.singleFingerCornerWidth),
+                        singleCornerHeight: Double(store.tuning.singleFingerCornerHeight),
                         edgeLeft:   store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.left) : 0,
                         edgeRight:  store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.right) : 0,
                         edgeTop:    store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.top) : 0,
@@ -141,7 +187,7 @@ struct TuningTab: View {
 
                 HStack {
                     Spacer()
-                    Button("Reset All to Defaults") {
+                    Button(L("Reset All to Defaults", "全部恢复默认")) {
                         withAnimation { store.resetTuning() }
                     }
                     .buttonStyle(.bordered)
@@ -163,8 +209,8 @@ struct TuningTab: View {
 
     private var presets: [Preset] {
         [
-            Preset(name: "Relaxed", icon: "leaf",
-                   blurb: "Easy to trigger, forgiving of sloppy swipes.",
+            Preset(name: L("Relaxed", "轻松"), icon: "leaf",
+                   blurb: L("Easy to trigger, forgiving of sloppy swipes.", "触发门槛低，容忍略微偏移的轻扫。"),
                    apply: { t in
                        t.initialThreshold = 0.010
                        t.swipeCoherenceThreshold = 0.20
@@ -174,8 +220,8 @@ struct TuningTab: View {
                        t.swipeAngleTolerance = 45
                    },
                    matches: { t in abs(t.initialThreshold - 0.010) < 0.0015 && t.candidateFrames == 2 }),
-            Preset(name: "Balanced", icon: "circle.lefthalf.filled",
-                   blurb: "The default. Works for most hands.",
+            Preset(name: L("Balanced", "均衡"), icon: "circle.lefthalf.filled",
+                   blurb: L("The default. Works for most hands.", "默认推荐，适合大多数使用习惯。"),
                    apply: { t in
                        t.initialThreshold = 0.014
                        t.swipeCoherenceThreshold = 0.30
@@ -185,8 +231,8 @@ struct TuningTab: View {
                        t.swipeAngleTolerance = 45
                    },
                    matches: { t in abs(t.initialThreshold - 0.014) < 0.0015 && t.candidateFrames == 3 && abs(t.pinchSpreadThreshold - 0.015) < 0.004 }),
-            Preset(name: "Precise", icon: "scope",
-                   blurb: "Only deliberate, clean gestures fire.",
+            Preset(name: L("Precise", "精准"), icon: "scope",
+                   blurb: L("Only deliberate, clean gestures fire.", "仅在明确、标准的手势下触发。"),
                    apply: { t in
                        t.initialThreshold = 0.020
                        t.swipeCoherenceThreshold = 0.45
@@ -200,7 +246,7 @@ struct TuningTab: View {
     }
 
     private var presetsCard: some View {
-        TuningSection(title: "Quick Setup", icon: "wand.and.stars") {
+        TuningSection(title: L("Quick Setup", "快速预设"), icon: "wand.and.stars") {
             HStack(spacing: 10) {
                 ForEach(presets, id: \.name) { preset in
                     let active = preset.matches(store.tuning)
@@ -231,7 +277,8 @@ struct TuningTab: View {
                 }
             }
             .padding(10)
-            Text("Pick a starting point — every slider below fine-tunes from there.")
+            Text(L("Pick a starting point — every slider below fine-tunes from there.",
+                   "先选一个基础方案，再通过下方滑块微调细节。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
@@ -345,57 +392,58 @@ struct TuningTab: View {
         DisclosureGroup(isExpanded: $showAdvanced) {
             GroupBox {
                 VStack(alignment: .leading, spacing: 0) {
-                    SliderRow(label: "Initial Threshold", value: tuningBinding(\.initialThreshold),
+                    SliderRow(label: L("Initial Threshold", "触发距离阈值"), value: tuningBinding(\.initialThreshold),
                               range: 0.005...0.05, format: "%.3f",
-                              hint: "How far fingers must travel before registering as a swipe.")
-                    SliderRow(label: "Fast Velocity Threshold", value: tuningBinding(\.fastVelocityThreshold),
+                              hint: L("How far fingers must travel before registering as a swipe.", "判定为轻扫所需的最小位移。"))
+                    SliderRow(label: L("Fast Velocity Threshold", "快速速度阈值"), value: tuningBinding(\.fastVelocityThreshold),
                               range: 0.004...0.02, format: "%.3f",
-                              hint: "Base threshold for flick intent.")
-                    SliderRow(label: "Slow Velocity Threshold", value: tuningBinding(\.slowVelocityThreshold),
+                              hint: L("Base threshold for flick intent.", "识别为快速轻弹的速度基准。"))
+                    SliderRow(label: L("Slow Velocity Threshold", "慢速速度阈值"), value: tuningBinding(\.slowVelocityThreshold),
                               range: 0.001...0.008, format: "%.3f",
-                              hint: "Base threshold for controlled slow intent.")
-                    SliderRow(label: "Angle Tolerance", value: tuningBinding(\.swipeAngleTolerance),
+                              hint: L("Base threshold for controlled slow intent.", "识别为慢速滑动的速度基准。"))
+                    SliderRow(label: L("Angle Tolerance", "方向角度容差"), value: tuningBinding(\.swipeAngleTolerance),
                               range: 20...45, format: "%.0f°",
-                              hint: "Half-width of the direction cone. Lower = stricter.")
-                    StepperRow(label: "Candidate Frames", value: tuningBinding(\.candidateFrames),
-                               range: 1...12, hint: "Frames analyzed before committing to a swipe.")
-                    SliderRow(label: "Pinch Spread Threshold", value: tuningBinding(\.pinchSpreadThreshold),
+                              hint: L("Half-width of the direction cone. Lower = stricter.", "方向扇区半角，数值越小越严格。"))
+                    StepperRow(label: L("Candidate Frames", "候选采样帧数"), value: tuningBinding(\.candidateFrames),
+                               range: 1...12, hint: L("Frames analyzed before committing to a swipe.", "提交轻扫前需要分析的触控帧数。"))
+                    SliderRow(label: L("Pinch Spread Threshold", "捏合扩散阈值"), value: tuningBinding(\.pinchSpreadThreshold),
                               range: 0.005...0.2, format: "%.3f",
-                              hint: "Total finger-spread change that cancels a swipe as a pinch.")
-                    SliderRow(label: "Pinch Frame Spread", value: tuningBinding(\.pinchFrameSpreadThreshold),
+                              hint: L("Total finger-spread change that cancels a swipe as a pinch.", "指距总变化超过该值则判为捏合并取消轻扫。"))
+                    SliderRow(label: L("Pinch Frame Spread", "单帧捏合变化"), value: tuningBinding(\.pinchFrameSpreadThreshold),
                               range: 0.003...0.1, format: "%.3f",
-                              hint: "Per-frame spread change that cancels instantly.")
-                    SliderRow(label: "Swipe Coherence", value: tuningBinding(\.swipeCoherenceThreshold),
+                              hint: L("Per-frame spread change that cancels instantly.", "单帧指距变化超过该值立即取消轻扫。"))
+                    SliderRow(label: L("Swipe Coherence", "多指同向一致性"), value: tuningBinding(\.swipeCoherenceThreshold),
                               range: 0.1...1.0, format: "%.2f",
-                              hint: "How uniformly fingers must move. 1.0 = perfectly aligned.")
-                    SliderRow(label: "Tap & Hold Duration", value: tuningBinding(\.tapHoldDuration),
+                              hint: L("How uniformly fingers must move. 1.0 = perfectly aligned.", "多指移动方向的一致程度，1.0 表示完全一致。"))
+                    SliderRow(label: L("Tap & Hold Duration", "轻触长按时长"), value: tuningBinding(\.tapHoldDuration),
                               range: 0.3...3.0, format: "%.2fs",
-                              hint: "How long fingers must rest motionless to fire a Tap & Hold.")
+                              hint: L("How long fingers must rest motionless to fire a Tap & Hold.", "手指静止停放多久后触发“轻触长按”。"))
 
-                    SliderRow(label: "Continuous Step", value: tuningBinding(\.continuousStepThreshold),
+                    SliderRow(label: L("Continuous Step", "连续步进距离"), value: tuningBinding(\.continuousStepThreshold),
                               range: 0.005...0.08, format: "%.3f",
-                              hint: "Distance per repeat of a continuous action.")
-                    SliderRow(label: "Continuous Debounce", value: tuningBinding(\.continuousDebounce),
+                              hint: L("Distance per repeat of a continuous action.", "连续手势每重复一次所需的位移。"))
+                    SliderRow(label: L("Continuous Debounce", "连续触发间隔"), value: tuningBinding(\.continuousDebounce),
                               range: 0.0...0.25, format: "%.2fs",
-                              hint: "Minimum time between repeats.")
+                              hint: L("Minimum time between repeats.", "连续重复触发之间的最短间隔时间。"))
                     if store.tuning.edgeMarginEnabled {
-                        marginSlider(label: "Left Edge",   keyPath: \.edgeMargin.left)
-                        marginSlider(label: "Right Edge",  keyPath: \.edgeMargin.right)
-                        marginSlider(label: "Top Edge",    keyPath: \.edgeMargin.top)
-                        marginSlider(label: "Bottom Edge", keyPath: \.edgeMargin.bottom)
+                        marginSlider(label: L("Left Edge", "左边缘防误触"),   keyPath: \.edgeMargin.left)
+                        marginSlider(label: L("Right Edge", "右边缘防误触"),  keyPath: \.edgeMargin.right)
+                        marginSlider(label: L("Top Edge", "上边缘防误触"),    keyPath: \.edgeMargin.top)
+                        marginSlider(label: L("Bottom Edge", "下边缘防误触"), keyPath: \.edgeMargin.bottom)
                     }
                 }
                 .frame(maxWidth: .infinity)
             }
         } label: {
-            Label("Advanced — raw values", systemImage: "gearshape.2")
+            Label(L("Advanced — raw values", "高级 — 原始参数"), systemImage: "gearshape.2")
                 .font(.headline)
         }
     }
 
     /// Margin stored as fraction 0.0–0.20, slider displays 0–20 %.
     @ViewBuilder
-    private func marginSlider(label: String, keyPath: WritableKeyPath<GestureTuning, Float>, range: ClosedRange<Double> = 0...20, hint: String = "Ignore touches starting in this edge zone.") -> some View {
+    private func marginSlider(label: String, keyPath: WritableKeyPath<GestureTuning, Float>, range: ClosedRange<Double> = 0...20, hint: String = "") -> some View {
+        let resolvedHint = hint.isEmpty ? L("Ignore touches starting in this edge zone.", "忽略从该边缘区域开始的触碰。") : hint
         let percentBinding = Binding<Double>(
             get: { Double(store.tuning[keyPath: keyPath]) * 100 },
             set: { newValue in store.updateTuning { $0[keyPath: keyPath] = Float(newValue / 100) } }
@@ -405,7 +453,7 @@ struct TuningTab: View {
             value: percentBinding,
             range: range,
             format: "%.0f%%",
-            hint: hint
+            hint: resolvedHint
         )
     }
 }
@@ -541,10 +589,10 @@ struct AngleToleranceCompass: View {
 
     private var directions: [DirectionInfo] {
         [
-            DirectionInfo(angle:  .pi / 2, label: "Up",    color: .blue),
-            DirectionInfo(angle: -.pi / 2, label: "Down",  color: .purple),
-            DirectionInfo(angle:  .pi,     label: "Left",  color: .green),
-            DirectionInfo(angle:  0,       label: "Right", color: .orange),
+            DirectionInfo(angle:  .pi / 2, label: L("Up", "上"),    color: .blue),
+            DirectionInfo(angle: -.pi / 2, label: L("Down", "下"),  color: .purple),
+            DirectionInfo(angle:  .pi,     label: L("Left", "左"),  color: .green),
+            DirectionInfo(angle:  0,       label: L("Right", "右"), color: .orange),
         ]
     }
 
@@ -566,8 +614,8 @@ struct AngleToleranceCompass: View {
                 // Direction cones
                 ForEach(Array(directions.enumerated()), id: \.offset) { _, dir in
                     coneSlice(center: center, radius: radius,
-                               midAngle: dir.angle, halfArc: rad,
-                               color: dir.color.opacity(0.30))
+                              midAngle: dir.angle, halfArc: rad,
+                              color: dir.color.opacity(0.30))
                 }
 
                 // Dead zone diagonals
@@ -575,8 +623,8 @@ struct AngleToleranceCompass: View {
                     let diagonals: [Double] = [45, 135, -45, -135].map { $0 * .pi / 180 }
                     ForEach(diagonals, id: \.self) { mid in
                         coneSlice(center: center, radius: radius,
-                                   midAngle: mid, halfArc: halfDead,
-                                   color: Color.secondary.opacity(0.10))
+                                  midAngle: mid, halfArc: halfDead,
+                                  color: Color.secondary.opacity(0.10))
                     }
                 }
 
@@ -618,7 +666,7 @@ struct AngleToleranceCompass: View {
                 if halfDead > 0.06 {
                     let dzAngle = 45.0 * .pi / 180
                     let dzR = radius * 0.62
-                    Text("Dead\nZone")
+                    Text(L("Dead\nZone", "盲区"))
                         .font(.system(size: 8))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
@@ -658,6 +706,7 @@ struct AngleToleranceCompass: View {
 // MARK: - Trackpad Preview
 
 struct TrackpadPreview: View {
+    let singleCornerWidth, singleCornerHeight: Double
     let edgeLeft, edgeRight, edgeTop, edgeBottom: Double
     let forceLeft, forceRight, forceTop, forceBottom: Double
 
@@ -667,7 +716,10 @@ struct TrackpadPreview: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            
+
+            let cw = w * singleCornerWidth
+            let ch = h * singleCornerHeight
+
             let el = w * edgeLeft
             let er = w * edgeRight
             let et = h * edgeTop
@@ -759,13 +811,28 @@ struct TrackpadPreview: View {
                         .overlay(Rectangle().fill(Color.orange.opacity(0.6)).frame(height: 1).frame(maxWidth: .infinity), alignment: .top)
                 }
 
+                // Single-finger corner boxes (independent horizontal width & vertical height)
+                ForEach(TrackpadZone.cornerCases, id: \.self) { corner in
+                    let left = corner == .topLeft || corner == .bottomLeft
+                    let top = corner == .topLeft || corner == .topRight
+                    Rectangle()
+                        .fill(Color.purple.opacity(0.10))
+                        .overlay(Rectangle().strokeBorder(Color.purple, lineWidth: 1.5))
+                        .frame(width: cw, height: ch)
+                        .position(x: left ? cw / 2 : w - cw / 2,
+                                  y: top ? ch / 2 : h - ch / 2)
+                }
+
                 // Hover dot
                 if let pos = dotPosition {
+                    let inSingleCorner = (pos.x < cw || pos.x > w - cw) && (pos.y < ch || pos.y > h - ch)
                     let inEdgeMargin = pos.x < el || pos.x > w - er || pos.y < et || pos.y > h - eb
                     let inForceZone = pos.x < fl || pos.x > w - fr || pos.y < ft || pos.y > h - fb
-                    
-                    let dotColor = inEdgeMargin ? Color.orange : (inForceZone ? Color.blue : Color.green)
-                    
+
+                    let dotColor: Color = inSingleCorner
+                        ? .purple
+                        : (inEdgeMargin ? .orange : (inForceZone ? .blue : .green))
+
                     Circle()
                         .fill(dotColor)
                         .shadow(color: dotColor.opacity(0.5), radius: 4)
@@ -791,7 +858,7 @@ struct TrackpadPreview: View {
                 // Helper label at bottom
                 VStack {
                     Spacer()
-                    Text("Move cursor here to preview")
+                    Text(L("Move cursor here to preview", "将指针移至此处预览分区"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.bottom, 5)
