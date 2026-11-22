@@ -293,6 +293,8 @@ extension GlideConfig {
             case .forceClick:           typeStr = "force_click"
             case .click:                typeStr = "click"
             case .tapHold:              typeStr = "hold"
+            case .pinch:                typeStr = "pinch"
+            case .spread:               typeStr = "spread"
             default:                    typeStr = "swipe"
             }
             let hasDirection = !rule.direction.isClickLike
@@ -455,6 +457,10 @@ extension GlideConfig {
                 direction = .forceClick
             } else if g.type == "hold" {
                 direction = .tapHold
+            } else if g.type == "pinch" {
+                direction = .pinch
+            } else if g.type == "spread" {
+                direction = .spread
             } else {
                 guard let d = swiftDirection(g.direction) else { return nil }
                 direction = d
@@ -534,6 +540,8 @@ extension GlideConfig {
         case .click:      return "none"
         case .forceClick: return "none"
         case .tapHold:    return "none"
+        case .pinch:      return "none"
+        case .spread:     return "none"
         }
     }
 

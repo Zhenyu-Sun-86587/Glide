@@ -252,15 +252,21 @@ static int contact_frame_callback(
             minimum_position_delta
         );
         forwarding_gesture = true;
-        // ID replacement is a contact boundary for TrackPoint too.
-        bool sparse_id_changed = false;
-        if (active_count == last_forwarded_active_count) {
-            if (active_count == 1) {
-                sparse_id_changed = active_identifiers[0] != last_forwarded_identifiers[0];
-            } else if (active_count == 2) {
-                int32_t a = active_identifiers[0], b = active_identifiers[1];
-                int32_t p = last_forwarded_identifiers[0], q = last_forwarded_identifiers[1];
-                sparse_id_changed = !((a == p && b == q) || (a == q && b == p));
+        // ID replacement is a contact boundary for TrackPoint and discrete gestures too.
+        bool contact_id_changed = false;
+        if (active_count == last_forwarded_active_count && active_count >= 1 && active_count <= 3) {
+            for (int32_t i = 0; i < active_count; i++) {
+                bool found = false;
+                for (int32_t j = 0; j < last_forwarded_active_count; j++) {
+                    if (active_identifiers[i] == last_forwarded_identifiers[j]) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    contact_id_changed = true;
+                    break;
+                }
             }
         }
         // Forward meaningful force changes during a stationary 2-finger press
@@ -269,7 +275,7 @@ static int contact_frame_callback(
         bool force_changed = discrete_enabled && active_count == 2 && supports_force &&
             (active_force_sum >= 80.0f || last_forwarded_force_sum >= 80.0f) &&
             fabsf(active_force_sum - last_forwarded_force_sum) >= 15.0f;
-        should_forward = started || contact_count_changed || sparse_id_changed || (interval_elapsed && (moved || force_changed));
+        should_forward = started || contact_count_changed || contact_id_changed || (interval_elapsed && (moved || force_changed));
         if (should_forward) {
             last_forwarded_timestamp = timestamp;
             last_forwarded_force_sum = (active_count == 2 && supports_force) ? active_force_sum : 0.0f;

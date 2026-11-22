@@ -92,8 +92,20 @@ final class GestureRuleResolver {
         return matching.last(where: { $0.zone == zone })
     }
 
+    /// Resolves a discrete pinch/spread gesture (2 or 3 fingers).
+    static func discretePinchRule(
+        fingers: Int,
+        direction: GestureDirection,
+        modifiers: CapturedModifiers
+    ) -> GestureRule? {
+        guard (fingers == 2 || fingers == 3),
+              direction == .pinch || direction == .spread else { return nil }
+        let matching = matchingRules(fingers: fingers, direction: direction, modifiers: modifiers)
+        return matching.last
+    }
+
     /// Summarizes which discrete gesture rules are currently active so the recognizer
-    /// and multitouch bridge only process low-finger frames when needed.
+    /// and multitouch bridge only process frames when needed.
     static func discreteGestureCapabilities(in rules: [GestureRule] = Settings.shared.rules) -> DiscreteGestureCapabilities {
         var capabilities = DiscreteGestureCapabilities()
         for rule in rules where rule.isActive && !rule.isKeyboardBinding {
@@ -110,8 +122,26 @@ final class GestureRuleResolver {
                 default:
                     break
                 }
-            } else if rule.fingers == 2, rule.direction == .forceClick {
-                capabilities.twoFingerForceZones.insert(rule.zone)
+            } else if rule.fingers == 2 {
+                switch rule.direction {
+                case .forceClick:
+                    capabilities.twoFingerForceZones.insert(rule.zone)
+                case .pinch:
+                    capabilities.twoFingerPinch = true
+                case .spread:
+                    capabilities.twoFingerSpread = true
+                default:
+                    break
+                }
+            } else if rule.fingers == 3 {
+                switch rule.direction {
+                case .pinch:
+                    capabilities.threeFingerPinch = true
+                case .spread:
+                    capabilities.threeFingerSpread = true
+                default:
+                    break
+                }
             }
         }
         return capabilities

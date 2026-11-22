@@ -70,6 +70,9 @@ final class GestureEngine {
     /// Snapshot of the intended fullscreen target captured at press onset before
     /// a forwarded native click can alter window focus.
     private var capturedFullscreenTarget: AXUIElement?
+    /// True once a 3-finger discrete pinch/spread has fired in the current 3+ finger
+    /// contact session, preventing the legacy swipe engine from also locking or firing.
+    private var discreteClaimedThreeFinger = false
 
     // MARK: - Observable state
     private(set) var currentPhaseName: String = "Idle"
@@ -116,7 +119,7 @@ final class GestureEngine {
         MultitouchBridge.shared.start(callback: glideMTCallback)
         inputManager.installMonitors()
         inputManager.setDiscreteInputObservation(
-            pressure: discreteRecognizer.capabilities.isActive,
+            pressure: discreteRecognizer.capabilities.observesPressureInput,
             pressActions: discreteRecognizer.capabilities.observesPressActions
         )
         AppSwitcherState.shared.startMRUTracking()
@@ -236,6 +239,7 @@ final class GestureEngine {
 
         if frame.count < 3 {
             TouchTracker.glideClickFingerCount = 0
+            discreteClaimedThreeFinger = false
             finishIfNeeded()
             updateObservableState()
             return
@@ -244,10 +248,22 @@ final class GestureEngine {
         currentCentroidX = frame.cx
         currentCentroidY = frame.cy
 
-        if TouchTracker.glideClickFingerCount >= 3 { return }
+        if discreteClaimedThreeFinger {
+            cancelHoldTimer()
+            if case .fired = phase { } else { phase = .fired }
+            return
+        }
+
+        if TouchTracker.glideClickFingerCount >= 3 {
+            discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger physical press")
+            return
+        }
 
         if let nextPhase = processor.handleTouches(frame, phase: phase, tuning: Settings.shared.tuning) {
             phase = nextPhase
+            if isLegacyThreeFingerClaimed {
+                discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger swipe locked")
+            }
             updateObservableState()
         }
     }
@@ -323,14 +339,23 @@ final class GestureEngine {
         }
         if isRunning {
             inputManager.setDiscreteInputObservation(
-                pressure: capabilities.isActive,
+                pressure: capabilities.observesPressureInput,
                 pressActions: capabilities.observesPressActions
             )
         }
         TouchTracker.updateDiscreteGestureCache(enabled: capabilities.isActive, since: discreteSettingsUptime)
         MultitouchBridge.shared.updateMinimumContactCount()
         if Settings.shared.debugLoggingEnabled {
-            AppLogger.diagnostic("[Diag] Discrete caps synced: tap=\(capabilities.tapZones.map(\.rawValue).sorted()) hold=\(capabilities.holdZones.map(\.rawValue).sorted()) click=\(capabilities.clickZones.map(\.rawValue).sorted()) force1=\(capabilities.forceClickZones.map(\.rawValue).sorted()) force2=\(capabilities.twoFingerForceZones.map(\.rawValue).sorted()) | cornerW=\(String(format: "%.2f", tuning.singleFingerCornerWidth)) cornerH=\(String(format: "%.2f", tuning.singleFingerCornerHeight)) vScale=\(String(format: "%.3f", discreteRecognizer.configuration.verticalScale))")
+            AppLogger.diagnostic("[Diag] Discrete caps synced: tap=\(capabilities.tapZones.map(\.rawValue).sorted()) hold=\(capabilities.holdZones.map(\.rawValue).sorted()) click=\(capabilities.clickZones.map(\.rawValue).sorted()) force1=\(capabilities.forceClickZones.map(\.rawValue).sorted()) force2=\(capabilities.twoFingerForceZones.map(\.rawValue).sorted()) pinch2=\(capabilities.twoFingerPinch) spread2=\(capabilities.twoFingerSpread) pinch3=\(capabilities.threeFingerPinch) spread3=\(capabilities.threeFingerSpread) | cornerW=\(String(format: "%.2f", tuning.singleFingerCornerWidth)) cornerH=\(String(format: "%.2f", tuning.singleFingerCornerHeight)) vScale=\(String(format: "%.3f", discreteRecognizer.configuration.verticalScale))")
+        }
+    }
+
+    private var isLegacyThreeFingerClaimed: Bool {
+        switch phase {
+        case .lockedSwipe, .continuousSwipe, .switchingApps, .fired:
+            return true
+        default:
+            return false
         }
     }
 
@@ -338,6 +363,9 @@ final class GestureEngine {
     func onDiscreteTouchFrame(_ snapshot: ContactFrameSnapshot) {
         guard isRunning, discreteRecognizer.capabilities.isActive, snapshot.bridgeGeneration == TouchTracker.currentBridgeGeneration(),
               snapshot.sessionStartUptime >= discreteSettingsUptime else { return }
+        if snapshot.rawActiveCount == 0 {
+            discreteClaimedThreeFinger = false
+        }
         // Apply older pressure while the previous contact state is still live.
         // In particular, a pressure on a leading singleton must precede 1 → 2.
         flushDiscreteInput(before: snapshot.hostUptime)
@@ -348,9 +376,11 @@ final class GestureEngine {
         }
         let stick = TrackPointController.shared
         let reserved = stick.isClaimingSession || EdgeControlsController.shared.isSuppressingPointer
+        let swipeClaimed = isLegacyThreeFingerClaimed || TouchTracker.glideClickFingerCount >= 3
         let result = discreteRecognizer.ingest(frame: snapshot, externalOwnerActive: isExternalDiscreteOwnerActive,
                                                reserveTap: reserved || stick.reservesFirstTap,
-                                               reserveHold: reserved || stick.reservesHold)
+                                               reserveHold: reserved || stick.reservesHold,
+                                               legacySwipeClaimed: swipeClaimed)
         applyDiscreteResult(result)
         flushDiscreteInput(before: snapshot.hostUptime.nextUp)
         if discreteRecognizer.finishedSessionStart == snapshot.sessionStartUptime {
@@ -361,6 +391,7 @@ final class GestureEngine {
     private func resetDiscreteInput() {
         discretePressSession = nil
         capturedFullscreenTarget = nil
+        discreteClaimedThreeFinger = false
         inputFlush?.cancel()
         inputFlush = nil
         pendingInput.removeAll(keepingCapacity: true)
@@ -591,6 +622,28 @@ final class GestureEngine {
                 Haptic.forRule(matchedRule)
             }
             executeClickLikeRule(matchedRule, label: "Force Click (\(matchedRule.zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
+        case .pinch(let fingers):
+            if fingers == 3 {
+                discreteClaimedThreeFinger = true
+                cancelHoldTimer()
+                phase = .fired
+            }
+            guard let rule = GestureRuleResolver.discretePinchRule(
+                fingers: fingers, direction: .pinch, modifiers: modifiers
+            ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching pinch rule"); return }
+            Haptic.forRule(rule)
+            executeClickLikeRule(rule, label: "Pinch", fingerCount: fingers, capturedWindow: nil)
+        case .spread(let fingers):
+            if fingers == 3 {
+                discreteClaimedThreeFinger = true
+                cancelHoldTimer()
+                phase = .fired
+            }
+            guard let rule = GestureRuleResolver.discretePinchRule(
+                fingers: fingers, direction: .spread, modifiers: modifiers
+            ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching spread rule"); return }
+            Haptic.forRule(rule)
+            executeClickLikeRule(rule, label: "Spread", fingerCount: fingers, capturedWindow: nil)
         }
     }
 

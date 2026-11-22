@@ -668,7 +668,7 @@ private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ cou
                                         rawActiveCount: Int(count), contacts: contacts,
                                         deviceSupportsForce: GLDTDeviceSupportsForce())
     let previous = TouchTracker.discreteFrames.last?.frame
-    let redundant = (1...2).contains(count) && TouchTracker.finishedDiscreteSession == sessionStartUptime
+    let redundant = (1...3).contains(count) && TouchTracker.finishedDiscreteSession == sessionStartUptime
         && previous?.sessionStartUptime == sessionStartUptime && previous?.rawActiveCount == Int(count)
         && previous?.contacts.elementsEqual(contacts, by: { $0.id == $1.id }) == true
     let delivery = DiscreteFrameDelivery(snapshot, isRedundantMotion: redundant)

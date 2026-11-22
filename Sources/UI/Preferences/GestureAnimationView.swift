@@ -340,7 +340,7 @@ struct GestureAnimationView: View {
             }
 
             // Finger dot cluster
-            fingerCluster(scale: state.dotScale, opacity: state.opacity)
+            fingerCluster(scale: state.dotScale, radialScale: state.radialScale, opacity: state.opacity)
                 .offset(x: state.clusterOffset.width + zoneCenterOffset.width,
                         y: state.clusterOffset.height + zoneCenterOffset.height)
         }
@@ -355,6 +355,7 @@ struct GestureAnimationView: View {
         var velocityVector: CGSize = .zero
         var isMoving: Bool = false
         var dotScale: CGFloat = 1.0
+        var radialScale: CGFloat = 1.0
         var opacity: Double = 1.0
         var rippleRadius: CGFloat = 0.0
         var rippleOpacity: Double = 0.0
@@ -452,6 +453,34 @@ struct GestureAnimationView: View {
                 state.opacity = 1.0 - p
             } else {
                 state.opacity = 0
+            }
+
+        case .pinch, .spread:
+            let startRadial: CGFloat = (direction == .pinch) ? 1.85 : 0.65
+            let endRadial: CGFloat = (direction == .pinch) ? 0.65 : 1.85
+            if progress < 0.14 {
+                let p = progress / 0.14
+                state.opacity = p
+                state.radialScale = startRadial
+            } else if progress < 0.62 {
+                let p = (progress - 0.14) / 0.48
+                let ease = smoothStep(p)
+                state.opacity = 1.0
+                state.isMoving = true
+                state.radialScale = startRadial + (endRadial - startRadial) * CGFloat(ease)
+            } else if progress < 0.82 {
+                let p = (progress - 0.62) / 0.20
+                state.opacity = 1.0
+                state.radialScale = endRadial
+                state.rippleRadius = 12 + 24 * CGFloat(p)
+                state.rippleOpacity = 0.55 * (1.0 - p)
+            } else if progress < 0.94 {
+                let p = (progress - 0.82) / 0.12
+                state.opacity = 1.0 - p
+                state.radialScale = endRadial
+            } else {
+                state.opacity = 0
+                state.radialScale = endRadial
             }
 
         case .swipeLeft:
@@ -625,8 +654,13 @@ struct GestureAnimationView: View {
     // MARK: - Finger Dot Cluster
     // ─────────────────────────────────────────────────────────────────────────
 
-    private func fingerCluster(scale: CGFloat, opacity: Double) -> some View {
-        let positions = fingerOffsets(count: fingerCount)
+    private func fingerCluster(scale: CGFloat, radialScale: CGFloat = 1.0, opacity: Double) -> some View {
+        let basePositions = (direction == .pinch || direction == .spread)
+            ? pinchFingerOffsets(count: fingerCount)
+            : fingerOffsets(count: fingerCount)
+        let positions = radialScale == 1.0
+            ? basePositions
+            : basePositions.map { CGPoint(x: $0.x * radialScale, y: $0.y * radialScale) }
 
         return ZStack {
             ForEach(0..<positions.count, id: \.self) { idx in
@@ -637,6 +671,25 @@ struct GestureAnimationView: View {
             }
         }
         .opacity(opacity)
+    }
+
+    /// Radial layout centered at the origin so pinch/spread converges/diverges symmetrically.
+    private func pinchFingerOffsets(count: Int) -> [CGPoint] {
+        switch count {
+        case 2:
+            return [
+                CGPoint(x: -14, y: 8),
+                CGPoint(x: 14, y: -8)
+            ]
+        case 3:
+            return [
+                CGPoint(x: -14, y: 11),
+                CGPoint(x: 0, y: -14),
+                CGPoint(x: 15, y: 8)
+            ]
+        default:
+            return fingerOffsets(count: count)
+        }
     }
 
     private var singleFingerDot: some View {

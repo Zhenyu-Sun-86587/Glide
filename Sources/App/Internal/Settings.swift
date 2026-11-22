@@ -9,6 +9,8 @@ enum GestureDirection: String, Codable, CaseIterable {
     case click           = "Click"
     case forceClick      = "Force Click"
     case tapHold         = "Tap & Hold"
+    case pinch           = "Pinch"
+    case spread          = "Spread"
     case swipeLeftRight  = "Left / Right"
     case swipeUpDown     = "Up / Down"
     case swipeLeft       = "Swipe Left"
@@ -16,9 +18,12 @@ enum GestureDirection: String, Codable, CaseIterable {
     case swipeUp         = "Swipe Up"
     case swipeDown       = "Swipe Down"
 
-    /// True for tap-style gestures (tap, normal click, force click, tap & hold) that
-    /// have no axis, speed, reciprocal or continuous behaviour.
-    var isClickLike: Bool { self == .tap || self == .click || self == .forceClick || self == .tapHold }
+    /// True for discrete non-swipe gestures (tap, click, force click, tap & hold,
+    /// pinch, spread) that have no swipe axis, speed tier, reciprocal or continuous mode.
+    var isClickLike: Bool {
+        self == .tap || self == .click || self == .forceClick || self == .tapHold
+            || self == .pinch || self == .spread
+    }
 
     /// Directions with a movement axis — the only ones with speed tiers.
     var hasSpeed: Bool { !isClickLike }
@@ -32,6 +37,8 @@ enum GestureDirection: String, Codable, CaseIterable {
             return [1, 3, 4, 5]
         case .forceClick:
             return [1, 2, 3, 4, 5]
+        case .pinch, .spread:
+            return [2, 3]
         case .swipeLeftRight, .swipeUpDown,
              .swipeLeft, .swipeRight, .swipeUp, .swipeDown:
             return [3, 4, 5]

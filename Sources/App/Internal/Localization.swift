@@ -90,6 +90,8 @@ extension GestureDirection {
         case .click:          return L("Click", "点按")
         case .forceClick:     return L("Force Click", "用力按压")
         case .tapHold:        return L("Tap & Hold", "轻触长按")
+        case .pinch:          return L("Pinch", "捏合")
+        case .spread:         return L("Spread", "张开")
         case .swipeLeftRight: return L("Left / Right", "左 / 右轻扫")
         case .swipeUpDown:    return L("Up / Down", "上 / 下轻扫")
         case .swipeLeft:      return L("Swipe Left", "向左轻扫")

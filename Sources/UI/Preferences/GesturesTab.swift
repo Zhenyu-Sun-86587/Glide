@@ -619,11 +619,19 @@ struct RuleEditor: View {
                                         .foregroundStyle(.secondary)
                                 }
                             } else if rule.fingers == 2 && rule.direction == .forceClick {
-                                Text(L("Land two fingers together and deep press. The selected zone uses their midpoint. Note: macOS Force Touch may treat a 2-finger press as Secondary Click instead of emitting stage 2 pressure on some hardware/settings.",
-                                       "双指同时落指并用力按压（按双指中点判定分区）。注意：在部分 macOS 辅助点按设置下，系统会将双指按压直接识别为右键，可能不产生二段压感事件。"))
+                                Text(L("Land two fingers together and deep press. The selected zone uses their midpoint. On Force Touch trackpads with Secondary Click enabled, Glide uses real hardware pressure + Taptic detent.",
+                                       "双指同时落指并用力按压（按双指中点判定分区）。在开启系统双指右键的 Force Touch 触控板上，Glide 会自动读取硬件真实压力并给出清脆二段震感。"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        } else if rule.direction == .pinch || rule.direction == .spread {
+                            Text(rule.fingers == 2
+                                 ? L("Pinch two fingers together or spread them apart anywhere on the trackpad (one-shot trigger; observes without blocking native zoom or scroll).",
+                                     "在触控板任意位置双指捏合或张开触发（单次触发；仅观察，不拦截原生缩放或滚动）。")
+                                 : L("Pinch three fingers together or spread them apart (one-shot trigger; mutually exclusive with 3-finger swipes and App Switcher).",
+                                     "三指捏合或张开触发（单次触发；与三指轻扫和应用切换器自动互斥）。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 } header: {
@@ -1134,6 +1142,8 @@ extension GestureDirection {
         case .click: return "hand.point.up.left"
         case .forceClick: return "hand.point.up.left.fill"
         case .tapHold: return "hand.tap.fill"
+        case .pinch: return "arrow.down.right.and.arrow.up.left"
+        case .spread: return "arrow.up.left.and.arrow.down.right"
         case .swipeLeftRight: return "arrow.left.and.right"
         case .swipeUpDown: return "arrow.up.and.down"
         case .swipeLeft: return "arrow.left"

@@ -1723,6 +1723,253 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[TEST-DISCRETE] EventClock, repeat presses without lifting, super-corner settle & 2F secondary Force Anywhere passed.")
         }
 
+        // 10. Stage 3: 2-finger & 3-finger Pinch/Spread, negative cases, Force coexistence, 3F swipe arbitration & YAML
+        do {
+            activeStart = nil
+            var pinchCfg = config
+            pinchCfg.verticalScale = 0.625
+
+            // 10a. 2-finger Pinch & Spread positive triggers + one-shot anti-jitter + natural asymmetric pinch
+            let rec2 = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerPinch: true, twoFingerSpread: true),
+                configuration: pinchCfg
+            )
+            rec2.reset(newBridgeGeneration: 50)
+
+            // Symmetric 2-finger Pinch (r0 = 0.15 -> 0.09, logScale = -0.51, dr = 0.06)
+            _ = rec2.ingest(frame: frame(gen: 50, t: 700.00, start: 700.00, host: 700.00,
+                                         contacts: [(1, 0.35, 0.50, 1.0), (2, 0.65, 0.50, 1.0)]))
+            check(rec2.ingest(frame: frame(gen: 50, t: 700.01, start: 700.00, host: 700.01,
+                                           contacts: [(1, 0.39, 0.50, 1.0), (2, 0.61, 0.50, 1.0)])).trigger == nil,
+                  "1st stability frame must not trigger 2F pinch yet")
+            check(rec2.ingest(frame: frame(gen: 50, t: 700.02, start: 700.00, host: 700.02,
+                                           contacts: [(1, 0.40, 0.50, 1.0), (2, 0.60, 0.50, 1.0)])).trigger == nil,
+                  "2nd stability frame must not trigger 2F pinch yet")
+            let p2 = rec2.ingest(frame: frame(gen: 50, t: 700.03, start: 700.00, host: 700.03,
+                                              contacts: [(1, 0.41, 0.50, 1.0), (2, 0.59, 0.50, 1.0)]))
+            check(p2.trigger == .pinch(fingers: 2), "3rd consistent frame must trigger 2-finger Pinch")
+            // Jittering outward immediately after Pinch in same session must NOT trigger Spread or repeat Pinch
+            check(rec2.ingest(frame: frame(gen: 50, t: 700.05, start: 700.00, host: 700.05,
+                                           contacts: [(1, 0.20, 0.50, 1.0), (2, 0.80, 0.50, 1.0)])).trigger == nil,
+                  "Consumed pinch session must not trigger Spread on rebound")
+            _ = rec2.ingest(frame: frame(gen: 50, t: 700.07, start: 700.00, host: 700.07, contacts: []))
+
+            // Asymmetric natural 2-finger Spread (thumb moves 25% of index)
+            _ = rec2.ingest(frame: frame(gen: 50, t: 701.00, start: 701.00, host: 701.00,
+                                         contacts: [(3, 0.44, 0.50, 1.0), (4, 0.56, 0.50, 1.0)]))
+            _ = rec2.ingest(frame: frame(gen: 50, t: 701.01, start: 701.00, host: 701.01,
+                                         contacts: [(3, 0.425, 0.50, 1.0), (4, 0.61, 0.50, 1.0)]))
+            _ = rec2.ingest(frame: frame(gen: 50, t: 701.02, start: 701.00, host: 701.02,
+                                         contacts: [(3, 0.42, 0.50, 1.0), (4, 0.625, 0.50, 1.0)]))
+            let s2 = rec2.ingest(frame: frame(gen: 50, t: 701.03, start: 701.00, host: 701.03,
+                                              contacts: [(3, 0.415, 0.50, 1.0), (4, 0.64, 0.50, 1.0)]))
+            check(s2.trigger == .spread(fingers: 2), "Natural asymmetric 2-finger Spread must trigger")
+            _ = rec2.ingest(frame: frame(gen: 50, t: 701.05, start: 701.00, host: 701.05, contacts: []))
+
+            // 10b. 2-finger negative cases: pure scroll/translation, pure rotation, single-finger move, 2->3->2, ID swap, jitter
+            // Pure translation (2-finger scroll)
+            _ = rec2.ingest(frame: frame(gen: 50, t: 702.00, start: 702.00, host: 702.00,
+                                         contacts: [(5, 0.40, 0.30, 1.0), (6, 0.60, 0.30, 1.0)]))
+            for step in 1...5 {
+                let dy = Float(step) * 0.04
+                let r = rec2.ingest(frame: frame(gen: 50, t: 702.00 + Double(step) * 0.01, start: 702.00, host: 702.00 + Double(step) * 0.01,
+                                                 contacts: [(5, 0.40, 0.30 + dy, 1.0), (6, 0.60, 0.30 + dy, 1.0)]))
+                check(r.trigger == nil, "Pure 2-finger translation/scroll must never trigger pinch/spread")
+            }
+            _ = rec2.ingest(frame: frame(gen: 50, t: 702.10, start: 702.00, host: 702.10, contacts: []))
+
+            // Pure rotation around center (constant physical radius)
+            let rotR: Float = 0.12
+            _ = rec2.ingest(frame: frame(gen: 50, t: 703.00, start: 703.00, host: 703.00,
+                                         contacts: [(7, 0.50 - rotR, 0.50, 1.0), (8, 0.50 + rotR, 0.50, 1.0)]))
+            for step in 1...5 {
+                let ang = Float(step) * 0.25
+                let dx = rotR * cos(ang)
+                let dy = (rotR * sin(ang)) / pinchCfg.verticalScale
+                let r = rec2.ingest(frame: frame(gen: 50, t: 703.00 + Double(step) * 0.01, start: 703.00, host: 703.00 + Double(step) * 0.01,
+                                                 contacts: [(7, 0.50 - dx, 0.50 - dy, 1.0), (8, 0.50 + dx, 0.50 + dy, 1.0)]))
+                check(r.trigger == nil, "Pure 2-finger rotation must never trigger pinch/spread")
+            }
+            _ = rec2.ingest(frame: frame(gen: 50, t: 703.10, start: 703.00, host: 703.10, contacts: []))
+
+            // Single-finger moves inward while the other stays completely stationary
+            _ = rec2.ingest(frame: frame(gen: 50, t: 704.00, start: 704.00, host: 704.00,
+                                         contacts: [(9, 0.30, 0.50, 1.0), (10, 0.70, 0.50, 1.0)]))
+            for step in 1...4 {
+                let r = rec2.ingest(frame: frame(gen: 50, t: 704.00 + Double(step) * 0.01, start: 704.00, host: 704.00 + Double(step) * 0.01,
+                                                 contacts: [(9, 0.30, 0.50, 1.0), (10, 0.70 - Float(step) * 0.04, 0.50, 1.0)]))
+                check(r.trigger == nil, "Single-finger movement with stationary partner must not trigger 2F pinch")
+            }
+            _ = rec2.ingest(frame: frame(gen: 50, t: 704.10, start: 704.00, host: 704.10, contacts: []))
+
+            // Contact count excursion 2 -> 3 -> 2 cancels 2F pinch
+            _ = rec2.ingest(frame: frame(gen: 50, t: 705.00, start: 705.00, host: 705.00,
+                                         contacts: [(11, 0.35, 0.50, 1.0), (12, 0.65, 0.50, 1.0)]))
+            _ = rec2.ingest(frame: frame(gen: 50, t: 705.01, start: 705.00, host: 705.01,
+                                         contacts: [(11, 0.35, 0.50, 1.0), (12, 0.65, 0.50, 1.0), (13, 0.50, 0.60, 1.0)]))
+            for step in 2...5 {
+                let r = rec2.ingest(frame: frame(gen: 50, t: 705.00 + Double(step) * 0.01, start: 705.00, host: 705.00 + Double(step) * 0.01,
+                                                 contacts: [(11, 0.42, 0.50, 1.0), (12, 0.58, 0.50, 1.0)]))
+                check(r.trigger == nil, "2->3->2 count excursion must permanently cancel 2F pinch until lift")
+            }
+            _ = rec2.ingest(frame: frame(gen: 50, t: 705.10, start: 705.00, host: 705.10, contacts: []))
+
+            // Threshold jitter reversing direction before 3 stability frames must not fire
+            _ = rec2.ingest(frame: frame(gen: 50, t: 706.00, start: 706.00, host: 706.00,
+                                         contacts: [(14, 0.35, 0.50, 1.0), (15, 0.65, 0.50, 1.0)]))
+            check(rec2.ingest(frame: frame(gen: 50, t: 706.01, start: 706.00, host: 706.01,
+                                           contacts: [(14, 0.40, 0.50, 1.0), (15, 0.60, 0.50, 1.0)])).trigger == nil, "Jitter frame 1")
+            check(rec2.ingest(frame: frame(gen: 50, t: 706.02, start: 706.00, host: 706.02,
+                                           contacts: [(14, 0.40, 0.50, 1.0), (15, 0.60, 0.50, 1.0)])).trigger == nil, "Jitter frame 2")
+            check(rec2.ingest(frame: frame(gen: 50, t: 706.03, start: 706.00, host: 706.03,
+                                           contacts: [(14, 0.36, 0.50, 1.0), (15, 0.64, 0.50, 1.0)])).trigger == nil,
+                  "Dip below threshold must reset stability counter")
+            check(rec2.ingest(frame: frame(gen: 50, t: 706.04, start: 706.00, host: 706.04,
+                                           contacts: [(14, 0.40, 0.50, 1.0), (15, 0.60, 0.50, 1.0)])).trigger == nil,
+                  "First frame after jitter dip must restart stability count at 1")
+            _ = rec2.ingest(frame: frame(gen: 50, t: 706.06, start: 706.00, host: 706.06, contacts: []))
+
+            // 10c. 2-finger Force Click + 2-finger Pinch coexistence
+            let rec2Both = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any], twoFingerPinch: true, twoFingerSpread: true),
+                configuration: pinchCfg
+            )
+            rec2Both.reset(newBridgeGeneration: 51)
+            // Pinch travels past 0.05 Force displacement limit and still triggers 2F Pinch, then blocks Force
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 710.00, start: 710.00, host: 710.00,
+                                             contacts: [(20, 0.30, 0.50, 1.0), (21, 0.70, 0.50, 1.0)]))
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 710.01, start: 710.00, host: 710.01,
+                                             contacts: [(20, 0.38, 0.50, 1.0), (21, 0.62, 0.50, 1.0)]))
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 710.02, start: 710.00, host: 710.02,
+                                             contacts: [(20, 0.40, 0.50, 1.0), (21, 0.60, 0.50, 1.0)]))
+            let coexPinch = rec2Both.ingest(frame: frame(gen: 51, t: 710.03, start: 710.00, host: 710.03,
+                                                         contacts: [(20, 0.42, 0.50, 1.0), (21, 0.58, 0.50, 1.0)]))
+            check(coexPinch.trigger == .pinch(fingers: 2), "2F Pinch must succeed past 0.05 Force displacement limit when both enabled")
+            check(rec2Both.notePressure(stage: 2, bridgeGeneration: 51, sessionStartUptime: 710.00, eventUptime: 710.05).trigger == nil,
+                  "Fired 2F Pinch must consume session and block Force Click")
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 710.08, start: 710.00, host: 710.08, contacts: []))
+            // Physical stage 1 cancels 2F Pinch and allows 2F Force Click
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 711.00, start: 711.00, host: 711.00,
+                                             contacts: [(22, 0.40, 0.50, 1.0), (23, 0.60, 0.50, 1.0)]))
+            _ = rec2Both.notePressure(stage: 1, bridgeGeneration: 51, sessionStartUptime: 711.00, eventUptime: 711.01)
+            let coexForce = rec2Both.notePressure(stage: 2, bridgeGeneration: 51, sessionStartUptime: 711.00, eventUptime: 711.04)
+            check(coexForce.trigger == .forceClick(fingers: 2, zone: .any, cx: 0.50, cy: 0.50),
+                  "Physical press must cancel 2F Pinch and still fire 2F Force Click")
+            _ = rec2Both.ingest(frame: frame(gen: 51, t: 711.08, start: 711.00, host: 711.08, contacts: []))
+
+            // 10d. 3-finger Pinch & Spread (simultaneous, staggered 1->2->3, inline collinear) + 3F swipe arbitration + negative cases
+            let rec3 = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(threeFingerPinch: true, threeFingerSpread: true),
+                configuration: pinchCfg
+            )
+            rec3.reset(newBridgeGeneration: 52)
+
+            // Simultaneous 3-finger triangular Pinch
+            _ = rec3.ingest(frame: frame(gen: 52, t: 720.00, start: 720.00, host: 720.00,
+                                         contacts: [(30, 0.35, 0.35, 1.0), (31, 0.65, 0.35, 1.0), (32, 0.50, 0.72, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 720.01, start: 720.00, host: 720.01,
+                                         contacts: [(30, 0.41, 0.41, 1.0), (31, 0.59, 0.41, 1.0), (32, 0.50, 0.62, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 720.02, start: 720.00, host: 720.02,
+                                         contacts: [(30, 0.43, 0.43, 1.0), (31, 0.57, 0.43, 1.0), (32, 0.50, 0.58, 1.0)]))
+            let p3 = rec3.ingest(frame: frame(gen: 52, t: 720.03, start: 720.00, host: 720.03,
+                                              contacts: [(30, 0.44, 0.44, 1.0), (31, 0.56, 0.44, 1.0), (32, 0.50, 0.56, 1.0)]))
+            check(p3.trigger == .pinch(fingers: 3), "3-finger triangular Pinch must trigger")
+            check(rec3.finishedSessionStart == 720.00, "Triggered 3F Pinch must mark session finished/consumed")
+            _ = rec3.ingest(frame: frame(gen: 52, t: 720.06, start: 720.00, host: 720.06, contacts: []))
+
+            // Staggered 1 -> 2 -> 3 inline collinear Spread (middle finger sits at centroid)
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.00, start: 721.00, host: 721.00,
+                                         contacts: [(33, 0.42, 0.50, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.02, start: 721.00, host: 721.02,
+                                         contacts: [(33, 0.42, 0.50, 1.0), (34, 0.50, 0.50, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.04, start: 721.00, host: 721.04,
+                                         contacts: [(33, 0.42, 0.50, 1.0), (34, 0.50, 0.50, 1.0), (35, 0.58, 0.50, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.06, start: 721.00, host: 721.06,
+                                         contacts: [(33, 0.35, 0.50, 1.0), (34, 0.50, 0.50, 1.0), (35, 0.65, 0.50, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.07, start: 721.00, host: 721.07,
+                                         contacts: [(33, 0.33, 0.50, 1.0), (34, 0.50, 0.50, 1.0), (35, 0.67, 0.50, 1.0)]))
+            let s3 = rec3.ingest(frame: frame(gen: 52, t: 721.08, start: 721.00, host: 721.08,
+                                              contacts: [(33, 0.31, 0.50, 1.0), (34, 0.50, 0.50, 1.0), (35, 0.69, 0.50, 1.0)]))
+            check(s3.trigger == .spread(fingers: 3), "Staggered 1->2->3 inline collinear Spread must trigger")
+            _ = rec3.ingest(frame: frame(gen: 52, t: 721.12, start: 721.00, host: 721.12, contacts: []))
+
+            // 3-finger pure swipe translation must NEVER trigger 3F pinch/spread
+            _ = rec3.ingest(frame: frame(gen: 52, t: 722.00, start: 722.00, host: 722.00,
+                                         contacts: [(36, 0.35, 0.30, 1.0), (37, 0.50, 0.35, 1.0), (38, 0.65, 0.30, 1.0)]))
+            for step in 1...5 {
+                let dy = Float(step) * 0.05
+                let r = rec3.ingest(frame: frame(gen: 52, t: 722.00 + Double(step) * 0.01, start: 722.00, host: 722.00 + Double(step) * 0.01,
+                                                 contacts: [(36, 0.35, 0.30 + dy, 1.0), (37, 0.50, 0.35 + dy, 1.0), (38, 0.65, 0.30 + dy, 1.0)]))
+                check(r.trigger == nil, "Pure 3-finger swipe must never trigger 3F pinch/spread")
+            }
+            _ = rec3.ingest(frame: frame(gen: 52, t: 722.10, start: 722.00, host: 722.10, contacts: []))
+
+            // 4th finger joining (3 -> 4 -> 3) must cancel 3F pinch immediately
+            _ = rec3.ingest(frame: frame(gen: 52, t: 723.00, start: 723.00, host: 723.00,
+                                         contacts: [(39, 0.35, 0.35, 1.0), (40, 0.65, 0.35, 1.0), (41, 0.50, 0.72, 1.0)]))
+            _ = rec3.ingest(frame: frame(gen: 52, t: 723.01, start: 723.00, host: 723.01,
+                                         contacts: [(39, 0.38, 0.38, 1.0), (40, 0.62, 0.38, 1.0), (41, 0.50, 0.66, 1.0), (42, 0.25, 0.25, 1.0)]))
+            for step in 2...5 {
+                let r = rec3.ingest(frame: frame(gen: 52, t: 723.00 + Double(step) * 0.01, start: 723.00, host: 723.00 + Double(step) * 0.01,
+                                                 contacts: [(39, 0.44, 0.44, 1.0), (40, 0.56, 0.44, 1.0), (41, 0.50, 0.56, 1.0)]))
+                check(r.trigger == nil, "3->4->3 thumb/4th-finger excursion must permanently cancel 3F pinch")
+            }
+            _ = rec3.ingest(frame: frame(gen: 52, t: 723.10, start: 723.00, host: 723.10, contacts: []))
+
+            // Legacy 3-finger swipe locking cancels 3F pinch mutually exclusively
+            _ = rec3.ingest(frame: frame(gen: 52, t: 724.00, start: 724.00, host: 724.00,
+                                         contacts: [(43, 0.35, 0.35, 1.0), (44, 0.65, 0.35, 1.0), (45, 0.50, 0.72, 1.0)]))
+            rec3.cancelThreeFingerPinch(reason: "legacy swipe locked")
+            for step in 1...4 {
+                let r = rec3.ingest(frame: frame(gen: 52, t: 724.00 + Double(step) * 0.01, start: 724.00, host: 724.00 + Double(step) * 0.01,
+                                                 contacts: [(43, 0.44, 0.44, 1.0), (44, 0.56, 0.44, 1.0), (45, 0.50, 0.56, 1.0)]))
+                check(r.trigger == nil, "Once legacy 3-finger swipe locks, 3F pinch must never trigger")
+            }
+            _ = rec3.ingest(frame: frame(gen: 52, t: 724.10, start: 724.00, host: 724.10, contacts: []))
+
+            // 10e. Stage 3 rules, finger gating, YAML round-trip & localization
+            let pinch2Rule = GestureRule(fingers: 2, direction: .pinch, action: .minimizeWindow)
+            let spread2Rule = GestureRule(fingers: 2, direction: .spread, action: .maximizeWindow)
+            let pinch3Rule = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop)
+            let spread3Rule = GestureRule(fingers: 3, direction: .spread, action: .missionControl)
+            let badPinch1 = GestureRule(fingers: 1, direction: .pinch, action: .showDesktop)
+            let badSpread4 = GestureRule(fingers: 4, direction: .spread, action: .showDesktop)
+            check(pinch2Rule.isActive && spread2Rule.isActive && pinch3Rule.isActive && spread3Rule.isActive,
+                  "All 4 Stage 3 pinch/spread rules (2F/3F) must be active")
+            check(!badPinch1.isActive && !badSpread4.isActive,
+                  "Unsupported finger counts (1F/4F) for pinch/spread must stay inactive")
+            check(pinch2Rule.matchSignature != spread2Rule.matchSignature && pinch3Rule.matchSignature != spread3Rule.matchSignature,
+                  "Pinch and Spread must have distinct match signatures")
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [pinch3Rule, spread3Rule]) == 3,
+                  "3-finger pinch/spread alone must keep minimum contact floor at 3")
+            check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [pinch2Rule, spread3Rule]) == 2,
+                  "Adding 2-finger pinch must request minimum contact floor 2")
+            check(!GestureRuleResolver.discreteGestureCapabilities(in: [pinch2Rule, spread3Rule]).observesPressureInput,
+                  "Pinch/spread rules alone must not enable unnecessary pressure observation")
+
+            var stage3Cfg = GlideConfig()
+            stage3Cfg.gestures = GlideConfig.gestures(from: [pinch2Rule, spread2Rule, pinch3Rule, spread3Rule])
+            let stage3YAML = GlideConfigSerializer.serialize(stage3Cfg)
+            guard let reparsedStage3 = GlideConfigParser.parse(yaml: stage3YAML) else {
+                check(false, "Stage 3 YAML failed to re-parse")
+                return
+            }
+            let rt3 = reparsedStage3.toRules().map(Settings.normalizedRule)
+            check(rt3.count == 4, "Stage 3 YAML round-trip must preserve all 4 rules")
+            check(rt3.contains { $0.fingers == 2 && $0.direction == .pinch && $0.action == .minimizeWindow },
+                  "YAML round-trip must preserve 2-finger Pinch")
+            check(rt3.contains { $0.fingers == 2 && $0.direction == .spread && $0.action == .maximizeWindow },
+                  "YAML round-trip must preserve 2-finger Spread")
+            check(rt3.contains { $0.fingers == 3 && $0.direction == .pinch && $0.action == .showDesktop },
+                  "YAML round-trip must preserve 3-finger Pinch")
+            check(rt3.contains { $0.fingers == 3 && $0.direction == .spread && $0.action == .missionControl },
+                  "YAML round-trip must preserve 3-finger Spread")
+            check(GestureDirection.pinch.rawValue == "Pinch" && GestureDirection.spread.rawValue == "Spread",
+                  "English rawValues for pinch/spread must stay stable")
+
+            print("[TEST-DISCRETE] Stage 3 2F/3F pinch/spread, negative cases, coexistence, 3F swipe arbitration & YAML passed.")
+        }
+
         verifyTrackPointFrames(check)
         print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 discrete gesture verification PASSED.")
     }

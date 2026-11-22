@@ -71,24 +71,32 @@ struct ContactFrameSnapshot: Equatable {
 
 /// Active rule capabilities queried by `DiscreteGestureRecognizer`.
 /// Covers Stage 1 (1-finger corner Tap/Hold), Stage 2 (1-finger corner Click/Force Click
-/// and 2-finger Force Click), and is extensible to Stage 3 (2/3-finger pinch/spread).
+/// and 2-finger Force Click), and Stage 3 (2-finger & 3-finger Pinch/Spread).
 struct DiscreteGestureCapabilities: Equatable {
     var tapZones: Set<TrackpadZone> = []
     var holdZones: Set<TrackpadZone> = []
     var clickZones: Set<TrackpadZone> = []
     var forceClickZones: Set<TrackpadZone> = []
     var twoFingerForceZones: Set<TrackpadZone> = []
+    var twoFingerPinch: Bool = false
+    var twoFingerSpread: Bool = false
+    var threeFingerPinch: Bool = false
+    var threeFingerSpread: Bool = false
 
     var needsOneFinger: Bool {
         !tapZones.isEmpty || !holdZones.isEmpty || !clickZones.isEmpty || !forceClickZones.isEmpty
     }
-    var needsTwoFingers: Bool { !twoFingerForceZones.isEmpty }
-    var isActive: Bool { needsOneFinger || needsTwoFingers }
-    var observesPressActions: Bool { !clickZones.isEmpty || !forceClickZones.isEmpty || needsTwoFingers }
+    var needsTwoFingerPinch: Bool { twoFingerPinch || twoFingerSpread }
+    var needsTwoFingers: Bool { !twoFingerForceZones.isEmpty || needsTwoFingerPinch }
+    var needsThreeFingerPinch: Bool { threeFingerPinch || threeFingerSpread }
+    var isActive: Bool { needsOneFinger || needsTwoFingers || needsThreeFingerPinch }
+    var observesPressActions: Bool { !clickZones.isEmpty || !forceClickZones.isEmpty || !twoFingerForceZones.isEmpty }
+    var observesPressureInput: Bool { needsOneFinger || !twoFingerForceZones.isEmpty }
 
     var minimumRequiredFingers: Int? {
         if needsOneFinger { return 1 }
         if needsTwoFingers { return 2 }
+        if needsThreeFingerPinch { return 3 }
         return nil
     }
 }
@@ -143,6 +151,30 @@ struct DiscreteGestureConfiguration: Equatable {
     var twoFingerSecondaryForceMinDelta: Float = 220.0
     /// Consecutive above-threshold frames (~8 ms each) required before triggering secondary-route 2-finger Force Click.
     var twoFingerSecondaryForceStabilitySamples: Int = 2
+    /// Maximum landing time gap (seconds) for staggered 3-finger pinch/spread starts.
+    var threeFingerSimultaneityWindow: TimeInterval = 0.18
+    /// Minimum baseline mean radius (pad-width units) required for pinch/spread.
+    var minPinchInitialRadius: Float = 0.015
+    /// Minimum relative log-scale magnitude (`abs(log(r / r0))`) for pinch/spread (~0.20 => 0.82x pinch / 1.22x spread).
+    var pinchLogScaleThreshold: Float = 0.20
+    /// Minimum absolute mean radius change (pad-width units) to prevent noise on tightly clustered fingers.
+    var minPinchRadialDelta: Float = 0.018
+    /// Maximum centroid translation (pad-width units) allowed during a pinch/spread gesture.
+    var maxPinchCentroidDisplacement: Float = 0.09
+    /// Minimum ratio of radial change to centroid movement (`abs(r - r0) / centroidMove`) to reject swipes/scrolls.
+    var pinchRadialToCentroidRatio: Float = 0.65
+    /// Minimum per-finger radial projection (pad-width units) along the intended pinch/spread direction.
+    var pinchMinFingerRadialMove: Float = 0.004
+    /// For 2-finger pinch/spread, minimum ratio of smaller-moving finger to larger-moving finger radial travel.
+    var pinchTwoFingerMinRatio: Float = 0.15
+    /// Maximum opposite radial movement (pad-width units) allowed on any finger before disqualifying.
+    var pinchMaxOpposingFingerRadial: Float = 0.012
+    /// Number of consecutive above-threshold frames agreeing on direction before firing pinch/spread.
+    var pinchStabilityFrames: Int = 3
+    /// Minimum elapsed device duration (seconds) before committing pinch/spread.
+    var pinchMinDuration: TimeInterval = 0.02
+    /// Maximum elapsed device duration (seconds) for a pinch/spread candidate before expiring.
+    var pinchMaxDuration: TimeInterval = 1.8
     /// Optional contact size ceiling for single-finger corner rejection.
     /// `nil` by default until calibrated against hardware; preserved in snapshots for future tuning.
     var maxSingleFingerCornerSize: Float? = nil
@@ -158,6 +190,8 @@ enum DiscreteGestureTrigger: Equatable {
     case tapHold(fingers: Int, zone: TrackpadZone)
     case click(fingers: Int, zone: TrackpadZone)
     case forceClick(fingers: Int, zone: TrackpadZone, cx: Float, cy: Float)
+    case pinch(fingers: Int)
+    case spread(fingers: Int)
 }
 
 struct DiscreteHoldSchedule: Equatable {
@@ -260,10 +294,42 @@ final class DiscreteGestureRecognizer {
         var lastTimestamp: TimeInterval
     }
 
+    private struct PendingThreeFingerStart {
+        let contactIDs: Set<Int32>
+        let startTimestamp: TimeInterval
+        var lastTimestamp: TimeInterval
+    }
+
+    private enum PinchDirection: Equatable {
+        case pinch
+        case spread
+    }
+
+    private struct PinchTracker {
+        let fingers: Int
+        let startTimestamp: TimeInterval
+        let startPositions: [Int32: (x: Float, y: Float)] // aspect-scaled physical positions
+        let startCentroid: (x: Float, y: Float)
+        let initialRadius: Float
+        let allowPinch: Bool
+        let allowSpread: Bool
+        var candidateDirection: PinchDirection?
+        var consistentFrames: Int
+    }
+
+    private struct ThreeFingerPinchSession {
+        let sessionID: UInt64
+        let bridgeGeneration: UInt64
+        let contactIDs: Set<Int32>
+        var lastTimestamp: TimeInterval
+        var tracker: PinchTracker
+    }
+
     private struct TwoFingerForceSession {
         let sessionID: UInt64
         let bridgeGeneration: UInt64
         let contactIDs: Set<Int32>
+        let landingTimestamp: TimeInterval
         var startPositions: [Int32: (x: Float, y: Float)]
         var latestPositions: [Int32: (x: Float, y: Float)]
         let pairStartUptime: TimeInterval
@@ -278,19 +344,25 @@ final class DiscreteGestureRecognizer {
         var sawSecondaryDown: Bool
         var everPhysicalPress: Bool
         var requiresStage1ForNextForce: Bool
+        var canForceClick: Bool
+        var pinchTracker: PinchTracker?
         var pressState: PressCycleState
     }
 
     private enum Phase {
         case idle
         case singleCornerCandidate(SingleCornerSession)
-        /// First contact landed outside a 1-finger corner while 2-finger Force Click is active;
-        /// waits within `twoFingerSimultaneityWindow` for a second contact to join.
+        /// First contact landed outside a 1-finger corner while 2/3-finger discrete rules are active;
+        /// waits within the simultaneity window for additional contacts to join.
         case singlePendingTwoFinger(PendingTwoFingerStart)
-        /// Two stable contacts landed simultaneously; listens for correlated hardware stage 2
-        /// or calibrated secondary-route hardware force crossing.
+        /// Two contacts landed while only 3-finger pinch/spread is active; waits briefly for a 3rd contact.
+        case twoPendingThreeFinger(PendingThreeFingerStart)
+        /// Two stable contacts landed simultaneously; tracks 2-finger Force Click and/or 2-finger Pinch/Spread
+        /// (and can promote to 3-finger Pinch/Spread if a 3rd contact joins before movement/press).
         case twoFingerForceCandidate(TwoFingerForceSession)
-        /// Terminal discrete action (e.g. stationary Hold) already fired in this touch session; ignore until all fingers lift.
+        /// Three stable contacts landed simultaneously; tracks 3-finger Pinch/Spread with swipe arbitration.
+        case threeFingerPinchCandidate(ThreeFingerPinchSession)
+        /// Terminal discrete action (e.g. stationary Hold or Pinch/Spread) already fired in this touch session; ignore until all fingers lift.
         case consumed
         /// Session disqualified; stay rejected until all fingers lift or a fresh session starts.
         case rejected
@@ -372,7 +444,8 @@ final class DiscreteGestureRecognizer {
     func ingest(frame: ContactFrameSnapshot,
                 externalOwnerActive: Bool = false,
                 reserveTap: Bool = false,
-                reserveHold: Bool = false) -> DiscreteRecognitionResult {
+                reserveHold: Bool = false,
+                legacySwipeClaimed: Bool = false) -> DiscreteRecognitionResult {
         var result = DiscreteRecognitionResult()
 
         guard frame.bridgeGeneration == currentBridgeGeneration, capabilities.isActive,
@@ -407,12 +480,27 @@ final class DiscreteGestureRecognizer {
         case .idle:
             guard frame.rawActiveCount > 0 else { return result }
 
-            if frame.rawActiveCount == 2, frame.contacts.count == 2 {
-                startTwoFingerSession(frame: frame)
+            if frame.rawActiveCount == 3, frame.contacts.count == 3 {
+                if capabilities.needsThreeFingerPinch && !legacySwipeClaimed {
+                    startThreeFingerPinchSession(frame: frame)
+                } else {
+                    reject(legacySwipeClaimed ? "legacy swipe claimed 3-finger session" : "3-finger discrete rules disabled")
+                }
                 return result
             }
 
-            // Multi-finger start (>2) or truncated frame disqualifies this session until all lift.
+            if frame.rawActiveCount == 2, frame.contacts.count == 2 {
+                if capabilities.needsTwoFingers {
+                    startTwoFingerSession(frame: frame)
+                } else if capabilities.needsThreeFingerPinch && !legacySwipeClaimed {
+                    startPendingThreeFinger(frame: frame)
+                } else {
+                    reject("2-finger discrete rules disabled")
+                }
+                return result
+            }
+
+            // Multi-finger start (>3) or truncated frame disqualifies this session until all lift.
             guard frame.rawActiveCount == 1, frame.contacts.count == 1 else {
                 reject("unsupported count or incomplete sample")
                 return result
@@ -481,9 +569,9 @@ final class DiscreteGestureRecognizer {
                 }
             }
 
-            // Not a configured 1-finger corner; if 2-finger Force Click is enabled and no press
-            // has already occurred on this lone finger, wait briefly for a second contact to join.
-            if capabilities.needsTwoFingers, validCoords {
+            // Not a configured 1-finger corner; if 2- or 3-finger discrete rules are enabled,
+            // wait briefly for additional contacts to join.
+            if (capabilities.needsTwoFingers || capabilities.needsThreeFingerPinch), validCoords {
                 phase = .singlePendingTwoFinger(PendingTwoFingerStart(
                     contactID: contact.id,
                     startTimestamp: frame.timestamp,
@@ -503,11 +591,14 @@ final class DiscreteGestureRecognizer {
                 reject("sensor timestamp regressed")
                 return result
             }
+            let maxWait = capabilities.needsThreeFingerPinch
+                ? max(configuration.twoFingerSimultaneityWindow, configuration.threeFingerSimultaneityWindow)
+                : configuration.twoFingerSimultaneityWindow
             if frame.rawActiveCount == 1, frame.contacts.count == 1 {
                 let contact = frame.contacts[0]
                 guard contact.id == pending.contactID,
                       (0...1).contains(contact.x), (0...1).contains(contact.y),
-                      (frame.timestamp - pending.startTimestamp) <= configuration.twoFingerSimultaneityWindow else {
+                      (frame.timestamp - pending.startTimestamp) <= maxWait else {
                     reject("leading finger changed or pair landing timed out")
                     return result
                 }
@@ -517,15 +608,70 @@ final class DiscreteGestureRecognizer {
             }
             if frame.rawActiveCount == 2, frame.contacts.count == 2 {
                 let dtDevice = frame.timestamp - pending.startTimestamp
-                guard dtDevice >= 0, dtDevice <= configuration.twoFingerSimultaneityWindow,
+                guard dtDevice >= 0, dtDevice <= maxWait,
                       frame.contacts.contains(where: { $0.id == pending.contactID }) else {
                     reject("late or replaced second landing")
                     return result
                 }
-                startTwoFingerSession(frame: frame)
+                if capabilities.needsTwoFingers, dtDevice <= configuration.twoFingerSimultaneityWindow {
+                    startTwoFingerSession(frame: frame)
+                } else if capabilities.needsThreeFingerPinch && !legacySwipeClaimed {
+                    startPendingThreeFinger(frame: frame, startTimestamp: pending.startTimestamp)
+                } else {
+                    reject("late or replaced second landing")
+                }
+                return result
+            }
+            if frame.rawActiveCount == 3, frame.contacts.count == 3,
+               capabilities.needsThreeFingerPinch, !legacySwipeClaimed {
+                let dtDevice = frame.timestamp - pending.startTimestamp
+                guard dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
+                      frame.contacts.contains(where: { $0.id == pending.contactID }) else {
+                    reject("late or replaced third landing")
+                    return result
+                }
+                startThreeFingerPinchSession(frame: frame)
                 return result
             }
             reject("unexpected count before pair")
+            return result
+
+        case .twoPendingThreeFinger(var pending):
+            if frame.rawActiveCount == 0 {
+                phase = .idle
+                return result
+            }
+            if legacySwipeClaimed {
+                reject("legacy swipe claimed 3-finger session")
+                return result
+            }
+            if frame.timestamp < pending.lastTimestamp {
+                reject("sensor timestamp regressed")
+                return result
+            }
+            if frame.rawActiveCount == 2, frame.contacts.count == 2 {
+                let ids = Set(frame.contacts.map(\.id))
+                guard ids == pending.contactIDs,
+                      (frame.timestamp - pending.startTimestamp) <= configuration.threeFingerSimultaneityWindow else {
+                    reject("pair changed or third landing timed out")
+                    return result
+                }
+                pending.lastTimestamp = frame.timestamp
+                phase = .twoPendingThreeFinger(pending)
+                return result
+            }
+            if frame.rawActiveCount == 3, frame.contacts.count == 3 {
+                let dtDevice = frame.timestamp - pending.startTimestamp
+                let ids = Set(frame.contacts.map(\.id))
+                guard dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
+                      pending.contactIDs.isSubset(of: ids) else {
+                    reject("late or replaced third landing")
+                    return result
+                }
+                startThreeFingerPinchSession(frame: frame)
+                return result
+            }
+            reject("unexpected count waiting for third finger")
             return result
 
         case .singleCornerCandidate(var session):
@@ -571,17 +717,35 @@ final class DiscreteGestureRecognizer {
                 return result
             }
 
-            // Second finger joined an unpressed 1-finger candidate within the simultaneity window:
-            // cancel 1-finger candidate and promote to 2-finger Force Click if configured.
+            // Additional finger(s) joined an unpressed 1-finger candidate within the simultaneity window:
+            // cancel 1-finger candidate and promote to 2-finger or 3-finger discrete session if configured.
             if frame.rawActiveCount == 2, frame.contacts.count == 2,
-               capabilities.needsTwoFingers, !session.everPhysicalPress, !session.pressState.isActive {
+               (capabilities.needsTwoFingers || capabilities.needsThreeFingerPinch),
+               !session.everPhysicalPress, !session.pressState.isActive {
                 result.cancelHold = true
                 let dtDevice = frame.timestamp - session.startTime
-                if dtDevice >= 0, dtDevice <= configuration.twoFingerSimultaneityWindow,
+                if capabilities.needsTwoFingers, dtDevice >= 0, dtDevice <= configuration.twoFingerSimultaneityWindow,
                    frame.contacts.contains(where: { $0.id == session.contactID }) {
                     startTwoFingerSession(frame: frame)
+                } else if capabilities.needsThreeFingerPinch && !legacySwipeClaimed,
+                          dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
+                          frame.contacts.contains(where: { $0.id == session.contactID }) {
+                    startPendingThreeFinger(frame: frame, startTimestamp: session.startTime)
                 } else {
                     reject("late or replaced second landing")
+                }
+                return result
+            }
+            if frame.rawActiveCount == 3, frame.contacts.count == 3,
+               capabilities.needsThreeFingerPinch, !legacySwipeClaimed,
+               !session.everPhysicalPress, !session.pressState.isActive {
+                result.cancelHold = true
+                let dtDevice = frame.timestamp - session.startTime
+                if dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
+                   frame.contacts.contains(where: { $0.id == session.contactID }) {
+                    startThreeFingerPinchSession(frame: frame)
+                } else {
+                    reject("late or replaced third landing")
                 }
                 return result
             }
@@ -718,6 +882,22 @@ final class DiscreteGestureRecognizer {
                 reject("pair timestamp regressed")
                 return result
             }
+            // Promote staggered 2 -> 3 landing to 3-finger Pinch/Spread if still unpressed and within window.
+            if frame.rawActiveCount == 3, frame.contacts.count == 3,
+               capabilities.needsThreeFingerPinch, !legacySwipeClaimed,
+               !session.everPhysicalPress, !session.pressState.isActive {
+                let dtDevice = frame.timestamp - session.landingTimestamp
+                let ids = Set(frame.contacts.map(\.id))
+                if dtDevice >= 0, dtDevice <= configuration.threeFingerSimultaneityWindow,
+                   session.contactIDs.isSubset(of: ids),
+                   session.maxCentroidDisplacement <= 0.03,
+                   session.maxFingerDisplacement <= 0.04 {
+                    startThreeFingerPinchSession(frame: frame)
+                } else {
+                    reject("pair contact count changed")
+                }
+                return result
+            }
             guard frame.rawActiveCount == 2, frame.contacts.count == 2 else {
                 result.cancelPressTimeout = session.pressState.isPressed
                 reject("pair contact count changed")
@@ -751,9 +931,34 @@ final class DiscreteGestureRecognizer {
                 }
             }
 
-            if session.maxCentroidDisplacement > configuration.twoFingerForceMaxCentroidDisplacement ||
-               session.maxFingerDisplacement > configuration.twoFingerForceMaxFingerDisplacement {
-                result.cancelPressTimeout = session.pressState.isPressed
+            if session.canForceClick,
+               (session.maxCentroidDisplacement > configuration.twoFingerForceMaxCentroidDisplacement ||
+                session.maxFingerDisplacement > configuration.twoFingerForceMaxFingerDisplacement) {
+                session.canForceClick = false
+                if session.pressState.isPressed { result.cancelPressTimeout = true }
+                session.pressState = .ready
+            }
+
+            // Evaluate 2-finger Pinch / Spread if active and no physical press has started.
+            if var tracker = session.pinchTracker, !session.everPhysicalPress, !session.pressState.isActive {
+                switch evaluatePinch(tracker: &tracker, contacts: frame.contacts, timestamp: frame.timestamp) {
+                case .triggered(let dir):
+                    if session.pressState.isPressed { result.cancelPressTimeout = true }
+                    consumeSession()
+                    result.trigger = (dir == .pinch) ? .pinch(fingers: 2) : .spread(fingers: 2)
+                    return result
+                case .disqualified(let reason):
+                    session.pinchTracker = nil
+                    if !session.canForceClick {
+                        reject(reason)
+                        return result
+                    }
+                case .tracking:
+                    session.pinchTracker = tracker
+                }
+            }
+
+            if !session.canForceClick && session.pinchTracker == nil {
                 reject("pair movement exceeded limit")
                 return result
             }
@@ -763,56 +968,96 @@ final class DiscreteGestureRecognizer {
                 : 0
             session.deviceSupportsForce = frame.deviceSupportsForce
             session.latestPairForce = pairForce
-            if case .ready = session.pressState {
-                session.prePressForce = pairForce
-            } else if case .pressed(let cycleID, let pressedAt, secondary: true, var baselineForce, var highForceFrames) = session.pressState,
-                      frame.deviceSupportsForce,
-                      frame.hostUptime >= pressedAt,
-                      frame.hostUptime < pressedAt + configuration.twoFingerForceMaxPressDuration {
-                if baselineForce <= 0 && pairForce > 0 && pairForce < configuration.twoFingerSecondaryForceThreshold {
-                    baselineForce = pairForce
-                }
-                let threshold = max(configuration.twoFingerSecondaryForceThreshold,
-                                    baselineForce + configuration.twoFingerSecondaryForceMinDelta)
-                if pairForce >= threshold {
-                    highForceFrames += 1
-                } else {
-                    highForceFrames = 0
-                }
-                let requiredSamples = max(1, configuration.twoFingerSecondaryForceStabilitySamples)
-                if highForceFrames >= requiredSamples {
-                    result.cancelPressTimeout = true
-                    session.requiresStage1ForNextForce = true
-                    lastConsumedStart = latestSessionStart
-                    session.pressState = .deepAwaitingRelease(cycleID: cycleID, pressedAtUptime: pressedAt)
-                    let zone = matchedTwoFingerForceZone(cx: cx, cy: cy)
-                    result.claimsPhysicalPress = zone != nil
-                    if let zone {
-                        AppLogger.diagnostic(String(
-                            format: "[Discrete] 2F secondary force crossing pairForce=%.1f baseline=%.1f threshold=%.1f zone=%@",
-                            pairForce, baselineForce, threshold, zone.rawValue
-                        ))
-                        result.trigger = .forceClick(fingers: 2, zone: zone, cx: cx, cy: cy)
-                        result.forceSource = .hardwareForceThreshold
-                    } else {
-                        AppLogger.diagnostic(String(
-                            format: "[Discrete] 2F secondary force crossing outside bound pair zone pairForce=%.1f",
-                            pairForce
-                        ))
+            if session.canForceClick {
+                if case .ready = session.pressState {
+                    session.prePressForce = pairForce
+                } else if case .pressed(let cycleID, let pressedAt, secondary: true, var baselineForce, var highForceFrames) = session.pressState,
+                          frame.deviceSupportsForce,
+                          frame.hostUptime >= pressedAt,
+                          frame.hostUptime < pressedAt + configuration.twoFingerForceMaxPressDuration {
+                    if baselineForce <= 0 && pairForce > 0 && pairForce < configuration.twoFingerSecondaryForceThreshold {
+                        baselineForce = pairForce
                     }
-                } else {
-                    session.pressState = .pressed(
-                        cycleID: cycleID,
-                        pressedAtUptime: pressedAt,
-                        secondary: true,
-                        baselineForce: baselineForce,
-                        highForceFrames: highForceFrames
-                    )
+                    let threshold = max(configuration.twoFingerSecondaryForceThreshold,
+                                        baselineForce + configuration.twoFingerSecondaryForceMinDelta)
+                    if pairForce >= threshold {
+                        highForceFrames += 1
+                    } else {
+                        highForceFrames = 0
+                    }
+                    let requiredSamples = max(1, configuration.twoFingerSecondaryForceStabilitySamples)
+                    if highForceFrames >= requiredSamples {
+                        result.cancelPressTimeout = true
+                        session.pinchTracker = nil
+                        session.requiresStage1ForNextForce = true
+                        lastConsumedStart = latestSessionStart
+                        session.pressState = .deepAwaitingRelease(cycleID: cycleID, pressedAtUptime: pressedAt)
+                        let zone = matchedTwoFingerForceZone(cx: cx, cy: cy)
+                        result.claimsPhysicalPress = zone != nil
+                        if let zone {
+                            AppLogger.diagnostic(String(
+                                format: "[Discrete] 2F secondary force crossing pairForce=%.1f baseline=%.1f threshold=%.1f zone=%@",
+                                pairForce, baselineForce, threshold, zone.rawValue
+                            ))
+                            result.trigger = .forceClick(fingers: 2, zone: zone, cx: cx, cy: cy)
+                            result.forceSource = .hardwareForceThreshold
+                        } else {
+                            AppLogger.diagnostic(String(
+                                format: "[Discrete] 2F secondary force crossing outside bound pair zone pairForce=%.1f",
+                                pairForce
+                            ))
+                        }
+                    } else {
+                        session.pressState = .pressed(
+                            cycleID: cycleID,
+                            pressedAtUptime: pressedAt,
+                            secondary: true,
+                            baselineForce: baselineForce,
+                            highForceFrames: highForceFrames
+                        )
+                    }
                 }
             }
 
             phase = .twoFingerForceCandidate(session)
             return result
+
+        case .threeFingerPinchCandidate(var session):
+            if frame.rawActiveCount == 0 {
+                phase = .idle
+                return result
+            }
+            if legacySwipeClaimed {
+                reject("legacy swipe locked")
+                return result
+            }
+            if frame.timestamp < session.lastTimestamp {
+                reject("3-finger timestamp regressed")
+                return result
+            }
+            guard frame.rawActiveCount == 3, frame.contacts.count == 3 else {
+                reject("3-finger contact count changed")
+                return result
+            }
+            let ids = Set(frame.contacts.map(\.id))
+            guard ids.count == 3, ids == session.contactIDs,
+                  frame.contacts.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else {
+                reject("3-finger IDs or coordinates changed")
+                return result
+            }
+            session.lastTimestamp = frame.timestamp
+            switch evaluatePinch(tracker: &session.tracker, contacts: frame.contacts, timestamp: frame.timestamp) {
+            case .triggered(let dir):
+                consumeSession()
+                result.trigger = (dir == .pinch) ? .pinch(fingers: 3) : .spread(fingers: 3)
+                return result
+            case .disqualified(let reason):
+                reject(reason)
+                return result
+            case .tracking:
+                phase = .threeFingerPinchCandidate(session)
+                return result
+            }
 
         case .consumed, .rejected:
             if frame.rawActiveCount == 0 {
@@ -831,13 +1076,24 @@ final class DiscreteGestureRecognizer {
             result.cancelHold = true
             if session.pressState.isPressed { result.cancelPressTimeout = true }
             reject(reason)
-        case .singlePendingTwoFinger, .twoFingerForceCandidate:
+        case .singlePendingTwoFinger, .twoPendingThreeFinger, .twoFingerForceCandidate, .threeFingerPinchCandidate:
             result.cancelPressTimeout = pressTimeout != nil
             reject(reason)
         case .idle, .consumed, .rejected:
             break
         }
         return result
+    }
+
+    /// Cancels an active 3-finger pinch/spread candidate when the legacy 3-finger swipe engine
+    /// locks or fires, guaranteeing mutual exclusion without affecting 1- or 2-finger sessions.
+    func cancelThreeFingerPinch(reason: String = "legacy swipe locked") {
+        switch phase {
+        case .threeFingerPinchCandidate, .twoPendingThreeFinger:
+            reject(reason)
+        default:
+            break
+        }
     }
 
     /// Notes an observed physical secondary button down (e.g. macOS 2-finger rightDown).
@@ -975,12 +1231,19 @@ final class DiscreteGestureRecognizer {
                     result.cancelHold = true
                 }
             }
-        case .singlePendingTwoFinger:
-            reject("pressure preceded second finger")
+        case .singlePendingTwoFinger, .twoPendingThreeFinger:
+            reject("pressure preceded multi-finger landing")
+        case .threeFingerPinchCandidate:
+            reject("physical pressure cancelled 3-finger pinch")
         case .twoFingerForceCandidate(var session):
             // Pressure recorded before the second landing cannot establish a
             // two-contact press, even if its AppKit delivery was delayed.
             guard eventUptime >= session.pairStartUptime else { return cancelCandidate(reason: "pressure before pair landing") }
+            guard session.canForceClick else {
+                reject("physical pressure cancelled 2-finger pinch")
+                return result
+            }
+            session.pinchTracker = nil
             switch session.pressState {
             case .deepAwaitingRelease:
                 // Ignore 2 -> 1 -> 2 bounce or repeated stage 1/2 until stage 0 release.
@@ -1289,11 +1552,21 @@ final class DiscreteGestureRecognizer {
             c0.id: (x: c0.x, y: c0.y),
             c1.id: (x: c1.x, y: c1.y),
         ]
+        let canForce = !capabilities.twoFingerForceZones.isEmpty
+        let pinchTracker: PinchTracker? = capabilities.needsTwoFingerPinch
+            ? makePinchTracker(contacts: frame.contacts, timestamp: frame.timestamp,
+                               allowPinch: capabilities.twoFingerPinch, allowSpread: capabilities.twoFingerSpread)
+            : nil
+        guard canForce || pinchTracker != nil else {
+            reject("2-finger baseline invalid for pinch and force disabled")
+            return
+        }
         let initialForce: Float = frame.deviceSupportsForce ? (max(0, c0.pressure) + max(0, c1.pressure)) : 0
         let session = TwoFingerForceSession(
             sessionID: nextSessionID,
             bridgeGeneration: frame.bridgeGeneration,
             contactIDs: [c0.id, c1.id],
+            landingTimestamp: frame.timestamp,
             startPositions: positions,
             latestPositions: positions,
             pairStartUptime: frame.hostUptime,
@@ -1308,10 +1581,215 @@ final class DiscreteGestureRecognizer {
             sawSecondaryDown: false,
             everPhysicalPress: false,
             requiresStage1ForNextForce: false,
+            canForceClick: canForce,
+            pinchTracker: pinchTracker,
             pressState: .ready
         )
         phase = .twoFingerForceCandidate(session)
-        AppLogger.diagnostic("[Discrete] pair ready session=\(latestSessionStart) landingGap=\(frame.landingInterval) zone=\(matchedTwoFingerForceZone(cx: cx, cy: cy)?.rawValue ?? "unbound")")
+        AppLogger.diagnostic("[Discrete] pair ready session=\(latestSessionStart) landingGap=\(frame.landingInterval) zone=\(matchedTwoFingerForceZone(cx: cx, cy: cy)?.rawValue ?? "unbound") pinch=\(pinchTracker != nil)")
+    }
+
+    private func startPendingThreeFinger(frame: ContactFrameSnapshot, startTimestamp: TimeInterval? = nil) {
+        let ids = Set(frame.contacts.map(\.id))
+        guard ids.count == 2,
+              frame.contacts.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else {
+            reject("invalid pair while waiting for 3rd finger")
+            return
+        }
+        phase = .twoPendingThreeFinger(PendingThreeFingerStart(
+            contactIDs: ids,
+            startTimestamp: startTimestamp ?? frame.timestamp,
+            lastTimestamp: frame.timestamp
+        ))
+    }
+
+    private func startThreeFingerPinchSession(frame: ContactFrameSnapshot) {
+        let hostGap = frame.hostUptime - frame.sessionStartUptime
+        guard capabilities.needsThreeFingerPinch,
+              !(frame.sessionStartUptime..<frame.hostUptime).contains(lastUnassociatedPress),
+              (0...configuration.threeFingerSimultaneityWindow).contains(frame.landingInterval),
+              (0...configuration.threeFingerSimultaneityWindow).contains(hostGap),
+              frame.contacts.count == 3 else {
+            reject("3-finger pinch disabled, prior press or late landing")
+            return
+        }
+        let ids = Set(frame.contacts.map(\.id))
+        guard ids.count == 3,
+              frame.contacts.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }),
+              let tracker = makePinchTracker(contacts: frame.contacts, timestamp: frame.timestamp,
+                                             allowPinch: capabilities.threeFingerPinch,
+                                             allowSpread: capabilities.threeFingerSpread) else {
+            reject("3-finger pinch baseline invalid")
+            return
+        }
+        nextSessionID &+= 1
+        phase = .threeFingerPinchCandidate(ThreeFingerPinchSession(
+            sessionID: nextSessionID,
+            bridgeGeneration: frame.bridgeGeneration,
+            contactIDs: ids,
+            lastTimestamp: frame.timestamp,
+            tracker: tracker
+        ))
+        AppLogger.diagnostic(String(format: "[Discrete] 3F pinch ready session=%.6f r0=%.4f", latestSessionStart, tracker.initialRadius))
+    }
+
+    private enum PinchEvaluation {
+        case tracking
+        case triggered(PinchDirection)
+        case disqualified(String)
+    }
+
+    private func makePinchTracker(contacts: [ContactSnapshot], timestamp: TimeInterval,
+                                  allowPinch: Bool, allowSpread: Bool) -> PinchTracker? {
+        guard allowPinch || allowSpread, contacts.count == 2 || contacts.count == 3 else { return nil }
+        let vScale = configuration.verticalScale
+        var positions: [Int32: (x: Float, y: Float)] = [:]
+        var sumX: Float = 0, sumY: Float = 0
+        for c in contacts {
+            let px = c.x
+            let py = c.y * vScale
+            guard px.isFinite && py.isFinite else { return nil }
+            positions[c.id] = (x: px, y: py)
+            sumX += px; sumY += py
+        }
+        let n = Float(contacts.count)
+        let cx = sumX / n, cy = sumY / n
+        var sumR: Float = 0
+        for p in positions.values {
+            sumR += hypot(p.x - cx, p.y - cy)
+        }
+        let r0 = sumR / n
+        guard r0.isFinite, r0 >= configuration.minPinchInitialRadius else { return nil }
+        return PinchTracker(
+            fingers: contacts.count,
+            startTimestamp: timestamp,
+            startPositions: positions,
+            startCentroid: (x: cx, y: cy),
+            initialRadius: r0,
+            allowPinch: allowPinch,
+            allowSpread: allowSpread,
+            candidateDirection: nil,
+            consistentFrames: 0
+        )
+    }
+
+    private func evaluatePinch(tracker: inout PinchTracker, contacts: [ContactSnapshot], timestamp: TimeInterval) -> PinchEvaluation {
+        let elapsed = timestamp - tracker.startTimestamp
+        guard elapsed >= 0 else { return .disqualified("pinch timestamp regressed") }
+        if elapsed > configuration.pinchMaxDuration {
+            return .disqualified(String(format: "pinch duration exceeded (%.3fs)", elapsed))
+        }
+
+        let vScale = configuration.verticalScale
+        var currentPositions: [Int32: (x: Float, y: Float)] = [:]
+        var sumX: Float = 0, sumY: Float = 0
+        for c in contacts {
+            let px = c.x
+            let py = c.y * vScale
+            guard px.isFinite && py.isFinite else { return .disqualified("non-finite pinch coordinates") }
+            currentPositions[c.id] = (x: px, y: py)
+            sumX += px; sumY += py
+        }
+        let n = Float(contacts.count)
+        let cx = sumX / n, cy = sumY / n
+        let centroidMove = hypot(cx - tracker.startCentroid.x, cy - tracker.startCentroid.y)
+        if centroidMove > configuration.maxPinchCentroidDisplacement {
+            return .disqualified(String(format: "pinch centroid moved too far (%.4f/%.4f)", centroidMove, configuration.maxPinchCentroidDisplacement))
+        }
+
+        var sumR: Float = 0
+        for p in currentPositions.values {
+            sumR += hypot(p.x - cx, p.y - cy)
+        }
+        let r = sumR / n
+        guard r.isFinite, r > 0.0005 else { return .tracking }
+
+        let logScale = log(r / tracker.initialRadius)
+        let radialDelta = abs(r - tracker.initialRadius)
+        guard logScale.isFinite else { return .disqualified("non-finite pinch scale") }
+
+        let direction: PinchDirection?
+        if logScale <= -configuration.pinchLogScaleThreshold && radialDelta >= configuration.minPinchRadialDelta {
+            direction = .pinch
+        } else if logScale >= configuration.pinchLogScaleThreshold && radialDelta >= configuration.minPinchRadialDelta {
+            direction = .spread
+        } else {
+            direction = nil
+        }
+
+        guard let dir = direction else {
+            tracker.candidateDirection = nil
+            tracker.consistentFrames = 0
+            return .tracking
+        }
+
+        // Radial change must compete with centroid translation (rejects scrolls/swipes).
+        guard radialDelta >= centroidMove * configuration.pinchRadialToCentroidRatio else {
+            tracker.candidateDirection = nil
+            tracker.consistentFrames = 0
+            return .tracking
+        }
+
+        // Verify genuine multi-finger radial motion (rejects pure rotation & single-finger drags).
+        let sign: Float = (dir == .spread) ? 1.0 : -1.0
+        var radialProjections: [Float] = []
+        for (id, startPos) in tracker.startPositions {
+            guard let curPos = currentPositions[id] else { return .disqualified("missing pinch contact ID") }
+            let rx0 = startPos.x - tracker.startCentroid.x
+            let ry0 = startPos.y - tracker.startCentroid.y
+            let r0i = hypot(rx0, ry0)
+            // Skip a finger seated directly on the initial centroid (e.g., middle finger in inline 3-finger posture).
+            guard r0i >= 0.005 else { continue }
+            let ux = rx0 / r0i
+            let uy = ry0 / r0i
+            let proj = ((curPos.x - startPos.x) * ux + (curPos.y - startPos.y) * uy) * sign
+            if proj < -configuration.pinchMaxOpposingFingerRadial {
+                tracker.candidateDirection = nil
+                tracker.consistentFrames = 0
+                return .tracking
+            }
+            radialProjections.append(proj)
+        }
+
+        let agreeingCount = radialProjections.filter { $0 >= configuration.pinchMinFingerRadialMove }.count
+        guard agreeingCount >= 2 else {
+            tracker.candidateDirection = nil
+            tracker.consistentFrames = 0
+            return .tracking
+        }
+        if tracker.fingers == 2, radialProjections.count == 2 {
+            let lo = min(radialProjections[0], radialProjections[1])
+            let hi = max(radialProjections[0], radialProjections[1])
+            guard hi > 0, (lo / hi) >= configuration.pinchTwoFingerMinRatio else {
+                tracker.candidateDirection = nil
+                tracker.consistentFrames = 0
+                return .tracking
+            }
+        }
+
+        // Reject if only the opposite direction is configured (prevent crossing into an unbound direction).
+        if (dir == .pinch && !tracker.allowPinch) || (dir == .spread && !tracker.allowSpread) {
+            tracker.candidateDirection = nil
+            tracker.consistentFrames = 0
+            return .tracking
+        }
+
+        if tracker.candidateDirection == dir {
+            tracker.consistentFrames += 1
+        } else {
+            tracker.candidateDirection = dir
+            tracker.consistentFrames = 1
+        }
+
+        if tracker.consistentFrames >= max(1, configuration.pinchStabilityFrames),
+           elapsed >= configuration.pinchMinDuration {
+            AppLogger.diagnostic(String(
+                format: "[Discrete] %dF %@ triggered logScale=%.3f dr=%.4f centroid=%.4f frames=%d",
+                tracker.fingers, dir == .pinch ? "pinch" : "spread", logScale, radialDelta, centroidMove, tracker.consistentFrames
+            ))
+            return .triggered(dir)
+        }
+        return .tracking
     }
 
     private func matchedTwoFingerForceZone(cx: Float, cy: Float) -> TrackpadZone? {
