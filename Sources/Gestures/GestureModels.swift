@@ -11,6 +11,30 @@ struct TouchFrameData {
     let cy: Float
     let spread: Float
     let coherence: Float
+    let bridgeGeneration: UInt64
+    let sessionStartUptime: TimeInterval
+    let rawActiveCount: Int32
+    let acquisitionSequence: UInt64
+
+    init(count: Int32,
+         cx: Float,
+         cy: Float,
+         spread: Float,
+         coherence: Float,
+         bridgeGeneration: UInt64 = 0,
+         sessionStartUptime: TimeInterval = 0,
+         rawActiveCount: Int32? = nil,
+         acquisitionSequence: UInt64 = 0) {
+        self.count = count
+        self.cx = cx
+        self.cy = cy
+        self.spread = spread
+        self.coherence = coherence
+        self.bridgeGeneration = bridgeGeneration
+        self.sessionStartUptime = sessionStartUptime
+        self.rawActiveCount = rawActiveCount ?? count
+        self.acquisitionSequence = acquisitionSequence
+    }
 }
 
 // ─────────────────────────────────────────────

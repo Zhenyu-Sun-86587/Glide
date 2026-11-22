@@ -936,11 +936,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "Lift older than last move must not fire Tap")
             check(rec.evaluateHoldTimer(sessionID: next.sessionID, bridgeGeneration: 2, now: 4.6) == nil, "Regressed lift cancels Hold")
             let queued = DiscreteFrameDelivery(frame(gen: 2, t: 2003, start: 5, contacts: point))
-            queued.observe(.pressure(stage: 1, secondary: false), at: 5.01) { _, _ in check(false, "Input overtook its queued frame") }
+            queued.observe(.pressure(stage: 1, behavior: .primary), at: 5.01) { _, _ in check(false, "Input overtook its queued frame") }
             _ = rec.ingest(frame: queued.frame)
             queued.didProcessFrame { input, uptime in
-                if case .pressure(let stage, let secondary) = input {
-                    check(rec.notePressure(stage: stage, secondary: secondary, bridgeGeneration: 2, sessionStartUptime: 5,
+                if case .pressure(let stage, let behavior) = input {
+                    check(rec.notePressure(stage: stage, pressureBehavior: behavior, bridgeGeneration: 2, sessionStartUptime: 5,
                                            eventUptime: uptime).cancelHold, "Queued pressure cancels Hold")
                 }
             }
@@ -1657,14 +1657,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Normal firm right-click (sum 180 -> 360) must NEVER trigger Force Click
             _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.00, start: 600.00, p0: 80, p1: 90))
             _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.02)
-            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.021)
+            _ = pairRec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.021)
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 600.04, start: 600.00, p0: 170, p1: 190)).trigger == nil,
                   "Normal firm 2-finger right-click below force threshold must not trigger Force Click")
             _ = pairRec.notePressure(stage: 0, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.08)
 
             // Intentional 2-finger secondary deep squeeze in center (sum 190 -> 620 -> 880) fires once with .hardwareForceThreshold
             _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.15)
-            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.151)
+            _ = pairRec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.151)
             // First above-threshold sample arms stability counter (needs 2 samples)
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 600.18, start: 600.00, p0: 300, p1: 320)).trigger == nil,
                   "Single-frame force spike must wait for stability sample")
@@ -1681,7 +1681,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = pairRec.notePressure(stage: 0, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.30)
             _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.31, start: 600.00, p0: 40, p1: 40))
             _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.40)
-            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.401)
+            _ = pairRec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 40, sessionStartUptime: 600.00, eventUptime: 600.401)
             _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.43, start: 600.00, p0: 340, p1: 360))
             let secForce2 = pairRec.ingest(frame: forceFrame(gen: 40, t: 600.44, start: 600.00, p0: 450, p1: 470))
             check(secForce2.trigger == .forceClick(fingers: 2, zone: .any, cx: 0.50, cy: 0.50)
@@ -1692,7 +1692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Heavy resting fingers (420) clicking softly to 560 must not false-trigger; squeezing to 700+ must trigger
             _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 602.00, start: 602.00, p0: 210, p1: 210))
             _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 602.00, eventUptime: 602.02)
-            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 602.00, eventUptime: 602.021)
+            _ = pairRec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 40, sessionStartUptime: 602.00, eventUptime: 602.021)
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 602.04, start: 602.00, p0: 280, p1: 280)).trigger == nil,
                   "Light delta (+140) above heavy resting baseline must not trigger")
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 602.05, start: 602.00, p0: 280, p1: 280)).trigger == nil,
@@ -1713,7 +1713,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             _ = pairRec.ingest(frame: forceFrame(gen: 40, t: 606.00, start: 606.00, supportsForce: false, p0: 100, p1: 100))
             _ = pairRec.noteSecondaryDown(bridgeGeneration: 40, sessionStartUptime: 606.00, eventUptime: 606.02)
-            _ = pairRec.notePressure(stage: 1, secondary: true, bridgeGeneration: 40, sessionStartUptime: 606.00, eventUptime: 606.021)
+            _ = pairRec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 40, sessionStartUptime: 606.00, eventUptime: 606.021)
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 606.04, start: 606.00, supportsForce: false, p0: 600, p1: 600)).trigger == nil,
                   "Device without Force Touch support must never fire secondary hardware force route")
             check(pairRec.ingest(frame: forceFrame(gen: 40, t: 606.05, start: 606.00, supportsForce: false, p0: 650, p1: 650)).trigger == nil,
@@ -1944,8 +1944,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "3-finger pinch/spread alone must keep minimum contact floor at 3")
             check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [pinch2Rule, spread3Rule]) == 2,
                   "Adding 2-finger pinch must request minimum contact floor 2")
-            check(!GestureRuleResolver.discreteGestureCapabilities(in: [pinch2Rule, spread3Rule]).observesPressureInput,
-                  "Pinch/spread rules alone must not enable unnecessary pressure observation")
+            let pinchOnlyCaps = GestureRuleResolver.discreteGestureCapabilities(in: [pinch2Rule, spread3Rule])
+            check(pinchOnlyCaps.observesPressureInput && !pinchOnlyCaps.observesPressActions,
+                  "Pinch-only configs must keep listen-only pressure observation active (M3) without enabling pointer press monitors")
 
             var stage3Cfg = GlideConfig()
             stage3Cfg.gestures = GlideConfig.gestures(from: [pinch2Rule, spread2Rule, pinch3Rule, spread3Rule])
@@ -1970,8 +1971,805 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[TEST-DISCRETE] Stage 3 2F/3F pinch/spread, negative cases, coexistence, 3F swipe arbitration & YAML passed.")
         }
 
+        // 11. End-to-End C-Callback-to-Swift-Engine Hardening Regressions (Codex Review H1–H5, M1–M7, L1–L2)
+        verifyStage3HardeningRegressions(check)
+
         verifyTrackPointFrames(check)
-        print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 discrete gesture verification PASSED.")
+        print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 + Stage 3 discrete gesture verification PASSED.")
+    }
+
+    @MainActor
+    private static func verifyStage3HardeningRegressions(_ check: (Bool, String) -> Void) {
+        func drainMain() {
+            var done = false
+            DispatchQueue.main.async { done = true }
+            let limit = Date(timeIntervalSinceNow: 1.0)
+            while !done && Date() < limit {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
+            }
+            check(done, "Main queue must drain test packets")
+        }
+
+        func pt(_ id: Int32, _ x: Float, _ y: Float, vx: Float = 0, vy: Float = 0, pressure: Float = 0) -> GLDTouchPoint {
+            GLDTouchPoint(identifier: id, state: 4, x: x, y: y, vx: vx, vy: vy, size: 1.0, pressure: pressure)
+        }
+
+        func inject(_ t: TimeInterval, _ contacts: [GLDTouchPoint]) {
+            contacts.withUnsafeBufferPointer { buf in
+                GLDTTestInjectFrame(buf.baseAddress, Int32(buf.count), t)
+            }
+        }
+
+        // --- H1 + H4: Direct C callback -> Swift recognizer across floors 1, 2, 3 ---
+        do {
+            final class CaptureBox {
+                var frames: [ContactFrameSnapshot] = []
+                var generation: UInt64 = 900
+            }
+            let box = CaptureBox()
+            let captureCallback: GLDTFrameCallback = { points, count, timestamp, startUptime, landingInterval, ctx in
+                guard let ctx else { return }
+                let b = Unmanaged<CaptureBox>.fromOpaque(ctx).takeUnretainedValue()
+                let list: [ContactSnapshot]
+                if let points, count > 0 {
+                    list = UnsafeBufferPointer(start: points, count: Int(count)).map {
+                        ContactSnapshot(id: $0.identifier, state: $0.state, x: $0.x, y: $0.y,
+                                        vx: $0.vx, vy: $0.vy, size: $0.size, pressure: $0.pressure)
+                    }
+                } else {
+                    list = []
+                }
+                let host = (landingInterval.isFinite && landingInterval >= 0) ? (startUptime + landingInterval) : startUptime
+                b.frames.append(ContactFrameSnapshot(
+                    bridgeGeneration: b.generation,
+                    timestamp: timestamp,
+                    sessionStartUptime: startUptime,
+                    hostUptime: host,
+                    landingInterval: landingInterval,
+                    rawActiveCount: Int(count),
+                    contacts: list,
+                    deviceSupportsForce: GLDTDeviceSupportsForce(),
+                    secondaryForceProfileSupported: GLDTDeviceSupportsCalibratedSecondaryForce()
+                ))
+            }
+
+            let rawBox = Unmanaged.passUnretained(box).toOpaque()
+            defer { GLDTTestDetach() }
+
+            // H1 across floors 1, 2, and 3:
+            for floor: Int32 in [1, 2, 3] {
+                box.generation += 1
+                check(GLDTTestAttach(captureCallback, rawBox, true, true, 142.67, 85.09), "GLDTTestAttach must succeed")
+                GLDTSetMinimumContactCount(floor, true)
+
+                var cfg = DiscreteGestureConfiguration()
+                cfg.verticalScale = Float(85.09 / 142.67)
+                let rec = DiscreteGestureRecognizer(
+                    capabilities: DiscreteGestureCapabilities(threeFingerPinch: true, threeFingerSpread: true),
+                    configuration: cfg
+                )
+                rec.reset(newBridgeGeneration: box.generation)
+
+                func runAndCollectTriggers() -> [DiscreteGestureTrigger] {
+                    let delivered = box.frames
+                    box.frames.removeAll()
+                    var triggers: [DiscreteGestureTrigger] = []
+                    for f in delivered {
+                        if let tr = rec.ingest(frame: f).trigger { triggers.append(tr) }
+                    }
+                    return triggers
+                }
+
+                // 1) Direct 0 -> [A,B,C] + pinch
+                let baseT = 100.0 + Double(floor) * 10.0
+                inject(baseT + 0.000, [pt(1, 0.35, 0.35), pt(2, 0.65, 0.35), pt(3, 0.50, 0.72)])
+                inject(baseT + 0.024, [pt(1, 0.42, 0.42), pt(2, 0.58, 0.42), pt(3, 0.50, 0.58)])
+                inject(baseT + 0.048, [pt(1, 0.43, 0.43), pt(2, 0.57, 0.43), pt(3, 0.50, 0.56)])
+                inject(baseT + 0.072, [pt(1, 0.44, 0.44), pt(2, 0.56, 0.44), pt(3, 0.50, 0.55)])
+                inject(baseT + 0.120, [])
+                check(runAndCollectTriggers() == [.pinch(fingers: 3)],
+                      "H1 floor \(floor): direct 0->3 landing must pass C bridge and trigger 3F Pinch")
+
+                // 2) Staggered [A] -> [A,B,C] (24ms) + spread
+                let t2 = baseT + 1.0
+                inject(t2 + 0.000, [pt(4, 0.42, 0.50)])
+                inject(t2 + 0.024, [pt(4, 0.42, 0.50), pt(5, 0.50, 0.50), pt(6, 0.58, 0.50)])
+                inject(t2 + 0.048, [pt(4, 0.34, 0.50), pt(5, 0.50, 0.50), pt(6, 0.66, 0.50)])
+                inject(t2 + 0.072, [pt(4, 0.32, 0.50), pt(5, 0.50, 0.50), pt(6, 0.68, 0.50)])
+                inject(t2 + 0.096, [pt(4, 0.30, 0.50), pt(5, 0.50, 0.50), pt(6, 0.70, 0.50)])
+                inject(t2 + 0.140, [])
+                check(runAndCollectTriggers() == [.spread(fingers: 3)],
+                      "H1 floor \(floor): 1->3 landing retaining original ID must trigger 3F Spread")
+
+                // 3) Staggered [A] -> [A,B] -> [A,B,C] (24ms steps) + spread
+                let t3 = baseT + 2.0
+                inject(t3 + 0.000, [pt(7, 0.42, 0.50)])
+                inject(t3 + 0.024, [pt(7, 0.42, 0.50), pt(8, 0.50, 0.50)])
+                inject(t3 + 0.048, [pt(7, 0.42, 0.50), pt(8, 0.50, 0.50), pt(9, 0.58, 0.50)])
+                inject(t3 + 0.072, [pt(7, 0.34, 0.50), pt(8, 0.50, 0.50), pt(9, 0.66, 0.50)])
+                inject(t3 + 0.096, [pt(7, 0.32, 0.50), pt(8, 0.50, 0.50), pt(9, 0.68, 0.50)])
+                inject(t3 + 0.120, [pt(7, 0.30, 0.50), pt(8, 0.50, 0.50), pt(9, 0.70, 0.50)])
+                inject(t3 + 0.160, [])
+                check(runAndCollectTriggers() == [.spread(fingers: 3)],
+                      "H1 floor \(floor): 1->2->3 landing retaining both IDs must trigger 3F Spread")
+
+                // 4) Hidden ID loss [A,B] -> [B] -> [B,C] -> [B,C,D] must return landingInterval < 0 and 0 triggers
+                let t4 = baseT + 3.0
+                inject(t4 + 0.000, [pt(10, 0.42, 0.50), pt(11, 0.50, 0.50)])
+                inject(t4 + 0.024, [pt(11, 0.50, 0.50)])
+                inject(t4 + 0.048, [pt(11, 0.50, 0.50), pt(12, 0.58, 0.50)])
+                inject(t4 + 0.072, [pt(11, 0.50, 0.50), pt(12, 0.58, 0.50), pt(13, 0.42, 0.50)])
+                inject(t4 + 0.096, [pt(11, 0.50, 0.50), pt(12, 0.68, 0.50), pt(13, 0.32, 0.50)])
+                inject(t4 + 0.120, [pt(11, 0.50, 0.50), pt(12, 0.70, 0.50), pt(13, 0.30, 0.50)])
+                inject(t4 + 0.144, [pt(11, 0.50, 0.50), pt(12, 0.72, 0.50), pt(13, 0.28, 0.50)])
+                inject(t4 + 0.180, [])
+                if let firstTriplet = box.frames.first(where: { $0.rawActiveCount == 3 }) {
+                    check(firstTriplet.landingInterval < 0,
+                          "H1 floor \(floor): hidden ID loss [A,B]->[B]->[B,C]->[B,C,D] must report negative landingInterval")
+                }
+                check(runAndCollectTriggers().isEmpty,
+                      "H1 floor \(floor): hidden ID loss must never trigger 3F Spread")
+
+                // 5) Same-frame ID swap [A,B] -> [B,C] -> [B,C,D] must also be rejected
+                let t5 = baseT + 4.0
+                inject(t5 + 0.000, [pt(20, 0.42, 0.50), pt(21, 0.50, 0.50)])
+                inject(t5 + 0.024, [pt(21, 0.50, 0.50), pt(22, 0.58, 0.50)])
+                inject(t5 + 0.048, [pt(21, 0.50, 0.50), pt(22, 0.58, 0.50), pt(23, 0.42, 0.50)])
+                inject(t5 + 0.072, [pt(21, 0.50, 0.50), pt(22, 0.68, 0.50), pt(23, 0.32, 0.50)])
+                inject(t5 + 0.096, [pt(21, 0.50, 0.50), pt(22, 0.70, 0.50), pt(23, 0.30, 0.50)])
+                inject(t5 + 0.120, [pt(21, 0.50, 0.50), pt(22, 0.72, 0.50), pt(23, 0.28, 0.50)])
+                inject(t5 + 0.160, [])
+                check(runAndCollectTriggers().isEmpty,
+                      "H1 floor \(floor): same-frame ID swap [A,B]->[B,C]->[B,C,D] must never trigger")
+
+                // 6) Excursion above 3 ([A,B] -> [A,B,C,D] -> [A,B,C]) must stay rejected
+                let t6 = baseT + 5.0
+                inject(t6 + 0.000, [pt(30, 0.42, 0.50), pt(31, 0.50, 0.50)])
+                inject(t6 + 0.024, [pt(30, 0.42, 0.50), pt(31, 0.50, 0.50), pt(32, 0.58, 0.50), pt(33, 0.50, 0.70)])
+                inject(t6 + 0.048, [pt(30, 0.42, 0.50), pt(31, 0.50, 0.50), pt(32, 0.58, 0.50)])
+                inject(t6 + 0.072, [pt(30, 0.32, 0.50), pt(31, 0.50, 0.50), pt(32, 0.68, 0.50)])
+                inject(t6 + 0.096, [pt(30, 0.30, 0.50), pt(31, 0.50, 0.50), pt(32, 0.70, 0.50)])
+                inject(t6 + 0.120, [pt(30, 0.28, 0.50), pt(31, 0.50, 0.50), pt(32, 0.72, 0.50)])
+                inject(t6 + 0.160, [])
+                check(runAndCollectTriggers().isEmpty,
+                      "H1 floor \(floor): excursion above 3 must stay rejected until all-up")
+
+                GLDTTestDetach()
+            }
+
+            // H4: Stationary confirmation plateaus (2F Spread, 3F Pinch, 2F Force plateau & small <15 force crossing)
+            box.generation += 1
+            check(GLDTTestAttach(captureCallback, rawBox, true, true, 150.0, 93.75), "GLDTTestAttach for H4")
+            GLDTSetMinimumContactCount(2, true)
+            box.frames.removeAll()
+            // 2F Spread baseline + 12 identical stationary spread samples 24ms apart
+            inject(200.000, [pt(1, 0.45, 0.50), pt(2, 0.55, 0.50)])
+            for step in 1...12 {
+                inject(200.000 + Double(step) * 0.024, [pt(1, 0.36, 0.50), pt(2, 0.64, 0.50)])
+            }
+            inject(200.350, [])
+            let delivered2FSpread = box.frames
+            check(delivered2FSpread.count >= 5 && delivered2FSpread.count <= 10,
+                  "H4: stationary 2F spread plateau must forward bounded confirmation samples then stay silent (got \(delivered2FSpread.count))")
+            let recH4 = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any], twoFingerSpread: true, threeFingerPinch: true)
+            )
+            recH4.reset(newBridgeGeneration: box.generation)
+            var spreadTriggered = false
+            for f in delivered2FSpread {
+                if recH4.ingest(frame: f).trigger == .spread(fingers: 2) { spreadTriggered = true }
+            }
+            check(spreadTriggered, "H4: stationary 2F Spread plateau through C bridge must confirm and trigger")
+
+            // Stationary 2F Force plateau: 150 -> 12 identical 600 frames
+            box.frames.removeAll()
+            inject(205.000, [pt(1, 0.45, 0.50, pressure: 75), pt(2, 0.55, 0.50, pressure: 75)])
+            for step in 1...12 {
+                inject(205.000 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 300), pt(2, 0.55, 0.50, pressure: 300)])
+            }
+            inject(205.350, [])
+            let deliveredForcePlateau = box.frames
+            check(deliveredForcePlateau.count >= 4 && deliveredForcePlateau.count <= 10,
+                  "H4: stationary 600-unit force plateau must forward bounded confirmation ticks then stay silent (got \(deliveredForcePlateau.count))")
+            var forcePlateauTriggered = false
+            for (idx, f) in deliveredForcePlateau.enumerated() {
+                if idx == 1 {
+                    _ = recH4.noteSecondaryDown(bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.01)
+                    _ = recH4.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.011)
+                }
+                let r = recH4.ingest(frame: f)
+                if case .forceClick(fingers: 2, _, _, _) = r.trigger { forcePlateauTriggered = true }
+            }
+            check(forcePlateauTriggered, "H4: stationary 600-unit 2F force plateau must confirm and trigger Force Click")
+
+            // Small threshold crossing (< 15 units): 542 -> 552 -> 552
+            box.frames.removeAll()
+            inject(210.000, [pt(1, 0.45, 0.50, pressure: 75), pt(2, 0.55, 0.50, pressure: 75)])
+            inject(210.024, [pt(1, 0.45, 0.50, pressure: 271), pt(2, 0.55, 0.50, pressure: 271)]) // 542
+            inject(210.048, [pt(1, 0.45, 0.50, pressure: 276), pt(2, 0.55, 0.50, pressure: 276)]) // 552 (+10 < 15!)
+            inject(210.072, [pt(1, 0.45, 0.50, pressure: 276), pt(2, 0.55, 0.50, pressure: 276)]) // 552 stationary confirm
+            inject(210.120, [])
+            var smallCrossingTriggered = false
+            for (idx, f) in box.frames.enumerated() {
+                if idx == 1 {
+                    _ = recH4.noteSecondaryDown(bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.01)
+                    _ = recH4.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 0.011)
+                }
+                if case .forceClick(fingers: 2, _, _, _) = recH4.ingest(frame: f).trigger {
+                    smallCrossingTriggered = true
+                }
+            }
+            check(smallCrossingTriggered, "H4: small <15-unit force crossing across 550 must be forwarded and trigger Force Click")
+
+            // Stationary 3F Pinch plateau at floor 3
+            GLDTSetMinimumContactCount(3, true)
+            box.frames.removeAll()
+            inject(215.000, [pt(1, 0.35, 0.35), pt(2, 0.65, 0.35), pt(3, 0.50, 0.72)])
+            for step in 1...12 {
+                inject(215.000 + Double(step) * 0.024, [pt(1, 0.43, 0.43), pt(2, 0.57, 0.43), pt(3, 0.50, 0.56)])
+            }
+            inject(215.350, [])
+            var pinch3PlateauTriggered = false
+            for f in box.frames {
+                if recH4.ingest(frame: f).trigger == .pinch(fingers: 3) { pinch3PlateauTriggered = true }
+            }
+            check(pinch3PlateauTriggered, "H4: stationary 3F Pinch plateau at floor 3 must confirm and trigger")
+            GLDTTestDetach()
+            print("[TEST-DISCRETE] H1 & H4 C-bridge landing-set & stationary confirmation replays passed.")
+        }
+
+        // --- H5 + M6: Secondary Force Click route attribution & unknown/external hardware profile ---
+        do {
+            let rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any])
+            )
+            rec.reset(newBridgeGeneration: 950)
+
+            func f2(_ t: TimeInterval, start: TimeInterval, p0: Float, p1: Float, builtInProfile: Bool = true) -> ContactFrameSnapshot {
+                ContactFrameSnapshot(
+                    bridgeGeneration: 950, timestamp: t, sessionStartUptime: start, hostUptime: t,
+                    landingInterval: t - start, rawActiveCount: 2,
+                    contacts: [
+                        ContactSnapshot(id: 1, state: 4, x: 0.45, y: 0.50, vx: 0, vy: 0, size: 1, pressure: p0),
+                        ContactSnapshot(id: 2, state: 4, x: 0.55, y: 0.50, vx: 0, vy: 0, size: 1, pressure: p1),
+                    ],
+                    deviceSupportsForce: true,
+                    secondaryForceProfileSupported: builtInProfile
+                )
+            }
+            func up(_ t: TimeInterval, start: TimeInterval) -> ContactFrameSnapshot {
+                ContactFrameSnapshot(bridgeGeneration: 950, timestamp: t, sessionStartUptime: start, hostUptime: t,
+                                     landingInterval: t - start, rawActiveCount: 0, contacts: [], deviceSupportsForce: true)
+            }
+
+            // 1) Unknown pressure behavior WITHOUT rightDown must NEVER fire hardware-force trigger
+            _ = rec.ingest(frame: f2(10.00, start: 10.00, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 10.00, eventUptime: 10.02)
+            check(rec.ingest(frame: f2(10.04, start: 10.00, p0: 300, p1: 300)).trigger == nil, "H5: unknown stage 1 without rightDown (sample 1)")
+            check(rec.ingest(frame: f2(10.06, start: 10.00, p0: 325, p1: 325)).trigger == nil,
+                  "H5: unknown pressure without rightDown must NEVER synthesize hardware force detent")
+            // Native stage 2 still works
+            let nativeAfterUnknown = rec.notePressure(stage: 2, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 10.00, eventUptime: 10.08)
+            check(nativeAfterUnknown.trigger != nil && nativeAfterUnknown.forceSource == .nativeStage2,
+                  "H5: native stage 2 must still work when route was unconfirmed")
+            _ = rec.ingest(frame: up(10.12, start: 10.00))
+
+            // 2) Primary stage 1 + unrelated external mouse rightDown must NEVER upgrade to secondary hardware force
+            _ = rec.ingest(frame: f2(11.00, start: 11.00, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .primary, bridgeGeneration: 950, sessionStartUptime: 11.00, eventUptime: 11.02)
+            _ = rec.noteSecondaryDown(bridgeGeneration: 950, sessionStartUptime: 11.00, eventUptime: 11.025)
+            check(rec.ingest(frame: f2(11.04, start: 11.00, p0: 320, p1: 320)).trigger == nil, "H5: primary + rightDown sample 1")
+            check(rec.ingest(frame: f2(11.06, start: 11.00, p0: 350, p1: 350)).trigger == nil,
+                  "H5: external mouse rightDown during primary trackpad press must NEVER synthesize secondary detent")
+            // Unrelated mouse rightUp must not close the primary press either, and late native stage 2 still fires
+            _ = rec.noteMouseUp(secondary: true, bridgeGeneration: 950, sessionStartUptime: 11.00, eventUptime: 11.07)
+            let nativePrimary = rec.notePressure(stage: 2, pressureBehavior: .primary, bridgeGeneration: 950, sessionStartUptime: 11.00, eventUptime: 11.08)
+            check(nativePrimary.trigger != nil && nativePrimary.forceSource == .nativeStage2,
+                  "H5: native stage 2 after primary press + unrelated mouse right click must still fire natively")
+            _ = rec.ingest(frame: up(11.12, start: 11.00))
+
+            // 3) Unrelated mouse rightDown BEFORE primary stage 1 must also stay native-only
+            _ = rec.ingest(frame: f2(12.00, start: 12.00, p0: 80, p1: 80))
+            _ = rec.noteSecondaryDown(bridgeGeneration: 950, sessionStartUptime: 12.00, eventUptime: 12.015)
+            _ = rec.notePressure(stage: 1, pressureBehavior: .primary, bridgeGeneration: 950, sessionStartUptime: 12.00, eventUptime: 12.02)
+            _ = rec.ingest(frame: f2(12.04, start: 12.00, p0: 340, p1: 340))
+            check(rec.ingest(frame: f2(12.06, start: 12.00, p0: 360, p1: 360)).trigger == nil,
+                  "H5: prior unrelated rightDown must not hijack primary stage 1")
+            _ = rec.ingest(frame: up(12.10, start: 12.00))
+
+            // 4) Legitimate Order B: stage 1 (.unknown) BEFORE rightDown (within 80ms) -> fires .hardwareForceThreshold
+            _ = rec.ingest(frame: f2(13.00, start: 13.00, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.00, eventUptime: 13.020)
+            _ = rec.noteSecondaryDown(bridgeGeneration: 950, sessionStartUptime: 13.00, eventUptime: 13.025)
+            _ = rec.ingest(frame: f2(13.04, start: 13.00, p0: 300, p1: 300))
+            let orderB = rec.ingest(frame: f2(13.06, start: 13.00, p0: 330, p1: 330))
+            check(orderB.trigger != nil && orderB.forceSource == .hardwareForceThreshold,
+                  "H5: legitimate stage 1 (.unknown) followed by rightDown within 80ms must fire hardware force click")
+            _ = rec.ingest(frame: up(13.10, start: 13.00))
+
+            // 5) M6: External / unknown trackpad profile (secondaryForceProfileSupported = false) stays native-stage-only
+            _ = rec.ingest(frame: f2(14.00, start: 14.00, p0: 80, p1: 80, builtInProfile: false))
+            _ = rec.noteSecondaryDown(bridgeGeneration: 950, sessionStartUptime: 14.00, eventUptime: 14.020)
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 14.00, eventUptime: 14.022)
+            _ = rec.ingest(frame: f2(14.04, start: 14.00, p0: 320, p1: 320, builtInProfile: false))
+            check(rec.ingest(frame: f2(14.06, start: 14.00, p0: 360, p1: 360, builtInProfile: false)).trigger == nil,
+                  "M6: unknown/external trackpad profile must stay native-stage-only")
+            let extNative = rec.notePressure(stage: 2, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 14.00, eventUptime: 14.08)
+            check(extNative.trigger != nil && extNative.forceSource == .nativeStage2,
+                  "M6: external trackpad must still fire on native stage 2")
+            _ = rec.ingest(frame: up(14.12, start: 14.00))
+            print("[TEST-DISCRETE] H5 & M6 secondary-route attribution & hardware profile boundary passed.")
+        }
+
+        // --- M3, M4, M7, L1, L2 recognizer & utility checks ---
+        do {
+            // M3: pinch-only stage 1 pressure cancels armed 2F & 3F pinch
+            let pinchOnlyRec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerPinch: true, threeFingerPinch: true)
+            )
+            pinchOnlyRec.reset(newBridgeGeneration: 960)
+            let snap2 = ContactFrameSnapshot(
+                bridgeGeneration: 960, timestamp: 1.0, sessionStartUptime: 1.0, hostUptime: 1.0, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.35, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.65, y: 0.50, vx: 0, vy: 0, size: 1),
+                ])
+            _ = pinchOnlyRec.ingest(frame: snap2)
+            _ = pinchOnlyRec.notePressure(stage: 1, pressureBehavior: .primary, bridgeGeneration: 960, sessionStartUptime: 1.0, eventUptime: 1.01)
+            for step in 1...4 {
+                let f = ContactFrameSnapshot(
+                    bridgeGeneration: 960, timestamp: 1.01 + Double(step) * 0.01, sessionStartUptime: 1.0, hostUptime: 1.01 + Double(step) * 0.01,
+                    landingInterval: 0.01 + Double(step) * 0.01, rawActiveCount: 2,
+                    contacts: [
+                        ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 2, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ])
+                check(pinchOnlyRec.ingest(frame: f).trigger == nil, "M3: stage 1 pressure must cancel 2F Pinch in pinch-only mode")
+            }
+            _ = pinchOnlyRec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 960, timestamp: 1.1, sessionStartUptime: 1.0, hostUptime: 1.1, landingInterval: 0.1, rawActiveCount: 0, contacts: []))
+
+            // M4: Mixed 2F+3F pinch caps must NOT break staggered 3F Spread on tight initial pair OR 150-180ms pair gap
+            let mixedRec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerPinch: true, twoFingerSpread: true, threeFingerPinch: true, threeFingerSpread: true)
+            )
+            mixedRec.reset(newBridgeGeneration: 961)
+            // Case 4a: Tight pair (0.450, 0.451 => r0 = 0.0005 < 0.015) followed by 3rd finger at 100ms -> 3F Spread
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 20.00, sessionStartUptime: 20.00, hostUptime: 20.00, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.450, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.451, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 20.10, sessionStartUptime: 20.00, hostUptime: 20.10, landingInterval: 0.10,
+                rawActiveCount: 3, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 3, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            var m4TightTriggered = false
+            for step in 1...4 {
+                let t = 20.10 + Double(step) * 0.02
+                let r = mixedRec.ingest(frame: ContactFrameSnapshot(
+                    bridgeGeneration: 961, timestamp: t, sessionStartUptime: 20.00, hostUptime: t, landingInterval: t - 20.00,
+                    rawActiveCount: 3, contacts: [
+                        ContactSnapshot(id: 1, state: 4, x: 0.30, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 3, state: 4, x: 0.70, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ]))
+                if r.trigger == .spread(fingers: 3) { m4TightTriggered = true }
+            }
+            check(m4TightTriggered, "M4: tight initial pair with 2F+3F caps must still promote to staggered 3F Spread")
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 961, timestamp: 20.30, sessionStartUptime: 20.00, hostUptime: 20.30, landingInterval: 0.30, rawActiveCount: 0, contacts: []))
+
+            // Case 4b: First visible pair at 160ms (between 150ms and 180ms), 3rd finger at 170ms -> 3F Spread
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 21.16, sessionStartUptime: 21.00, hostUptime: 21.16, landingInterval: 0.16,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 4, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 5, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 961, timestamp: 21.17, sessionStartUptime: 21.00, hostUptime: 21.17, landingInterval: 0.17,
+                rawActiveCount: 3, contacts: [
+                    ContactSnapshot(id: 4, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 5, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 6, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            var m4GapTriggered = false
+            for step in 1...4 {
+                let t = 21.17 + Double(step) * 0.02
+                let r = mixedRec.ingest(frame: ContactFrameSnapshot(
+                    bridgeGeneration: 961, timestamp: t, sessionStartUptime: 21.00, hostUptime: t, landingInterval: t - 21.00,
+                    rawActiveCount: 3, contacts: [
+                        ContactSnapshot(id: 4, state: 4, x: 0.30, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 5, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 6, state: 4, x: 0.70, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ]))
+                if r.trigger == .spread(fingers: 3) { m4GapTriggered = true }
+            }
+            check(m4GapTriggered, "M4: pair landing at 160ms with 2F+3F caps must promote to 3F Spread at 170ms")
+            _ = mixedRec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 961, timestamp: 21.40, sessionStartUptime: 21.00, hostUptime: 21.40, landingInterval: 0.40, rawActiveCount: 0, contacts: []))
+
+            // M7: Vertical physical travel parity (dy = 0.048 at vScale = 0.625 => 0.030 physical <= 0.040 promotion guard)
+            var m7Cfg = DiscreteGestureConfiguration()
+            m7Cfg.verticalScale = 0.625
+            let m7Rec = DiscreteGestureRecognizer(
+                capabilities: DiscreteGestureCapabilities(twoFingerForceZones: [.any], threeFingerSpread: true),
+                configuration: m7Cfg
+            )
+            m7Rec.reset(newBridgeGeneration: 962)
+            _ = m7Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 962, timestamp: 30.00, sessionStartUptime: 30.00, hostUptime: 30.00, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            // Shift vertically by 0.048 normalized (0.030 pad-widths) — previously rejected by unscaled 0.04 guard!
+            _ = m7Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 962, timestamp: 30.02, sessionStartUptime: 30.00, hostUptime: 30.02, landingInterval: 0.02,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.548, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.548, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = m7Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 962, timestamp: 30.04, sessionStartUptime: 30.00, hostUptime: 30.04, landingInterval: 0.04,
+                rawActiveCount: 3, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.548, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.548, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 3, state: 4, x: 0.58, y: 0.548, vx: 0, vy: 0, size: 1),
+                ]))
+            var m7VerticalPromoted = false
+            for step in 1...4 {
+                let t = 30.04 + Double(step) * 0.02
+                if m7Rec.ingest(frame: ContactFrameSnapshot(
+                    bridgeGeneration: 962, timestamp: t, sessionStartUptime: 30.00, hostUptime: t, landingInterval: t - 30.00,
+                    rawActiveCount: 3, contacts: [
+                        ContactSnapshot(id: 1, state: 4, x: 0.30, y: 0.548, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 2, state: 4, x: 0.50, y: 0.548, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 3, state: 4, x: 0.70, y: 0.548, vx: 0, vy: 0, size: 1),
+                    ])).trigger == .spread(fingers: 3) {
+                    m7VerticalPromoted = true
+                }
+            }
+            check(m7VerticalPromoted, "M7: aspect-scaled vertical drift (0.048*0.625=0.030) must admit 2->3 promotion like horizontal 0.030")
+            _ = m7Rec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 962, timestamp: 30.20, sessionStartUptime: 30.00, hostUptime: 30.20, landingInterval: 0.20, rawActiveCount: 0, contacts: []))
+
+            // L1: Duplicate timestamps & collapsed near-zero radius must not advance consecutive stability streak
+            let l1Rec = DiscreteGestureRecognizer(capabilities: DiscreteGestureCapabilities(twoFingerPinch: true))
+            l1Rec.reset(newBridgeGeneration: 963)
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 40.00, sessionStartUptime: 40.00, hostUptime: 40.00, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 1, state: 4, x: 0.35, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 2, state: 4, x: 0.65, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            // 3 replayed identical timestamps at 40.04 -> only 1 distinct sample -> must NOT trigger
+            for _ in 0..<3 {
+                let r = l1Rec.ingest(frame: ContactFrameSnapshot(
+                    bridgeGeneration: 963, timestamp: 40.04, sessionStartUptime: 40.00, hostUptime: 40.04, landingInterval: 0.04,
+                    rawActiveCount: 2, contacts: [
+                        ContactSnapshot(id: 1, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                        ContactSnapshot(id: 2, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ]))
+                check(r.trigger == nil, "L1: duplicate timestamps must never advance pinch stability streak")
+            }
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 963, timestamp: 40.10, sessionStartUptime: 40.00, hostUptime: 40.10, landingInterval: 0.10, rawActiveCount: 0, contacts: []))
+
+            // 2 qualifying samples -> collapsed zero-radius sample -> 1 qualifying sample must NOT trigger
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 41.00, sessionStartUptime: 41.00, hostUptime: 41.00, landingInterval: 0,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 3, state: 4, x: 0.35, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 4, state: 4, x: 0.65, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 41.01, sessionStartUptime: 41.00, hostUptime: 41.01, landingInterval: 0.01,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 3, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 4, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 41.02, sessionStartUptime: 41.00, hostUptime: 41.02, landingInterval: 0.02,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 3, state: 4, x: 0.43, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 4, state: 4, x: 0.57, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            // Collapsed radius (r = 0) breaks streak!
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 41.03, sessionStartUptime: 41.00, hostUptime: 41.03, landingInterval: 0.03,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 3, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 4, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            let afterCollapse = l1Rec.ingest(frame: ContactFrameSnapshot(
+                bridgeGeneration: 963, timestamp: 41.04, sessionStartUptime: 41.00, hostUptime: 41.04, landingInterval: 0.04,
+                rawActiveCount: 2, contacts: [
+                    ContactSnapshot(id: 3, state: 4, x: 0.43, y: 0.50, vx: 0, vy: 0, size: 1),
+                    ContactSnapshot(id: 4, state: 4, x: 0.57, y: 0.50, vx: 0, vy: 0, size: 1),
+                ]))
+            check(afterCollapse.trigger == nil, "L1: collapsed near-zero radius frame must reset consecutive stability streak")
+            _ = l1Rec.ingest(frame: ContactFrameSnapshot(bridgeGeneration: 963, timestamp: 41.10, sessionStartUptime: 41.00, hostUptime: 41.10, landingInterval: 0.10, rawActiveCount: 0, contacts: []))
+
+            // L2: Hardware-force detent respects master toggle, per-rule .none silence, custom pattern, & 2-pad actuator preference
+            let ruleDefault = GestureRule(fingers: 2, direction: .forceClick, zone: .any, action: .spotlight)
+            var ruleSilent  = GestureRule(fingers: 2, direction: .forceClick, zone: .any, action: .spotlight)
+            ruleSilent.hapticPattern = HapticPattern.none
+            var ruleCustom  = GestureRule(fingers: 2, direction: .forceClick, zone: .any, action: .spotlight)
+            ruleCustom.hapticPattern = .doubleTap
+            check(Haptic.resolveHardwareForceFeedback(for: ruleDefault, masterEnabled: false) == .silent, "L2: master OFF must silence hardware force detent")
+            check(Haptic.resolveHardwareForceFeedback(for: ruleSilent, masterEnabled: true) == .silent, "L2: per-rule .none must silence hardware force detent")
+            check(Haptic.resolveHardwareForceFeedback(for: ruleDefault, masterEnabled: true) == .forceDetent, "L2: default rule pattern must play force detent")
+            check(Haptic.resolveHardwareForceFeedback(for: ruleCustom, masterEnabled: true) == .pattern(.doubleTap), "L2: explicit custom rule pattern must be honored")
+            check(HapticEngine.preferredActuatorCandidateOrder(preferredDeviceID: 0x222, availableDeviceIDs: [0x111, 0x222, 0x333]) == [0x222, 0x111, 0x333],
+                  "L2: two attached pads must prioritize the active input MT device ID")
+            print("[TEST-DISCRETE] M3, M4, M7, L1 & L2 hardening regressions passed.")
+        }
+
+        // --- Full-Stack C Callback -> TouchTracker -> GestureEngine Replays (H2, H3, M1, M2, M5, M7) ---
+        do {
+            let engine = GestureEngine.shared
+            var actions: [(rule: GestureRule, label: String, fingers: Int)] = []
+
+            func setupEngine(rules: [GestureRule], edgeMarginEnabled: Bool = true, widthMm: Double = 142.67, heightMm: Double = 85.09) {
+                engine.stopOfflineTestSession()
+                GLDTTestDetach()
+                actions.removeAll()
+
+                var cfg = GlideConfig()
+                cfg.gestures = GlideConfig.gestures(from: rules)
+                cfg.trackPoint.enabled = false
+                cfg.edgeControls.enabled = false
+                cfg.surfaceFeel.enabled = false
+                cfg.appSwitcher.enabled = false
+                cfg.tuning.edgeMarginEnabled = edgeMarginEnabled
+                cfg.tuning.edgeMarginLeft = 0.08
+                cfg.tuning.edgeMarginRight = 0.08
+                cfg.tuning.edgeMarginTop = 0.08
+                cfg.tuning.edgeMarginBottom = 0.08
+                cfg.tuning.tapHoldDuration = 0.35
+                Settings.shared.apply(cfg)
+
+                engine.testActionObserver = { rule, label, fingers in
+                    actions.append((rule, label, fingers))
+                }
+                engine.startOfflineTestSession()
+                let ctx = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
+                check(GLDTTestAttach(glideMTCallback, ctx, true, true, widthMm, heightMm),
+                      "Full-stack C bridge attach must succeed")
+                // Re-sync after attach to mirror production startup order (M7)
+                engine.syncDiscreteGestureSettings()
+            }
+
+            defer {
+                GLDTTestDetach()
+                engine.stopOfflineTestSession()
+            }
+
+            let spread3 = GestureRule(fingers: 3, direction: .spread, action: .missionControl)
+            let pinch3  = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop)
+            let swipeUp3 = GestureRule(fingers: 3, direction: .swipeUp, action: .maximizeWindow)
+            let hold3 = GestureRule(fingers: 3, direction: .tapHold, action: .spotlight)
+
+            // M7: Measured aspect ratio from GLDTGetSurfaceDimensions (85.09 / 142.67 = 0.5964 != 0.625)
+            setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true, widthMm: 142.67, heightMm: 85.09)
+            check(abs(engine.testCurrentVerticalScale - Float(85.09 / 142.67)) < 0.001,
+                  "M7: engine must pick up measured trackpad aspect ratio after bridge start (got \(engine.testCurrentVerticalScale))")
+
+            // H2 (Forward): 3F Spread fires -> 1 finger crosses bottom edge margin (filtered 3->2->3, raw stays 3) -> swipe up -> EXACTLY 1 action!
+            inject(300.000, [pt(1, 0.42, 0.50), pt(2, 0.50, 0.50), pt(3, 0.58, 0.50)])
+            drainMain()
+            inject(300.025, [pt(1, 0.34, 0.50), pt(2, 0.50, 0.50), pt(3, 0.66, 0.50)])
+            drainMain()
+            inject(300.050, [pt(1, 0.32, 0.50), pt(2, 0.50, 0.50), pt(3, 0.68, 0.50)])
+            drainMain()
+            inject(300.075, [pt(1, 0.30, 0.50), pt(2, 0.50, 0.50), pt(3, 0.70, 0.50)])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .spread,
+                  "H2: 3F Spread must fire cleanly before edge excursion (got \(actions.count))")
+            check(engine.testHasDiscreteThreeFingerClaim, "H2: 3F Spread must latch physical session ownership")
+            // Move finger 3 into bottom edge margin (y = 0.02 < 0.08 => filtered count drops 3 -> 2 while raw stays 3!)
+            inject(300.100, [pt(1, 0.30, 0.50), pt(2, 0.50, 0.50), pt(3, 0.70, 0.02)])
+            drainMain()
+            check(engine.testHasDiscreteThreeFingerClaim,
+                  "H2: filtered 3->2 edge margin excursion must NOT clear physical session ownership")
+            // Bring finger 3 back inside (filtered 2 -> 3) and perform a strong coherent upward swipe!
+            for step in 0...6 {
+                let y = Float(0.30) + Float(step) * 0.03
+                inject(300.130 + Double(step) * 0.025, [
+                    pt(1, 0.30, y, vx: 0, vy: 1.0),
+                    pt(2, 0.50, y, vx: 0, vy: 1.0),
+                    pt(3, 0.70, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            check(actions.count == 1, "H2: filtered 3->2->3 edge excursion must NOT allow a second action in the same physical touch (got \(actions.count))")
+            check(!engine.testIsHoldArmed, "H2: claimed 3F session must not arm Hold after edge re-entry")
+            // True raw all-up releases ownership
+            inject(300.350, [])
+            drainMain()
+            check(!engine.testHasDiscreteThreeFingerClaim, "H2: raw all-up must release physical session latch")
+
+            // H2 (Reverse): 3F Swipe Up fires -> filtered 3->2->3 edge excursion -> radial spread + another swipe -> EXACTLY 1 action!
+            actions.removeAll()
+            for step in 0...7 {
+                let y = Float(0.30) + Float(step) * 0.025
+                inject(302.000 + Double(step) * 0.025, [
+                    pt(10, 0.40, y, vx: 0, vy: 1.0),
+                    pt(11, 0.50, y, vx: 0, vy: 1.0),
+                    pt(12, 0.60, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            check(actions.count == 1 && actions[0].rule.direction == .swipeUp,
+                  "H2 reverse: initial 3F Swipe Up must fire (got \(actions.count))")
+            // Edge excursion 3 -> 2 -> 3 while raw stays 3
+            inject(302.220, [pt(10, 0.40, 0.50), pt(11, 0.50, 0.50), pt(12, 0.60, 0.02)])
+            drainMain()
+            inject(302.250, [pt(10, 0.40, 0.30), pt(11, 0.50, 0.30), pt(12, 0.60, 0.30)])
+            drainMain()
+            // Try spreading and swiping again in same physical touch
+            for step in 1...5 {
+                let y = Float(0.30) + Float(step) * 0.03
+                inject(302.275 + Double(step) * 0.025, [
+                    pt(10, 0.28, y, vx: 0, vy: 1.0),
+                    pt(11, 0.50, y, vx: 0, vy: 1.0),
+                    pt(12, 0.72, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            check(actions.count == 1, "H2 reverse: filtered 3->2->3 after legacy swipe must NOT fire a second action (got \(actions.count))")
+            inject(302.500, [])
+            drainMain()
+
+            // H3: Blocked main-queue A/B/C delivery + adjacent Session 2 must produce identical winner as unblocked replay!
+            actions.removeAll()
+            // Queue ALL frames of Session 1 (pinch confirms at B, then a slight translation at C) AND Session 2 WITHOUT draining main!
+            inject(305.000, [pt(20, 0.35, 0.35), pt(21, 0.65, 0.35), pt(22, 0.50, 0.72)])
+            inject(305.025, [pt(20, 0.42, 0.42), pt(21, 0.58, 0.42), pt(22, 0.50, 0.58)])
+            inject(305.050, [pt(20, 0.43, 0.43), pt(21, 0.57, 0.43), pt(22, 0.50, 0.56)])
+            // Frame B confirms 3F Pinch; Frame C adds coherent upward translation that must NEVER overtake B!
+            inject(305.075, [pt(20, 0.44, 0.44), pt(21, 0.56, 0.44), pt(22, 0.50, 0.55)])
+            inject(305.100, [pt(20, 0.44, 0.52, vx: 0, vy: 2.0), pt(21, 0.56, 0.52, vx: 0, vy: 2.0), pt(22, 0.50, 0.63, vx: 0, vy: 2.0)])
+            inject(305.125, [])
+            // Adjacent Session 2 (3F Spread) queued in the same backlog!
+            inject(305.200, [pt(23, 0.42, 0.50), pt(24, 0.50, 0.50), pt(25, 0.58, 0.50)])
+            inject(305.225, [pt(23, 0.34, 0.50), pt(24, 0.50, 0.50), pt(25, 0.66, 0.50)])
+            inject(305.250, [pt(23, 0.32, 0.50), pt(24, 0.50, 0.50), pt(25, 0.68, 0.50)])
+            inject(305.275, [pt(23, 0.30, 0.50), pt(24, 0.50, 0.50), pt(25, 0.70, 0.50)])
+            inject(305.300, [])
+            drainMain()
+            check(actions.count == 2 && actions[0].rule.direction == .pinch && actions[1].rule.direction == .spread,
+                  "H3: blocked-main A/B/C backlog + adjacent Session 2 must preserve strict acquisition order (got \(actions.map(\.rule.direction.rawValue)))")
+
+            // M2: Tiny 0.0032 landing drift (entering provisional .lockedSwipe) followed by clear 3F Spread must fire Spread!
+            actions.removeAll()
+            inject(310.000, [pt(30, 0.4200, 0.50, vx: 0.06, vy: 0), pt(31, 0.5000, 0.50, vx: 0.06, vy: 0), pt(32, 0.5800, 0.50, vx: 0.06, vy: 0)])
+            drainMain()
+            inject(310.025, [pt(30, 0.4216, 0.50, vx: 0.06, vy: 0), pt(31, 0.5016, 0.50, vx: 0.06, vy: 0), pt(32, 0.5816, 0.50, vx: 0.06, vy: 0)])
+            drainMain()
+            inject(310.050, [pt(30, 0.4232, 0.50, vx: 0.06, vy: 0), pt(31, 0.5032, 0.50, vx: 0.06, vy: 0), pt(32, 0.5832, 0.50, vx: 0.06, vy: 0)])
+            drainMain()
+            // Now fingers open radially!
+            inject(310.075, [pt(30, 0.3432, 0.50), pt(31, 0.5032, 0.50), pt(32, 0.6632, 0.50)])
+            drainMain()
+            inject(310.100, [pt(30, 0.3232, 0.50), pt(31, 0.5032, 0.50), pt(32, 0.6832, 0.50)])
+            drainMain()
+            inject(310.125, [pt(30, 0.3032, 0.50), pt(31, 0.5032, 0.50), pt(32, 0.7032, 0.50)])
+            drainMain()
+            inject(310.160, [])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .spread,
+                  "M2: tiny 0.0032 landing drift before clear radial Spread must NOT permanently lock Swipe (got \(actions.map(\.rule.direction.rawValue)))")
+
+            // M5: Slow symmetric 3F spread cancels armed 3F Hold (centroid fixed!) AND short completed symmetric pinch does NOT trigger zoom retouch!
+            actions.removeAll()
+            inject(315.000, [pt(40, 0.42, 0.50), pt(41, 0.50, 0.50), pt(42, 0.58, 0.50)])
+            drainMain()
+            check(engine.testIsHoldArmed, "M5: stationary 3F landing should initially arm 3F Hold")
+            // Move outer fingers symmetrically by 0.025 (centroid stays exactly 0.50, 0.50!)
+            inject(315.025, [pt(40, 0.395, 0.50), pt(41, 0.50, 0.50), pt(42, 0.605, 0.50)])
+            drainMain()
+            check(!engine.testIsHoldArmed, "M5: symmetric radial spread change must cancel armed 3F Hold even when centroid is fixed")
+            inject(315.050, [pt(40, 0.34, 0.50), pt(41, 0.50, 0.50), pt(42, 0.66, 0.50)])
+            drainMain()
+            inject(315.075, [pt(40, 0.32, 0.50), pt(41, 0.50, 0.50), pt(42, 0.68, 0.50)])
+            drainMain()
+            inject(315.100, [pt(40, 0.30, 0.50), pt(41, 0.50, 0.50), pt(42, 0.70, 0.50)])
+            drainMain()
+            inject(315.120, [])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .spread, "M5: symmetric 3F Spread must fire")
+            // Immediate retouch after completed symmetric 3F Spread must NOT be classified as system zoom drag!
+            inject(315.180, [pt(43, 0.42, 0.50), pt(44, 0.50, 0.50), pt(45, 0.58, 0.50)])
+            drainMain()
+            check(!engine.testIsSystemZoomSession,
+                  "M5: completed short symmetric 3F Spread must NOT turn the next retouch into a system zoom session")
+            inject(315.220, [])
+            drainMain()
+
+            // True brief motionless 3F tap followed by immediate retouch -> IS system zoom session and blocks Glide 3F Spread!
+            actions.removeAll()
+            inject(320.000, [pt(50, 0.42, 0.50), pt(51, 0.50, 0.50), pt(52, 0.58, 0.50)])
+            drainMain()
+            inject(320.050, [])
+            drainMain()
+            // Immediate retouch + radial spread during native zoom drag
+            inject(320.120, [pt(53, 0.42, 0.50), pt(54, 0.50, 0.50), pt(55, 0.58, 0.50)])
+            drainMain()
+            check(engine.testIsSystemZoomSession, "M5: true brief motionless 3F tap + retouch must enter system zoom session")
+            inject(320.145, [pt(53, 0.34, 0.50), pt(54, 0.50, 0.50), pt(55, 0.66, 0.50)])
+            drainMain()
+            inject(320.170, [pt(53, 0.32, 0.50), pt(54, 0.50, 0.50), pt(55, 0.68, 0.50)])
+            drainMain()
+            inject(320.195, [pt(53, 0.30, 0.50), pt(54, 0.50, 0.50), pt(55, 0.70, 0.50)])
+            drainMain()
+            inject(320.230, [])
+            drainMain()
+            check(actions.isEmpty, "M5: reserved system zoom session must block Glide 3F Spread")
+
+            // M1: App-filtered & modifier-filtered 3F Pinch in App B must NOT consume/block 3F Swipe in App A!
+            let appBPinch = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop,
+                                        appFilter: "com.example.AppB", modifierFilter: .commandHeld)
+            setupEngine(rules: [appBPinch, swipeUp3], edgeMarginEnabled: false)
+            // In App A with no modifiers: pinch motion produces 0 pinch actions and does NOT claim session;
+            // subsequent swipe up in App A fires normally!
+            engine.testBundleIDOverride = "com.example.AppA"
+            engine.testModifiersOverride = CapturedModifiers([])
+            inject(330.000, [pt(60, 0.35, 0.35), pt(61, 0.65, 0.35), pt(62, 0.50, 0.72)])
+            drainMain()
+            inject(330.025, [pt(60, 0.42, 0.42), pt(61, 0.58, 0.42), pt(62, 0.50, 0.58)])
+            drainMain()
+            inject(330.050, [pt(60, 0.43, 0.43), pt(61, 0.57, 0.43), pt(62, 0.50, 0.56)])
+            drainMain()
+            inject(330.075, [pt(60, 0.44, 0.44), pt(61, 0.56, 0.44), pt(62, 0.50, 0.55)])
+            drainMain()
+            check(actions.isEmpty && !engine.testHasDiscreteThreeFingerClaim,
+                  "M1: App B pinch rule must neither fire nor claim session in App A")
+            let liveFrame = TouchTracker.discreteFrame(at: ProcessInfo.processInfo.systemUptime)?.frame
+            check(engine.allowsLegacyPress(for: liveFrame),
+                  "M1: declined context-filtered pinch must NOT arm legacy-click veto")
+            inject(330.120, [])
+            drainMain()
+            // Valid 3F Swipe Up in App A succeeds!
+            for step in 0...7 {
+                let y = Float(0.30) + Float(step) * 0.025
+                inject(331.000 + Double(step) * 0.025, [
+                    pt(63, 0.40, y, vx: 0, vy: 1.0),
+                    pt(64, 0.50, y, vx: 0, vy: 1.0),
+                    pt(65, 0.60, y, vx: 0, vy: 1.0),
+                ])
+                drainMain()
+            }
+            inject(331.250, [])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .swipeUp,
+                  "M1: 3F Swipe Up in App A must succeed with App B pinch configured")
+
+            // In App B without Command modifier -> declined; WITH Command modifier -> fires Pinch!
+            actions.removeAll()
+            engine.testBundleIDOverride = "com.example.AppB"
+            engine.testModifiersOverride = CapturedModifiers([])
+            inject(332.000, [pt(66, 0.35, 0.35), pt(67, 0.65, 0.35), pt(68, 0.50, 0.72)])
+            inject(332.025, [pt(66, 0.42, 0.42), pt(67, 0.58, 0.42), pt(68, 0.50, 0.58)])
+            inject(332.050, [pt(66, 0.43, 0.43), pt(67, 0.57, 0.43), pt(68, 0.50, 0.56)])
+            inject(332.075, [pt(66, 0.44, 0.44), pt(67, 0.56, 0.44), pt(68, 0.50, 0.55)])
+            inject(332.110, [])
+            drainMain()
+            check(actions.isEmpty, "M1: missing Command modifier in App B must decline 3F Pinch without claiming")
+
+            engine.testModifiersOverride = CapturedModifiers(.command)
+            inject(333.000, [pt(69, 0.35, 0.35), pt(70, 0.65, 0.35), pt(71, 0.50, 0.72)])
+            inject(333.025, [pt(69, 0.42, 0.42), pt(70, 0.58, 0.42), pt(71, 0.50, 0.58)])
+            inject(333.050, [pt(69, 0.43, 0.43), pt(70, 0.57, 0.43), pt(71, 0.50, 0.56)])
+            inject(333.075, [pt(69, 0.44, 0.44), pt(70, 0.56, 0.44), pt(71, 0.50, 0.55)])
+            inject(333.110, [])
+            drainMain()
+            check(actions.count == 1 && actions[0].rule.direction == .pinch,
+                  "M1: matching App B + Command modifier must commit and fire 3F Pinch")
+
+            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7) passed.")
+        }
     }
 
     @MainActor

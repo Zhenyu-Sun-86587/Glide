@@ -146,12 +146,15 @@ final class HapticEngine {
 
     private typealias CreateFn  = @convention(c) (UInt64) -> Unmanaged<CFTypeRef>?
     private typealias OpenFn    = @convention(c) (CFTypeRef) -> Int32
+    private typealias CloseFn   = @convention(c) (CFTypeRef) -> Int32
     private typealias ActuateFn = @convention(c) (CFTypeRef, Int32, UInt32, Float, Float) -> Int32
 
     private var fnCreate:  CreateFn?
     private var fnOpen:    OpenFn?
+    private var fnClose:   CloseFn?
     private var fnActuate: ActuateFn?
     private var actuator:  CFTypeRef?
+    private var actuatorDeviceID: UInt64 = 0
 
     private init() {
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
@@ -159,28 +162,70 @@ final class HapticEngine {
         func sym<T>(_ name: String) -> T? { dlsym(h, name).map { unsafeBitCast($0, to: T.self) } }
         fnCreate  = sym("MTActuatorCreateFromDeviceID")
         fnOpen    = sym("MTActuatorOpen")
+        fnClose   = sym("MTActuatorClose")
         fnActuate = sym("MTActuatorActuate")
-        openActuator()
+        openActuator(preferredDeviceID: 0)
     }
 
-    /// Enumerate multitouch devices and open the first one that actuates.
-    private func openActuator() {
-        guard let create = fnCreate, let open = fnOpen else { return }
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault,
-                                           IOServiceMatching("AppleMultitouchDevice"),
-                                           &iterator) == KERN_SUCCESS else { return }
-        defer { IOObjectRelease(iterator) }
+    /// Computes actuator selection order when multiple trackpads are attached:
+    /// prefers the input MT device ID first, then falls back to remaining devices.
+    static func preferredActuatorCandidateOrder(preferredDeviceID: UInt64, availableDeviceIDs: [UInt64]) -> [UInt64] {
+        var ordered: [UInt64] = []
+        if preferredDeviceID != 0 {
+            ordered.append(preferredDeviceID)
+        }
+        for id in availableDeviceIDs where id != 0 && !ordered.contains(id) {
+            ordered.append(id)
+        }
+        return ordered
+    }
 
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            guard let ref = IORegistryEntryCreateCFProperty(service, "Multitouch ID" as CFString,
-                                                            kCFAllocatorDefault, 0)?.takeRetainedValue(),
-                  let deviceID = (ref as? UInt64) ?? (ref as? NSNumber)?.uint64Value else { continue }
+    /// Re-associates the actuator with the currently active input MT device ID
+    /// (e.g. after bridge start or sleep/wake reconnect when multiple pads exist).
+    func syncActuator(preferredDeviceID: UInt64) {
+        pulseLock.lock()
+        let alreadyMatched = actuator != nil && (preferredDeviceID == 0 || actuatorDeviceID == preferredDeviceID)
+        pulseLock.unlock()
+        guard !alreadyMatched else { return }
+        openActuator(preferredDeviceID: preferredDeviceID)
+    }
+
+    /// Enumerate multitouch devices and open the preferred actuating device first,
+    /// falling back to the first remaining actuating device.
+    private func openActuator(preferredDeviceID: UInt64) {
+        guard let create = fnCreate, let open = fnOpen else { return }
+        var availableIDs: [UInt64] = []
+        var iterator: io_iterator_t = 0
+        if IOServiceGetMatchingServices(kIOMainPortDefault,
+                                        IOServiceMatching("AppleMultitouchDevice"),
+                                        &iterator) == KERN_SUCCESS {
+            defer { IOObjectRelease(iterator) }
+            while case let service = IOIteratorNext(iterator), service != 0 {
+                defer { IOObjectRelease(service) }
+                if let ref = IORegistryEntryCreateCFProperty(service, "Multitouch ID" as CFString,
+                                                             kCFAllocatorDefault, 0)?.takeRetainedValue(),
+                   let deviceID = (ref as? UInt64) ?? (ref as? NSNumber)?.uint64Value {
+                    availableIDs.append(deviceID)
+                }
+            }
+        }
+
+        let candidates = Self.preferredActuatorCandidateOrder(
+            preferredDeviceID: preferredDeviceID,
+            availableDeviceIDs: availableIDs
+        )
+        for deviceID in candidates {
             guard let candidate = create(deviceID)?.takeRetainedValue() else { continue }
             if open(candidate) == KERN_SUCCESS {
+                pulseLock.lock()
+                let previous = actuator
                 actuator = candidate
-                AppLogger.debug("[Haptic] Actuator open — device 0x\(String(deviceID, radix: 16))")
+                actuatorDeviceID = deviceID
+                pulseLock.unlock()
+                if let previous, let close = fnClose {
+                    _ = close(previous)
+                }
+                AppLogger.debug("[Haptic] Actuator open — device 0x\(String(deviceID, radix: 16)) (preferred=0x\(String(preferredDeviceID, radix: 16)))")
                 return
             }
         }

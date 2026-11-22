@@ -15,11 +15,13 @@ final class GestureRuleResolver {
     static func matchingRules(
         fingers: Int,
         direction: GestureDirection,
-        modifiers: CapturedModifiers
+        modifiers: CapturedModifiers,
+        bundleIDOverride: String? = nil,
+        windowStateOverride: (isFullscreen: Bool, isMaximized: Bool)? = nil
     ) -> [GestureRule] {
-        let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let isFullscreen = WindowTargeting.shared.isFrontmostWindowFullscreen()
-        let isMaximized  = WindowTargeting.shared.isFrontmostWindowMaximized()
+        let bid = bundleIDOverride ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let isFullscreen = windowStateOverride?.isFullscreen ?? WindowTargeting.shared.isFrontmostWindowFullscreen()
+        let isMaximized  = windowStateOverride?.isMaximized ?? WindowTargeting.shared.isFrontmostWindowMaximized()
 
         return Settings.shared.rules.filter { rule in
             rule.isActive
@@ -96,11 +98,19 @@ final class GestureRuleResolver {
     static func discretePinchRule(
         fingers: Int,
         direction: GestureDirection,
-        modifiers: CapturedModifiers
+        modifiers: CapturedModifiers,
+        bundleIDOverride: String? = nil,
+        windowStateOverride: (isFullscreen: Bool, isMaximized: Bool)? = nil
     ) -> GestureRule? {
         guard (fingers == 2 || fingers == 3),
               direction == .pinch || direction == .spread else { return nil }
-        let matching = matchingRules(fingers: fingers, direction: direction, modifiers: modifiers)
+        let matching = matchingRules(
+            fingers: fingers,
+            direction: direction,
+            modifiers: modifiers,
+            bundleIDOverride: bundleIDOverride,
+            windowStateOverride: windowStateOverride
+        )
         return matching.last
     }
 

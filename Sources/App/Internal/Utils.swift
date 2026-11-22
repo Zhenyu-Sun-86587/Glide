@@ -5,7 +5,37 @@ import Foundation
 // MARK: - Haptic engine
 // ─────────────────────────────────────────────
 
+enum HardwareForceHaptic: Equatable {
+    case silent
+    case forceDetent
+    case pattern(HapticPattern)
+}
+
 enum Haptic {
+
+    /// Resolves haptic feedback for a hardware-force-threshold trigger (where macOS
+    /// suppressed its native stage-2 tactile click, e.g. 2-finger secondary Force Click):
+    /// - Master haptics OFF or explicit per-rule `.none` → silent.
+    /// - Default rule pattern (`nil`) → one crisp Force Touch detent pulse.
+    /// - Explicit custom rule pattern → plays that pattern directly.
+    static func resolveHardwareForceFeedback(for rule: GestureRule, masterEnabled: Bool) -> HardwareForceHaptic {
+        guard masterEnabled else { return .silent }
+        if let pattern = rule.hapticPattern {
+            return pattern == .none ? .silent : .pattern(pattern)
+        }
+        return .forceDetent
+    }
+
+    static func forHardwareForce(_ rule: GestureRule) {
+        switch resolveHardwareForceFeedback(for: rule, masterEnabled: Settings.shared.hapticFeedbackEnabled) {
+        case .silent:
+            return
+        case .forceDetent:
+            HapticEngine.shared.playForceDetent()
+        case .pattern(let pattern):
+            HapticEngine.shared.play(pattern)
+        }
+    }
 
     /// Rule-aware entry point: per-gesture override wins, else the pattern
     /// assigned to the action's category.

@@ -532,12 +532,20 @@ final class GestureInputManager {
         let previous = lastPressure[source]
         let transition = previous?.stage != event.stage || uptime - (previous?.timestamp ?? 0) > 0.4
         lastPressure[source] = (event.stage, uptime)
-        let isSecondary = event.pressureBehavior.rawValue == -1
+        let behavior: DiscretePressureBehavior
+        switch event.pressureBehavior.rawValue {
+        case -1:
+            behavior = .unknown
+        case 0, 1, 2, 3, 5, 6:
+            behavior = .primary
+        default:
+            behavior = .other
+        }
         if transition {
             AppLogger.diagnostic("[Input] \(source) stage=\(event.stage) pressure=\(event.pressure) t=\(uptime) rawNS=\(event.timestamp) lagMs=\(String(format: "%.1f", (now - uptime) * 1000)) behavior=\(event.pressureBehavior.rawValue)")
         }
         if observesDiscretePressure {
-            engine.observeDiscreteInput(.pressure(stage: event.stage, secondary: isSecondary), uptime: uptime, diagnose: transition)
+            engine.observeDiscreteInput(.pressure(stage: event.stage, behavior: behavior), uptime: uptime, diagnose: transition)
         }
         guard event.stage >= 2 else { return }
         let sample = TouchTracker.discreteFrame(at: uptime)?.frame

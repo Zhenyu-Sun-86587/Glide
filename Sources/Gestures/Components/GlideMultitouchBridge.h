@@ -66,4 +66,30 @@ bool GLDTGetSurfaceDimensions(double *width_mm, double *height_mm);
 /// Whether the active multitouch device advertises Force Touch pressure support.
 bool GLDTDeviceSupportsForce(void);
 
+/// Whether the active multitouch device is built-in (used to gate the provisional
+/// built-in Apple Force Touch secondary-route hardware pressure profile).
+bool GLDTDeviceIsBuiltIn(void);
+
+/// Whether the active multitouch device is eligible for the calibrated built-in
+/// Apple Force Touch secondary-route hardware pressure crossing.
+bool GLDTDeviceSupportsCalibratedSecondaryForce(void);
+
+/// Returns the active multitouch device's IORegistry Multitouch ID (`MTDeviceGetDeviceID`),
+/// or 0 when unavailable, so `HapticEngine` can target the matching pad's actuator.
+uint64_t GLDTGetActiveDeviceID(void);
+
+/// Offline test harness hooks used exclusively by `--test-discrete-gestures` to
+/// replay real 96-byte `MTTouch` frames through the production `contact_frame_callback`.
+/// Fails safely if a live hardware device is currently started.
+bool GLDTTestAttach(
+    GLDTFrameCallback callback,
+    void *context,
+    bool supports_force,
+    bool is_built_in,
+    double width_mm,
+    double height_mm
+);
+void GLDTTestInjectFrame(const GLDTouchPoint *points, int32_t count, double timestamp);
+void GLDTTestDetach(void);
+
 #endif

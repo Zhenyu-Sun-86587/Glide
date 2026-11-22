@@ -1,8 +1,14 @@
 import Foundation
 import ApplicationServices
 
+enum DiscretePressureBehavior: Equatable {
+    case primary
+    case unknown
+    case other
+}
+
 enum DiscreteInput: Equatable {
-    case pressure(stage: Int, secondary: Bool)
+    case pressure(stage: Int, behavior: DiscretePressureBehavior)
     case secondaryDown
     case mouseUp(secondary: Bool)
     case cancel
@@ -60,50 +66,84 @@ enum TouchTracker {
     // re-entrant — never call a public accessor while holding the lock.
     // ─────────────────────────────────────────────
 
+    struct EngineFramePacket {
+        let generation: UInt64
+        let discrete: DiscreteFrameDelivery?
+        let legacy: TouchFrameData?
+    }
+
     static let stateLock = NSLock()
     private static let frameDispatchLock = NSLock()
-    private static var pendingTerminalFrame: TouchFrameData?
-    private static var pendingLatestFrame: TouchFrameData?
+    private static var pendingEnginePackets: [EngineFramePacket] = []
     private static var frameDispatchScheduled = false
+    private static let maxPendingEnginePackets = 512
 
-    fileprivate static func enqueueFrame(_ frame: TouchFrameData) {
+    fileprivate static func enqueueEnginePacket(discrete: DiscreteFrameDelivery?,
+                                                legacy: TouchFrameData?,
+                                                generation: UInt64,
+                                                discreteActive: Bool) {
+        guard discrete != nil || legacy != nil else { return }
+        let packet = EngineFramePacket(generation: generation, discrete: discrete, legacy: legacy)
         frameDispatchLock.lock()
-        if frame.count < 3 {
-            pendingTerminalFrame = frame
-            pendingLatestFrame = nil
+        // When discrete gestures are inactive, preserve legacy backpressure coalescing
+        // for consecutive 3+ finger non-terminal frames within the same physical session.
+        // Whenever discrete is active or a boundary/terminal occurs, keep strict FIFO
+        // acquisition order so legacy arbitration can never inspect a later frame ahead
+        // of an earlier discrete sample (H3).
+        if !discreteActive,
+           discrete == nil,
+           let incomingLegacy = legacy,
+           incomingLegacy.count >= 3,
+           let last = pendingEnginePackets.last,
+           last.discrete == nil,
+           let existingLegacy = last.legacy,
+           existingLegacy.count >= 3,
+           existingLegacy.bridgeGeneration == incomingLegacy.bridgeGeneration,
+           existingLegacy.sessionStartUptime == incomingLegacy.sessionStartUptime {
+            pendingEnginePackets[pendingEnginePackets.count - 1] = packet
         } else {
-            pendingLatestFrame = frame
+            if pendingEnginePackets.count >= maxPendingEnginePackets {
+                // Bound memory under extreme main-thread stalls by trimming only the
+                // oldest non-terminal intermediate motion packet, never terminals/boundaries.
+                if let dropIndex = pendingEnginePackets.firstIndex(where: {
+                    let rawNonTerminal = ($0.discrete?.frame.rawActiveCount ?? 0) > 0
+                    let legacyNonTerminal = ($0.legacy?.count ?? 3) >= 3 && ($0.legacy?.rawActiveCount ?? 3) > 0
+                    return rawNonTerminal && legacyNonTerminal
+                }) {
+                    pendingEnginePackets.remove(at: dropIndex)
+                }
+            }
+            pendingEnginePackets.append(packet)
         }
         let shouldSchedule = !frameDispatchScheduled
         if shouldSchedule { frameDispatchScheduled = true }
         frameDispatchLock.unlock()
 
         if shouldSchedule {
-            DispatchQueue.main.async { drainLatestFrame() }
+            DispatchQueue.main.async { drainEnginePackets() }
         }
     }
 
-    private static func drainLatestFrame() {
-        frameDispatchLock.lock()
-        let frame: TouchFrameData?
-        if let terminal = pendingTerminalFrame {
-            frame = terminal
-            pendingTerminalFrame = nil
-        } else {
-            frame = pendingLatestFrame
-            pendingLatestFrame = nil
-        }
-        frameDispatchLock.unlock()
+    private static func drainEnginePackets() {
+        while true {
+            frameDispatchLock.lock()
+            guard !pendingEnginePackets.isEmpty else {
+                frameDispatchScheduled = false
+                frameDispatchLock.unlock()
+                return
+            }
+            let packet = pendingEnginePackets.removeFirst()
+            frameDispatchLock.unlock()
 
-        if let frame { GestureEngine.shared.onTouches(frame) }
-
-        frameDispatchLock.lock()
-        let hasPendingFrame = pendingTerminalFrame != nil || pendingLatestFrame != nil
-        if !hasPendingFrame { frameDispatchScheduled = false }
-        frameDispatchLock.unlock()
-
-        if hasPendingFrame {
-            DispatchQueue.main.async { drainLatestFrame() }
+            guard packet.generation == currentBridgeGeneration() else { continue }
+            let engine = GestureEngine.shared
+            if let delivery = packet.discrete {
+                engine.onDiscreteTouchFrame(delivery.frame)
+                delivery.didProcessFrame { engine.applyDiscreteInput($0, at: $1, frame: delivery.frame) }
+            }
+            if let legacy = packet.legacy {
+                engine.onTouches(legacy)
+            }
         }
     }
 
@@ -114,6 +154,8 @@ enum TouchTracker {
     fileprivate static var _clickFingerCount: Int32 = 0
     fileprivate static var _lastMTTimestamp: TimeInterval = 0
     fileprivate static var _lastDispatchedCount: Int32 = 0
+    fileprivate static var _acquisitionSequence: UInt64 = 0
+    fileprivate static var _hadLegacySessionTouches: Bool = false
     fileprivate static var _oldestFingerAge: Double = 0
     fileprivate static var _newestFingerAge: Double = 0
     fileprivate static var _lastFingerLiftTime: TimeInterval = 0
@@ -285,7 +327,6 @@ enum TouchTracker {
     @discardableResult
     static func advanceBridgeGeneration() -> UInt64 {
         stateLock.lock()
-        defer { stateLock.unlock() }
         lastTrackPointCount = 0
         trackPointNeedsMotion = false
         rejectedTrackPointSession = nil
@@ -293,11 +334,18 @@ enum TouchTracker {
         edgeContactRun &+= 1
         edgeContactDisqualified = false
         _edgeControlsStreaming = false
+        _hadLegacySessionTouches = false
         _bridgeGeneration &+= 1
+        let gen = _bridgeGeneration
         discreteFrames.removeAll(keepingCapacity: true)
         evictedDiscreteFrames = false
         discreteSessionEnd = nil
-        return _bridgeGeneration
+        stateLock.unlock()
+
+        frameDispatchLock.lock()
+        pendingEnginePackets.removeAll(keepingCapacity: true)
+        frameDispatchLock.unlock()
+        return gen
     }
 
     static func updateDiscreteGestureCache(enabled: Bool, since uptime: TimeInterval) {
@@ -410,6 +458,8 @@ enum TouchTracker {
         _clickFingerCount = 0
         _lastMTTimestamp = 0
         _lastDispatchedCount = 0
+        _acquisitionSequence = 0
+        _hadLegacySessionTouches = false
         _fingerFirstSeen.removeAll(keepingCapacity: true)
         _oldestFingerAge = 0
         _newestFingerAge = 0
@@ -429,8 +479,7 @@ enum TouchTracker {
         stateLock.unlock()
 
         frameDispatchLock.lock()
-        pendingTerminalFrame = nil
-        pendingLatestFrame = nil
+        pendingEnginePackets.removeAll(keepingCapacity: true)
         frameDispatchLock.unlock()
     }
 }
@@ -443,7 +492,9 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     feedTrackPoint(points, count, timestamp, sessionStartUptime, sampleUptime, generation)
     feedEdgeControls(points, count, timestamp, sessionStartUptime, generation)
     feedSurfaceFeel(points, count, timestamp)
-    feedDiscreteGestures(points, count, timestamp, sessionStartUptime, landingInterval, sampleUptime, generation)
+    let (discreteDelivery, discreteActive) = prepareDiscreteDelivery(
+        points, count, timestamp, sessionStartUptime, landingInterval, sampleUptime, generation
+    )
 
     var activeTouches: [GLDTouchPoint] = []
     if let points = points, count > 0 {
@@ -473,10 +524,14 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     let nowTs = ProcessInfo.processInfo.systemUptime
 
     TouchTracker.stateLock.lock()
+    TouchTracker._acquisitionSequence &+= 1
+    let sequence = TouchTracker._acquisitionSequence
     TouchTracker._lastMTTimestamp = nowTs
 
-    guard activeCount > 0 else {
+    var legacyFrame: TouchFrameData? = nil
+    if activeCount == 0 {
         let hadTouches = TouchTracker._activeTouches > 0
+        let hadLegacySession = TouchTracker._hadLegacySessionTouches
         if hadTouches {
             TouchTracker._activeTouches = 0
             TouchTracker._lastDispatchedCount = 0
@@ -484,94 +539,113 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
             TouchTracker._oldestFingerAge = 0
             TouchTracker._newestFingerAge = 0
         }
+        if count == 0 {
+            TouchTracker._hadLegacySessionTouches = false
+        }
         TouchTracker.stateLock.unlock()
-        if hadTouches {
-            TouchTracker.enqueueFrame(
-                TouchFrameData(count: 0, cx: 0, cy: 0, spread: 0, coherence: 1)
+        if hadTouches || (count == 0 && hadLegacySession) {
+            legacyFrame = TouchFrameData(
+                count: 0, cx: 0, cy: 0, spread: 0, coherence: 1,
+                bridgeGeneration: generation,
+                sessionStartUptime: sessionStartUptime,
+                rawActiveCount: count,
+                acquisitionSequence: sequence
             )
         }
-        return
-    }
+    } else {
+        let n = Int(activeCount)
+        TouchTracker._hadLegacySessionTouches = true
 
-    let n = Int(activeCount)
+        for touch in activeTouches {
+            if TouchTracker._fingerFirstSeen[touch.identifier] == nil {
+                TouchTracker._fingerFirstSeen[touch.identifier] = nowTs
+            }
+        }
+        // Mutating the dictionary while iterating its own `keys` view forces a copy of
+        // the storage mid-loop, on the multitouch thread, every frame a finger lifts.
+        // Filtering in place says the same thing without one.
+        if TouchTracker._fingerFirstSeen.count != activeTouches.count {
+            TouchTracker._fingerFirstSeen = TouchTracker._fingerFirstSeen.filter { entry in
+                activeTouches.contains { $0.identifier == entry.key }
+            }
+        }
+        if let oldest = TouchTracker._fingerFirstSeen.values.min(),
+           let newest = TouchTracker._fingerFirstSeen.values.max() {
+            TouchTracker._oldestFingerAge = nowTs - oldest
+            TouchTracker._newestFingerAge = nowTs - newest
+        }
 
-    for touch in activeTouches {
-        if TouchTracker._fingerFirstSeen[touch.identifier] == nil {
-            TouchTracker._fingerFirstSeen[touch.identifier] = nowTs
+        let prevActiveTouches = TouchTracker._activeTouches
+        TouchTracker._activeTouches = activeCount
+        if activeCount < prevActiveTouches {
+            TouchTracker._lastFingerLiftTime = nowTs
+        }
+
+        let skipDispatch = activeCount < 3 && activeCount == TouchTracker._lastDispatchedCount
+        if !skipDispatch {
+            TouchTracker._lastDispatchedCount = activeCount
+        }
+        TouchTracker.stateLock.unlock()
+
+        if !skipDispatch {
+            var sumX: Float = 0, sumY: Float = 0
+            for i in 0..<n { sumX += activeTouches[i].x; sumY += activeTouches[i].y }
+            let cx = sumX / Float(n)
+            let cy = sumY / Float(n)
+
+            var spread: Float = 0
+            if n >= 3 {
+                var s: Float = 0
+                for i in 0..<n {
+                    let dx = activeTouches[i].x - cx
+                    let dy = activeTouches[i].y - cy
+                    s += (dx * dx + dy * dy).squareRoot()
+                }
+                spread = s / Float(n)
+            }
+
+            var coherence: Float = 1.0
+            if n >= 3 {
+                let countFloat = Float(n)
+                var sumVx: Float = 0
+                var sumVy: Float = 0
+                for i in 0..<n {
+                    sumVx += activeTouches[i].vx
+                    sumVy += activeTouches[i].vy
+                }
+                let meanVx = sumVx / countFloat
+                let meanVy = sumVy / countFloat
+                let meanMag = (meanVx * meanVx + meanVy * meanVy).squareRoot()
+
+                var sumMag: Float = 0
+                for i in 0..<n {
+                    let vx = activeTouches[i].vx
+                    let vy = activeTouches[i].vy
+                    sumMag += (vx * vx + vy * vy).squareRoot()
+                }
+                let meanOfMags = sumMag / countFloat
+
+                if meanOfMags > 0.001 {
+                    coherence = meanMag / meanOfMags
+                }
+            }
+
+            legacyFrame = TouchFrameData(
+                count: activeCount, cx: cx, cy: cy, spread: spread, coherence: coherence,
+                bridgeGeneration: generation,
+                sessionStartUptime: sessionStartUptime,
+                rawActiveCount: count,
+                acquisitionSequence: sequence
+            )
         }
     }
-    // Mutating the dictionary while iterating its own `keys` view forces a copy of
-    // the storage mid-loop, on the multitouch thread, every frame a finger lifts.
-    // Filtering in place says the same thing without one.
-    if TouchTracker._fingerFirstSeen.count != activeTouches.count {
-        TouchTracker._fingerFirstSeen = TouchTracker._fingerFirstSeen.filter { entry in
-            activeTouches.contains { $0.identifier == entry.key }
-        }
-    }
-    if let oldest = TouchTracker._fingerFirstSeen.values.min(),
-       let newest = TouchTracker._fingerFirstSeen.values.max() {
-        TouchTracker._oldestFingerAge = nowTs - oldest
-        TouchTracker._newestFingerAge = nowTs - newest
-    }
 
-    let prevActiveTouches = TouchTracker._activeTouches
-    TouchTracker._activeTouches = activeCount
-    if activeCount < prevActiveTouches {
-        TouchTracker._lastFingerLiftTime = nowTs
-    }
-
-    let skipDispatch = activeCount < 3 && activeCount == TouchTracker._lastDispatchedCount
-    if !skipDispatch {
-        TouchTracker._lastDispatchedCount = activeCount
-    }
-    TouchTracker.stateLock.unlock()
-
-    if skipDispatch { return }
-
-    var sumX: Float = 0, sumY: Float = 0
-    for i in 0..<n { sumX += activeTouches[i].x; sumY += activeTouches[i].y }
-    let cx = sumX / Float(n)
-    let cy = sumY / Float(n)
-
-    var spread: Float = 0
-    if n >= 3 {
-        var s: Float = 0
-        for i in 0..<n {
-            let dx = activeTouches[i].x - cx
-            let dy = activeTouches[i].y - cy
-            s += (dx * dx + dy * dy).squareRoot()
-        }
-        spread = s / Float(n)
-    }
-
-    var coherence: Float = 1.0
-    if n >= 3 {
-        let countFloat = Float(n)
-        var sumVx: Float = 0
-        var sumVy: Float = 0
-        for i in 0..<n {
-            sumVx += activeTouches[i].vx
-            sumVy += activeTouches[i].vy
-        }
-        let meanVx = sumVx / countFloat
-        let meanVy = sumVy / countFloat
-        let meanMag = (meanVx * meanVx + meanVy * meanVy).squareRoot()
-
-        var sumMag: Float = 0
-        for i in 0..<n {
-            let vx = activeTouches[i].vx
-            let vy = activeTouches[i].vy
-            sumMag += (vx * vx + vy * vy).squareRoot()
-        }
-        let meanOfMags = sumMag / countFloat
-
-        if meanOfMags > 0.001 {
-            coherence = meanMag / meanOfMags
-        }
-    }
-
-    let frameData = TouchFrameData(count: activeCount, cx: cx, cy: cy, spread: spread, coherence: coherence)
-    TouchTracker.enqueueFrame(frameData)
+    TouchTracker.enqueueEnginePacket(
+        discrete: discreteDelivery,
+        legacy: legacyFrame,
+        generation: generation,
+        discreteActive: discreteActive
+    )
 }
 
 /// Feeds the corner TrackPoint from the raw contact list, ahead of everything
@@ -646,15 +720,20 @@ private func feedSurfaceFeel(_ points: UnsafePointer<GLDTouchPoint>?,
 }
 
 /// Copies a safe raw-contact snapshot ahead of the ordinary 3+ finger edge filter
-/// and feeds `GestureEngine`'s discrete gesture recognizer. Costs nothing when no
-/// discrete low-finger rules are active.
-private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32,
-                                  _ timestamp: TimeInterval, _ sessionStartUptime: TimeInterval,
-                                  _ landingInterval: TimeInterval, _ sampleUptime: TimeInterval, _ generation: UInt64) {
+/// and returns its delivery handle so `glideMTCallback` can enqueue discrete and
+/// filtered views together in strict acquisition order. Costs nothing when no
+/// discrete rules are active.
+private func prepareDiscreteDelivery(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32,
+                                     _ timestamp: TimeInterval, _ sessionStartUptime: TimeInterval,
+                                     _ landingInterval: TimeInterval, _ sampleUptime: TimeInterval,
+                                     _ generation: UInt64) -> (delivery: DiscreteFrameDelivery?, discreteActive: Bool) {
     TouchTracker.stateLock.lock()
     defer { TouchTracker.stateLock.unlock() }
-    guard TouchTracker._discreteGesturesEnabled, generation == TouchTracker._bridgeGeneration,
-          sessionStartUptime >= TouchTracker.discreteSettingsUptime else { return }
+    let discreteActive = TouchTracker._discreteGesturesEnabled
+    guard discreteActive, generation == TouchTracker._bridgeGeneration,
+          sessionStartUptime >= TouchTracker.discreteSettingsUptime else {
+        return (nil, discreteActive)
+    }
 
     // The C bridge has already selected states 3/4. Only the copy is capped.
     let stored = UnsafeBufferPointer(start: points, count: min(Int(count), ContactFrameSnapshot.maxStoredContacts))
@@ -662,11 +741,17 @@ private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ cou
         ContactSnapshot(id: $0.identifier, state: $0.state, x: $0.x, y: $0.y,
                         vx: $0.vx, vy: $0.vy, size: $0.size, pressure: $0.pressure)
     }
-    let snapshot = ContactFrameSnapshot(bridgeGeneration: generation, timestamp: timestamp,
-                                        sessionStartUptime: sessionStartUptime,
-                                        hostUptime: sampleUptime, landingInterval: landingInterval,
-                                        rawActiveCount: Int(count), contacts: contacts,
-                                        deviceSupportsForce: GLDTDeviceSupportsForce())
+    let snapshot = ContactFrameSnapshot(
+        bridgeGeneration: generation,
+        timestamp: timestamp,
+        sessionStartUptime: sessionStartUptime,
+        hostUptime: sampleUptime,
+        landingInterval: landingInterval,
+        rawActiveCount: Int(count),
+        contacts: contacts,
+        deviceSupportsForce: GLDTDeviceSupportsForce(),
+        secondaryForceProfileSupported: GLDTDeviceSupportsCalibratedSecondaryForce()
+    )
     let previous = TouchTracker.discreteFrames.last?.frame
     let redundant = (1...3).contains(count) && TouchTracker.finishedDiscreteSession == sessionStartUptime
         && previous?.sessionStartUptime == sessionStartUptime && previous?.rawActiveCount == Int(count)
@@ -688,10 +773,5 @@ private func feedDiscreteGestures(_ points: UnsafePointer<GLDTouchPoint>?, _ cou
     }
     // Keep the exact timestamp, count and coordinates for HID correlation.
     // Only skip the trip to main after the recognizer has finished this session.
-    guard !redundant else { return }
-    DispatchQueue.main.async {
-        let engine = GestureEngine.shared
-        engine.onDiscreteTouchFrame(snapshot)
-        delivery.didProcessFrame { engine.applyDiscreteInput($0, at: $1, frame: snapshot) }
-    }
+    return (redundant ? nil : delivery, true)
 }
