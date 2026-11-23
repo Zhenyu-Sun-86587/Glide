@@ -250,6 +250,7 @@ enum TouchTracker {
         defer { stateLock.unlock() }
         _edgeMarginEnabled = edgeMarginEnabled
         _edgeMargin = edgeMargin
+        GLDTSetLegacyEdgeMargin(edgeMarginEnabled, edgeMargin.left, edgeMargin.right, edgeMargin.top, edgeMargin.bottom)
     }
 
     private static var trackPointSettings: TrackPointSettings?
@@ -262,6 +263,7 @@ enum TouchTracker {
     static func updateTrackPointCache(_ settings: TrackPointSettings) {
         stateLock.lock()
         defer { stateLock.unlock() }
+        GLDTInvalidateSparseMotionSuppression()
         trackPointSettings = settings
         lastTrackPointCount = 0
         trackPointNeedsMotion = false
@@ -299,6 +301,15 @@ enum TouchTracker {
         return boundary || (count > 0 && count <= 2 && trackPointNeedsMotion)
     }
 
+    /// Called under stateLock on the MT thread. A corner-mode singleton outside
+    /// its zone still needs samples: sliding into the zone can start arming.
+    fileprivate static func otherConsumersNeedMotion(count: Int32, sessionStart: TimeInterval) -> Bool {
+        if _surfaceFeelSnapshot.enabled || (_edgeControlsEnabled && !edgeContactDisqualified) { return true }
+        guard let settings = trackPointSettings, settings.enabled,
+              rejectedTrackPointSession != sessionStart else { return false }
+        return trackPointNeedsMotion || count == 2 || settings.activationMode != .twoFingerHold
+    }
+
     static var trackPointAnchoredID: Int32 {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _trackPointAnchoredID }
         set { stateLock.lock(); defer { stateLock.unlock() }; _trackPointAnchoredID = newValue }
@@ -329,6 +340,7 @@ enum TouchTracker {
                                                      left: Bool, right: Bool)) {
         stateLock.lock()
         defer { stateLock.unlock() }
+        GLDTInvalidateSparseMotionSuppression()
         _edgeControlsEnabled = enabled
         edgeContactRun &+= 1
         edgeContactDisqualified = false
@@ -506,6 +518,7 @@ enum TouchTracker {
         edgeContactDisqualified = false
         _edgeControlsStreaming = false
         _hadLegacySessionTouches = false
+        GLDTInvalidateSparseMotionSuppression()
         _bridgeGeneration &+= 1
         let gen = _bridgeGeneration
         physicalSessions.removeAll(keepingCapacity: true)
@@ -523,6 +536,7 @@ enum TouchTracker {
     static func updateDiscreteGestureCache(enabled: Bool, since uptime: TimeInterval) {
         stateLock.lock()
         defer { stateLock.unlock() }
+        GLDTInvalidateSparseMotionSuppression()
         _discreteGesturesEnabled = enabled
         discreteSettingsUptime = uptime
         finishedDiscreteSession = nil
@@ -540,6 +554,7 @@ enum TouchTracker {
     static func updateSurfaceFeelCache(_ snapshot: SurfaceFeelSnapshot) {
         stateLock.lock()
         defer { stateLock.unlock() }
+        GLDTInvalidateSparseMotionSuppression()
         _surfaceFeelSnapshot = snapshot
     }
 
@@ -648,6 +663,7 @@ enum TouchTracker {
         lastTrackPointCount = 0
         trackPointNeedsMotion = false
         rejectedTrackPointSession = nil
+        GLDTInvalidateSparseMotionSuppression()
         _bridgeGeneration &+= 1
         stateLock.unlock()
 
@@ -935,8 +951,13 @@ private func prepareDiscreteDelivery(_ points: UnsafePointer<GLDTouchPoint>?, _ 
     TouchTracker.stateLock.lock()
     defer { TouchTracker.stateLock.unlock() }
     let discreteActive = TouchTracker._discreteGesturesEnabled
-    guard discreteActive, generation == TouchTracker._bridgeGeneration,
-          sessionStartUptime >= TouchTracker.discreteSettingsUptime else {
+    guard generation == TouchTracker._bridgeGeneration else { return (nil, discreteActive) }
+    if (count == 1 || count == 2),
+       (!discreteActive || TouchTracker.finishedDiscreteSession == sessionStartUptime),
+       !TouchTracker.otherConsumersNeedMotion(count: count, sessionStart: sessionStartUptime) {
+        GLDTAllowSparseMotionSuppression(sessionStartUptime, timestamp)
+    }
+    guard discreteActive, sessionStartUptime >= TouchTracker.discreteSettingsUptime else {
         return (nil, discreteActive)
     }
 

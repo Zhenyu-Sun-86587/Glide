@@ -109,7 +109,6 @@ struct GesturesTab: View {
                     }, onDuplicate: {
                         if let newID = store.duplicateRule(id) { selectedRule = newID }
                     })
-                    .id(id)
                 } else {
                     editorEmptyState
                 }
@@ -361,20 +360,16 @@ struct RuleEditor: View {
         return copy.localizedDisplayName
     }
 
-    private var categorizedActions: [(String, [GestureAction])] {
-        GestureAction.catalog.map { category, actions in
-            (category, actions.filter { !Settings.isAppSwitcherAction($0) })
-        }
+    private static let categorizedActions = GestureAction.catalog.map { category, actions in
+        (category, actions.filter { !Settings.isAppSwitcherAction($0) })
     }
 
-    private var continuousActions: [(String, [GestureAction])] {
-        categorizedActions.compactMap { category, actions in
-            let filtered = actions.filter {
-                $0 != .openApp && $0 != .customMenuItem
-                    && $0 != .runShortcut && $0 != .runShellCommand && $0 != .runAppleScript
-            }
-            return filtered.isEmpty ? nil : (category, filtered)
+    private static let continuousActions: [(String, [GestureAction])] = categorizedActions.compactMap { category, actions in
+        let filtered = actions.filter {
+            $0 != .openApp && $0 != .customMenuItem
+                && $0 != .runShortcut && $0 != .runShellCommand && $0 != .runAppleScript
         }
+        return filtered.isEmpty ? nil : (category, filtered)
     }
 
     private var supportsContinuousGestures: Bool {
@@ -504,6 +499,7 @@ struct RuleEditor: View {
                                 store.markRuleConfigured(rule.id)
                             }
                         }
+                        .id(rule.id)
                     } else {
                         let availableDirections = GestureDirection.supportedDirections(forFingers: rule.fingers).filter {
                             !store.isDirectionReservedByAppSwitcher(fingers: rule.fingers, direction: $0,
@@ -556,18 +552,25 @@ struct RuleEditor: View {
                                 Label(dir.localizedName, systemImage: dir.iconName).tag(dir)
                             }
                         }
-                        .onChange(of: rule.modifierFilter) { _ in
-                            if store.isDirectionReservedByAppSwitcher(fingers: rule.fingers, direction: rule.direction,
-                                                                      modifierFilter: rule.modifierFilter),
-                               let fallback = availableDirections.first {
+
+                        Picker(L("Modifier", "修饰键"), selection: Binding(
+                            get: { rule.modifierFilter },
+                            set: { modifier in
                                 var updated = rule
-                                updated.direction = fallback
-                                Self.reconcileZone(on: &updated)
+                                updated.modifierFilter = modifier
+                                @MainActor func isReserved(_ direction: GestureDirection) -> Bool {
+                                    store.isDirectionReservedByAppSwitcher(fingers: updated.fingers,
+                                        direction: direction, modifierFilter: modifier)
+                                }
+                                if isReserved(updated.direction),
+                                   let fallback = GestureDirection.supportedDirections(forFingers: updated.fingers)
+                                    .first(where: { !isReserved($0) }) {
+                                    updated.direction = fallback
+                                    Self.reconcileZone(on: &updated)
+                                }
                                 rule = updated
                             }
-                        }
-
-                        Picker(L("Modifier", "修饰键"), selection: $rule.modifierFilter) {
+                        )) {
                             ForEach(ModifierFilter.allCases, id: \.self) { m in
                                 Text(m.localizedName).tag(m)
                             }
@@ -662,10 +665,13 @@ struct RuleEditor: View {
                     }
 
                     if supportsContinuousGestures {
-                        Toggle(L("Continuous Gestures", "连续手势"), isOn: $rule.continuous)
-                            .onChange(of: rule.continuous) { enabled in
+                        Toggle(L("Continuous Gestures", "连续手势"), isOn: Binding(
+                            get: { rule.continuous },
+                            set: { enabled in
+                                rule.continuous = enabled
                                 if enabled { rule.reciprocalEnabled = false; rule.reciprocalAction = nil }
                             }
+                        ))
                     }
                 } header: {
                     Text(L("Do", "执行动作"))
@@ -720,7 +726,7 @@ struct RuleEditor: View {
                                     get: { rule.reciprocalAction ?? rule.action.inverseAction ?? .doNothing },
                                     set: { rule.reciprocalAction = $0 }
                                 )) {
-                                    ForEach(categorizedActions, id: \.0) { cat, actions in
+                                    ForEach(Self.categorizedActions, id: \.0) { cat, actions in
                                         Section(GestureAction.localizedCategory(cat)) {
                                             ForEach(actions, id: \.self) { action in
                                                 Label(action.localizedName, systemImage: action.iconName).tag(action)
@@ -736,32 +742,39 @@ struct RuleEditor: View {
             }
             .formStyle(.grouped)
         }
+        .onChange(of: rule.id) { _ in
+            showMenuPicker = false
+            showConditions = false
+        }
     }
 
     // MARK: - Action sub-editors
 
+    private func selectAction(_ newValue: GestureAction) {
+        guard newValue != rule.action else { return }
+        rule.action = newValue
+        if newValue == .customMenuItem  { rule.menuItemPath = nil }
+        if newValue == .customShortcut  { rule.customShortcut = nil }
+        if newValue == .advancedKeyboard { rule.advancedKeyboard = [] }
+        if newValue == .runShortcut     { rule.shortcutName = nil }
+        if newValue == .runShellCommand || newValue == .runAppleScript { rule.script = nil }
+        if rule.isDraft && newValue != .doNothing
+            && newValue != .customMenuItem && newValue != .customShortcut
+            && newValue != .advancedKeyboard && newValue != .runShortcut
+            && newValue != .runShellCommand && newValue != .runAppleScript {
+            store.markRuleConfigured(rule.id)
+        }
+    }
+
     @ViewBuilder
     private var primaryActionRows: some View {
-        Picker(L("Action", "动作"), selection: $rule.action) {
-            ForEach(categorizedActions, id: \.0) { cat, actions in
+        Picker(L("Action", "动作"), selection: Binding(get: { rule.action }, set: selectAction)) {
+            ForEach(Self.categorizedActions, id: \.0) { cat, actions in
                 Section(GestureAction.localizedCategory(cat)) {
                     ForEach(actions, id: \.self) { action in
                         Label(action.localizedName, systemImage: action.iconName).tag(action)
                     }
                 }
-            }
-        }
-        .onChange(of: rule.action) { newValue in
-            if newValue == .customMenuItem  { rule.menuItemPath = nil }
-            if newValue == .customShortcut  { rule.customShortcut = nil }
-            if newValue == .advancedKeyboard { rule.advancedKeyboard = [] }
-            if newValue == .runShortcut     { rule.shortcutName = nil }
-            if newValue == .runShellCommand || newValue == .runAppleScript { rule.script = nil }
-            if rule.isDraft && newValue != .doNothing
-                && newValue != .customMenuItem && newValue != .customShortcut
-                && newValue != .advancedKeyboard && newValue != .runShortcut
-                && newValue != .runShellCommand && newValue != .runAppleScript {
-                store.markRuleConfigured(rule.id)
             }
         }
 
@@ -823,6 +836,7 @@ struct RuleEditor: View {
             .onChange(of: rule.customShortcut) { _ in
                 if rule.customShortcut?.isValid == true { store.markRuleConfigured(rule.id) }
             }
+            .id(rule.id)
         }
 
         if rule.action == .advancedKeyboard {
@@ -847,6 +861,7 @@ struct RuleEditor: View {
             .onChange(of: rule.shortcutName) { _ in
                 if !(rule.shortcutName ?? "").isEmpty { store.markRuleConfigured(rule.id) }
             }
+            .id(rule.id)
         }
 
         if rule.action == .runShellCommand || rule.action == .runAppleScript {
@@ -868,6 +883,7 @@ struct RuleEditor: View {
             .onChange(of: rule.script) { _ in
                 if !(rule.script ?? "").isEmpty { store.markRuleConfigured(rule.id) }
             }
+            .id(rule.id)
         }
     }
 
@@ -879,7 +895,7 @@ struct RuleEditor: View {
         keyboard: Binding<[KeyboardInputStep]>
     ) -> some View {
         Picker(label, selection: action) {
-            ForEach(continuousActions, id: \.0) { cat, actions in
+            ForEach(Self.continuousActions, id: \.0) { cat, actions in
                 Section(GestureAction.localizedCategory(cat)) {
                     ForEach(actions, id: \.self) { a in
                         Label(a.localizedName, systemImage: a.iconName).tag(a)
@@ -890,6 +906,7 @@ struct RuleEditor: View {
         if action.wrappedValue == .customShortcut {
             LabeledContent(L("\(label) Shortcut", "\(label)快捷键")) {
                 ShortcutRecorderView(shortcut: shortcut)
+                    .id(rule.id)
             }
         }
         if action.wrappedValue == .advancedKeyboard {

@@ -1975,8 +1975,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         verifyStage3HardeningRegressions(check)
         verifyStage4NativeZoom(check)
 
+        verifyLogFile(check)
         verifyTrackPointFrames(check)
         print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 + Stage 3 + Stage 4 discrete gesture & nativeZoom verification PASSED.")
+    }
+
+    private static func verifyLogFile(_ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = dir.appendingPathComponent("debug.log")
+        let old = url.appendingPathExtension("old")
+        let file = AppLogger.LogFile(url: url, limit: 8)
+        defer {
+            file.close()
+            try? fm.removeItem(at: dir)
+        }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("ab".utf8).write(to: url)
+            try file.append(Data("cd".utf8))
+            // Rename the open inode. A per-line reopen would write to a different file.
+            let moved = dir.appendingPathComponent("open")
+            try fm.moveItem(at: url, to: moved)
+            try file.append(Data("efgh".utf8))
+            check(try Data(contentsOf: moved) == Data("abcdefgh".utf8), "Logger must reuse its open handle")
+            try fm.moveItem(at: moved, to: url)
+            try file.append(Data("12345678".utf8))
+            check(try Data(contentsOf: old) == Data("abcdefgh".utf8), "Rotation must include pre-existing bytes")
+            try file.append(Data("9".utf8))
+            check(try Data(contentsOf: old) == Data("12345678".utf8), "Rotation must replace the older backup")
+            check(try Data(contentsOf: url) == Data("9".utf8), "Rotated line belongs in the new file")
+            try file.clear()
+            check(try Data(contentsOf: url).isEmpty && !fm.fileExists(atPath: old.path), "Clear resets both log files")
+            try file.append(Data("after".utf8))
+            file.close()
+            try file.append(Data("off".utf8))
+            check(try Data(contentsOf: url) == Data("afteroff".utf8), "Writer must resume after clear and close")
+            print("[TEST-DISCRETE] Persistent log handle, rotation, clear and reopen passed.")
+        } catch {
+            check(false, "Log file fixture failed: \(error)")
+        }
     }
 
     @MainActor
@@ -2740,7 +2778,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let engine = GestureEngine.shared
             var actions: [(rule: GestureRule, label: String, fingers: Int)] = []
 
-            func setupEngine(rules: [GestureRule], edgeMarginEnabled: Bool = true, widthMm: Double = 142.67, heightMm: Double = 85.09, continuousDebounce: Double = 0.15) {
+            func setupEngine(rules: [GestureRule], edgeMarginEnabled: Bool = true, widthMm: Double = 142.67, heightMm: Double = 85.09, continuousDebounce: Double = 0.15, configure: (inout GlideConfig) -> Void = { _ in }) {
                 engine.stopOfflineTestSession()
                 GLDTTestDetach()
                 actions.removeAll()
@@ -2758,6 +2796,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 cfg.tuning.edgeMarginBottom = 0.08
                 cfg.tuning.tapHoldDuration = 0.35
                 cfg.tuning.continuousDebounce = continuousDebounce
+                configure(&cfg)
                 Settings.shared.apply(cfg)
 
                 engine.testActionObserver = { rule, label, fingers in
@@ -2780,6 +2819,105 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let pinch3  = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop)
             let swipeUp3 = GestureRule(fingers: 3, direction: .swipeUp, action: .maximizeWindow)
             let hold3 = GestureRule(fingers: 3, direction: .tapHold, action: .spotlight)
+
+            // Observe frames on the Swift side of the production C callback, even
+            // when the finished recognizer no longer enqueues its delivery on main.
+            func latestFrame() -> ContactFrameSnapshot? {
+                TouchTracker.discreteFrame(at: .greatestFiniteMagnitude)?.frame
+            }
+            let cornerClick = GestureRule(fingers: 1, direction: .click, zone: .topLeft, action: .spotlight)
+            let center = pt(1, 0.5, 0.5)
+            let partner = pt(2, 0.6, 0.5)
+            setupEngine(rules: [cornerClick])
+            inject(200, [center])
+            drainMain()
+            inject(200.01, [pt(1, 0.51, 0.5)])
+            let lastMotion = latestFrame()?.timestamp
+            check(lastMotion != nil, "Center landing must reach the discrete recognizer")
+            for tick in 1...120 {
+                inject(200.01 + Double(tick) / 200, [pt(1, 0.51 + Float(tick) / 1000, 0.5)])
+            }
+            check(latestFrame()?.timestamp == lastMotion, "Rejected cursor motion must stop at the C bridge")
+            inject(200.8, [pt(1, 0.01, 0.5)])
+            check(TouchTracker.glideActiveTouches == 0, "Moving into the legacy margin must update the filtered count")
+            inject(200.81, [center])
+            check(TouchTracker.glideActiveTouches == 1, "Moving out of the legacy margin must restore the filtered contact")
+            inject(201, [pt(4, 0.4, 0.5)])
+            check(latestFrame()?.contacts.first?.id == 4, "Same-count replacement must cross a quiet bridge")
+            inject(201.001, [pt(4, 0.4, 0.5), partner])
+            check(latestFrame()?.rawActiveCount == 2, "1→2 landing must bypass interval and suppression")
+            inject(201.002, [pt(4, 0.4, 0.5), partner, center])
+            check(latestFrame()?.rawActiveCount == 3, "2→3 landing must bypass interval and suppression")
+            inject(201.003, [])
+            drainMain()
+            check(latestFrame() == nil, "Quiet sessions must still close at all-up")
+
+            // The same physical finger can click twice. Movement between presses
+            // must still update the HID correlation frame for the second click.
+            inject(202, [pt(1, 0.03, 0.97)])
+            drainMain()
+            for cycle in 0..<2 {
+                let sampleTime = 202.01 + Double(cycle) * 0.03
+                inject(sampleTime, [pt(1, 0.031 + Float(cycle) * 0.001, 0.97)])
+                drainMain()
+                guard let f = latestFrame() else { check(false, "Missing repeat press sample"); return }
+                check(f.timestamp == sampleTime, "Re-armed press must keep receiving moved frames")
+                engine.applyDiscreteInput(.pressure(stage: 1, behavior: .primary), at: f.hostUptime, frame: f)
+                engine.applyDiscreteInput(.pressure(stage: 0, behavior: .primary), at: f.hostUptime + 0.0001, frame: f)
+            }
+            check(actions.map { $0.rule.direction } == [.click, .click], "Both presses must fire without an intervening lift")
+            inject(202.2, [])
+            drainMain()
+
+            setupEngine(rules: [cornerClick]) {
+                $0.trackPoint.enabled = true
+                $0.trackPoint.activationMode = "two_finger_hold"
+                $0.trackPoint.hapticFeedback = false
+            }
+            inject(203, [center])
+            drainMain()
+            inject(203.01, [pt(1, 0.501, 0.5)])
+            inject(203.02, [pt(1, 0.502, 0.5)])
+            check(latestFrame()?.timestamp == 203.01, "TrackPoint waiting for two fingers may idle on the first")
+            inject(203.021, [center, partner])
+            drainMain()
+            inject(203.03, [pt(1, 0.501, 0.5), partner])
+            inject(203.04, [pt(1, 0.502, 0.5), partner])
+            check(latestFrame()?.timestamp == 203.04 && TrackPointController.shared.isClaimingSession,
+                  "Joining TrackPoint contact must restore continuous pair motion")
+            inject(203.041, [partner])
+            check(latestFrame()?.rawActiveCount == 1, "2→1 TrackPoint lift must bypass the motion gate")
+            inject(203.05, [])
+            drainMain()
+
+            setupEngine(rules: [cornerClick]) { $0.edgeControls.enabled = true }
+            inject(204, [center])
+            drainMain()
+            inject(204.01, [pt(1, 0.51, 0.5)])
+            inject(204.02, [pt(1, 0.52, 0.5)])
+            check(latestFrame()?.timestamp == 204.01, "Disqualified off-edge contact may idle")
+            inject(204.021, [pt(5, 0.02, 0.5)])
+            drainMain()
+            inject(204.03, [pt(5, 0.02, 0.501)])
+            inject(204.04, [pt(5, 0.02, 0.502)])
+            check(latestFrame()?.timestamp == 204.04 && EdgeControlsController.shared.activeEdge == .left,
+                  "Replacement edge contact must revive the stream and retain edge ownership")
+            inject(204.05, [])
+            drainMain()
+
+            setupEngine(rules: [cornerClick])
+            inject(205, [center])
+            drainMain()
+            inject(205.01, [pt(1, 0.501, 0.5)])
+            inject(205.02, [pt(1, 0.502, 0.5)])
+            check(latestFrame()?.timestamp == 205.01, "Surface Feel test must start with a quiet contact")
+            TouchTracker.updateSurfaceFeelCache(SurfaceFeelSnapshot(enabled: true, intensity: 0))
+            inject(205.03, [pt(1, 0.503, 0.5)])
+            inject(205.04, [pt(1, 0.504, 0.5)])
+            check(latestFrame()?.timestamp == 205.04, "Enabling Surface Feel must immediately resume motion")
+            inject(205.05, [])
+            drainMain()
+            print("[TEST-DISCRETE] Sparse motion suppression, boundaries, repeat presses and consumer wakeup passed.")
 
             // M7: Measured aspect ratio from GLDTGetSurfaceDimensions (85.09 / 142.67 = 0.5964 != 0.625)
             setupEngine(rules: [spread3, pinch3, swipeUp3, hold3], edgeMarginEnabled: true, widthMm: 142.67, heightMm: 85.09)
@@ -4563,17 +4701,15 @@ struct GestureApp: App {
         }
         .menuBarExtraStyle(.menu)
 
-        Window("Glide Preferences", id: "preferences") {
-            PreferencesWindow()
-                .environmentObject(preferencesStore)
-                .environmentObject(engineBridge)
-        }
-        .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified)
-        .defaultSize(width: 820, height: 600)
-        .windowResizability(.contentMinSize)
-
         SwiftUI.Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button(L("Open Preferences…", "打开偏好设置…")) {
+                        PreferencesWindowController.shared.show()
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                }
+            }
     }
 }
 import SwiftUI

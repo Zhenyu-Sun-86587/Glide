@@ -108,6 +108,9 @@ static GLDTStatus last_start_status = GLDTStatusStartFailed;
 // Edge Controls and Surface Feel can request a lower floor.
 static int32_t minimum_contact_count = 3;
 static bool discrete_enabled = false;
+static bool sparse_consumers_idle = false;
+static bool edge_margin_enabled = false;
+static float edge_min_x, edge_max_x, edge_min_y, edge_max_y;
 // Once any active contact frame in a physical session has been forwarded to Swift
 // (whether discrete or legacy 3+ finger), its final all-up (count == 0) must also
 // reach Swift so staggered lifts (e.g. 3->2->0) always close the session cleanly (#5).
@@ -166,6 +169,25 @@ static bool contacts_moved_meaningfully(
         if (previous_index < 0 ||
             fabsf(x[current_index] - last_forwarded_x[previous_index]) >= minimum_position_delta ||
             fabsf(y[current_index] - last_forwarded_y[previous_index]) >= minimum_position_delta) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool in_edge_margin(float x, float y) {
+    return x < edge_min_x || x > edge_max_x || y < edge_min_y || y > edge_max_y;
+}
+
+// Called only for one or two unchanged IDs. Keep Swift's filtered touch
+// counts, lift time and first-seen times accurate for a later legacy click.
+static bool sparse_edge_membership_changed(
+    const int32_t *ids, const float *x, const float *y, int32_t count
+) {
+    if (!edge_margin_enabled) return false;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t prev = (ids[i] == last_forwarded_identifiers[i]) ? i : 1 - i;
+        if (in_edge_margin(x[i], y[i]) != in_edge_margin(last_forwarded_x[prev], last_forwarded_y[prev])) {
             return true;
         }
     }
@@ -248,6 +270,7 @@ static float mean_physical_radius(
 }
 
 static void reset_forwarding_state_locked(void) {
+    sparse_consumers_idle = false;
     forwarding_gesture = false;
     last_forwarded_timestamp = 0;
     last_forwarded_active_count = 0;
@@ -385,6 +408,16 @@ static int contact_frame_callback(
             );
         }
         bool boundary = started || contact_count_changed || contact_id_changed;
+        bool session_finished = (start_uptime > 0.0 && finished_discrete_session_uptime == start_uptime);
+        if (boundary) {
+            sparse_consumers_idle = false;
+        } else if (sparse && sparse_consumers_idle && (!discrete_enabled || session_finished) &&
+                   !sparse_edge_membership_changed(active_identifiers, active_x, active_y, active_count)) {
+            // Only interior motion can stop. Continuous 3F gestures and every
+            // contact boundary retain their original cadence and ownership.
+            pthread_mutex_unlock(&state_lock);
+            return 0;
+        }
         float current_radius = (active_count == 2 || active_count == 3)
             ? mean_physical_radius(active_x, active_y, active_count, vertical_scale)
             : 0.0f;
@@ -409,8 +442,6 @@ static int contact_frame_callback(
             minimum_position_delta
         );
         forwarding_gesture = true;
-
-        bool session_finished = (start_uptime > 0.0 && finished_discrete_session_uptime == start_uptime);
 
         // Forward rising force AND a bounded stream of real stationary sensor ticks
         // near/above the secondary Force Click threshold. Comparing against the last
@@ -593,6 +624,7 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
         count = 32;
     }
     pthread_mutex_lock(&state_lock);
+    sparse_consumers_idle = false;
     discrete_enabled = discrete;
     if (minimum_contact_count != count) {
         minimum_contact_count = count;
@@ -613,6 +645,33 @@ void GLDTMarkDiscreteSessionFinished(double session_start_uptime_val) {
     if (session_start_uptime > 0.0 && session_start_uptime == session_start_uptime_val) {
         finished_discrete_session_uptime = session_start_uptime_val;
     }
+    pthread_mutex_unlock(&state_lock);
+}
+
+void GLDTAllowSparseMotionSuppression(double session_start, double sample_timestamp) {
+    pthread_mutex_lock(&state_lock);
+    if (session_start > 0 && session_start == session_start_uptime &&
+        last_forwarded_timestamp == sample_timestamp &&
+        (last_forwarded_active_count == 1 || last_forwarded_active_count == 2)) {
+        sparse_consumers_idle = true;
+    }
+    pthread_mutex_unlock(&state_lock);
+}
+
+void GLDTSetLegacyEdgeMargin(bool enabled, float left, float right, float top, float bottom) {
+    pthread_mutex_lock(&state_lock);
+    edge_margin_enabled = enabled;
+    edge_min_x = left;
+    edge_max_x = 1.0f - right;
+    edge_min_y = bottom;
+    edge_max_y = 1.0f - top;
+    sparse_consumers_idle = false;
+    pthread_mutex_unlock(&state_lock);
+}
+
+void GLDTInvalidateSparseMotionSuppression(void) {
+    pthread_mutex_lock(&state_lock);
+    sparse_consumers_idle = false;
     pthread_mutex_unlock(&state_lock);
 }
 

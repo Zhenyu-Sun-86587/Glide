@@ -1033,7 +1033,11 @@ final class Settings {
     /// TouchTracker's snapshot cache (same pattern as `_tuning`).
     private let surfaceFeelLock = NSLock()
     private var _surfaceFeel: SurfaceFeelSettings = SurfaceFeelSettings()
-    private var _debugLogging:    Bool                = false
+    private var _debugLogging = false {
+        didSet {
+            if oldValue != _debugLogging { AppLogger.setFileLoggingEnabled(_debugLogging) }
+        }
+    }
     private var _launchAtLogin:   Bool                = false
     private var _autoDisableNativeGestures: Bool      = false
     private var _language:        AppLanguage         = .system

@@ -5,12 +5,11 @@ struct MenuBarView: View {
     @EnvironmentObject var preferencesStore: PreferencesStore
     @EnvironmentObject var engineBridge:  EngineBridge
     @ObservedObject private var updater = UpdateChecker.shared
-    @Environment(\.openWindow) var openWindow
 
     var body: some View {
         let _ = preferencesStore.language
         Button(L("Open Preferences…", "打开偏好设置…")) {
-            showPreferences()
+            PreferencesWindowController.shared.show()
         }
         .keyboardShortcut(",", modifiers: .command)
 
@@ -53,7 +52,7 @@ struct MenuBarView: View {
         switch updater.state {
         case .available(let update):
             Button(L("Install Update \(update.tag)…", "安装更新 \(update.tag)…")) {
-                showPreferences(tab: .general)
+                PreferencesWindowController.shared.show(tab: .general)
                 updater.downloadAndInstall(update)
             }
 
@@ -68,16 +67,9 @@ struct MenuBarView: View {
 
         case .idle, .checking, .upToDate, .failed, .manualInstall:
             Button(L("Check for Updates…", "检查更新…")) {
-                showPreferences(tab: .general)
+                PreferencesWindowController.shared.show(tab: .general)
                 updater.check()
             }
         }
-    }
-
-    private func showPreferences(tab: PrefsTab? = nil) {
-        if let tab { PreferencesNavigator.shared.tab = tab }
-        NSApp.setActivationPolicy(.regular)
-        openWindow(id: "preferences")
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

@@ -60,6 +60,13 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete);
 /// stationary confirmation forwarding to return to idle immediately.
 void GLDTMarkDiscreteSessionFinished(double session_start_uptime);
 
+/// Swift has checked the other low-contact consumers for this exact delivered
+/// sample. The permission expires on a contact boundary or settings change.
+void GLDTAllowSparseMotionSuppression(double session_start, double sample_timestamp);
+void GLDTInvalidateSparseMotionSuppression(void);
+/// Filtered contact transitions feed legacy click timing even below three fingers.
+void GLDTSetLegacyEdgeMargin(bool enabled, float left, float right, float top, float bottom);
+
 /// Notifies the bridge that a confirmed secondary 2-finger press has begun so any
 /// prior pre-press dwell above 450 units never exhausts the squeeze confirmation window.
 void GLDTNoteSecondaryPressOnset(double session_start_uptime);

@@ -151,6 +151,12 @@ private enum SwitcherRailIcon {
         return rendered
     }
 
+    static func pruneExitedApps() {
+        guard !cache.isEmpty else { return }
+        let running = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+        cache = cache.filter { running.contains($0.key.pid) }
+    }
+
     static func render(_ icon: NSImage, scale: CGFloat) -> Image? {
         let pixels = Int((canvasSide * scale).rounded())
         guard pixels > 0, let context = CGContext(
@@ -368,6 +374,7 @@ final class AppSwitcherOverlayController {
     private let backdrop = LiquidGlassBackdropView(frame: .zero)
     private var captureGeneration = UUID()
     private var captureTask: AppSwitcherPreviewCaptureTask?
+    private var idleCleanup: DispatchWorkItem?
     private var captureRequest: DispatchWorkItem?
     private var windowsByApp: [[AppSwitcherWindow]] = []
     /// Resolved once per open. The check is a cross-process question, and it was
@@ -410,6 +417,8 @@ final class AppSwitcherOverlayController {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         guard let screen else { return false }
 
+        idleCleanup?.cancel()
+        idleCleanup = nil
         captureRequest?.cancel()
         captureTask?.cancel()
         let generation = UUID()
@@ -497,6 +506,15 @@ final class AppSwitcherOverlayController {
         model.clear()
         thumbnails.clear()
         backdrop.clear()
+
+        idleCleanup?.cancel()
+        let cleanup = DispatchWorkItem { [weak self] in
+            AppSwitcherPreviewProvider.reset()
+            SwitcherRailIcon.pruneExitedApps()
+            self?.idleCleanup = nil
+        }
+        idleCleanup = cleanup
+        DispatchQueue.main.asyncAfter(deadline: .now() + AppSwitcherPreviewProvider.cacheLifetime, execute: cleanup)
     }
 
     private func scheduleVisibleCapture(generation: UUID, delay: TimeInterval) {

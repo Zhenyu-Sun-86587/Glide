@@ -72,7 +72,6 @@ struct KeyboardTab: View {
                         selectedRule = nil
                         store.removeRule(id)
                     })
-                    .id(id)
                 } else {
                     VStack(spacing: 8) {
                         Image(systemName: "keyboard")

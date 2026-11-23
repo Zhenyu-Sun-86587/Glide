@@ -103,7 +103,7 @@ struct GestureAnimationView: View {
                 if reduceMotion || !windowAppearsActive {
                     staticGestureContent
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         let time = context.date.timeIntervalSinceReferenceDate
                         let progress = (time.truncatingRemainder(dividingBy: cycleDuration)) / cycleDuration
                         animatedGestureContent(progress: progress)

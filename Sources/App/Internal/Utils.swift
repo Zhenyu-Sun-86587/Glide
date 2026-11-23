@@ -80,6 +80,16 @@ enum Haptic {
 enum AppLogger {
     private static let fileQueue = DispatchQueue(label: "com.glide.logger", qos: .utility)
     private static let maxLogBytes: UInt64 = 2 * 1024 * 1024 // 2 MB
+    private static let file = LogFile(url: logFileURL, limit: maxLogBytes)
+    private static var fileLoggingEnabled = false // fileQueue only
+
+    static func setFileLoggingEnabled(_ enabled: Bool) {
+        fileQueue.async {
+            fileLoggingEnabled = enabled
+            if !enabled { file.close() }
+        }
+    }
+
     private static let timestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -110,9 +120,10 @@ enum AppLogger {
         let body = message()
         let date = Date()
         fileQueue.async {
+            guard fileLoggingEnabled else { return }
             let line = "[\(timestampFormatter.string(from: date))] \(body)"
             print(line)
-            appendLineLocked(line + "\n")
+            try? file.append(Data((line + "\n").utf8))
         }
     }
 
@@ -158,16 +169,7 @@ enum AppLogger {
     }
 
     static func clearLog() -> Bool {
-        fileQueue.sync {
-            do {
-                let fm = FileManager.default
-                try fm.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
-                let backup = logDirectoryURL.appendingPathComponent("debug.log.old")
-                if fm.fileExists(atPath: backup.path) { try fm.removeItem(at: backup) }
-                try "".write(to: logFileURL, atomically: true, encoding: .utf8)
-                return true
-            } catch { return false }
-        }
+        fileQueue.sync { (try? file.clear()) != nil }
     }
 
     private static func ensureLogFileExists() {
@@ -181,32 +183,66 @@ enum AppLogger {
         }
     }
 
-    private static func appendLineLocked(_ line: String) {
-        let fm = FileManager.default
-        let dir = logDirectoryURL
-        let url = logFileURL
-        do {
-            if !fm.fileExists(atPath: dir.path) {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    /// Owned by fileQueue. Tests use a separate directory and the same writer.
+    final class LogFile {
+        private let url: URL
+        private let limit: UInt64
+        private var backup: URL { url.appendingPathExtension("old") }
+        private var handle: FileHandle?
+        private var bytes: UInt64 = 0
+
+        init(url: URL, limit: UInt64) {
+            self.url = url
+            self.limit = limit
+        }
+
+        func close() {
+            try? handle?.close()
+            handle = nil
+            bytes = 0
+        }
+
+        func clear() throws {
+            close()
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try removeBackup()
+            try Data().write(to: url, options: .atomic)
+        }
+
+        private func removeBackup() throws {
+            if FileManager.default.fileExists(atPath: backup.path) {
+                try FileManager.default.removeItem(at: backup)
             }
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? UInt64,
-               size >= maxLogBytes {
-                let backup = dir.appendingPathComponent("debug.log.old")
-                try? fm.removeItem(at: backup)
-                try? fm.moveItem(at: url, to: backup)
+        }
+
+        private func openForAppend() throws -> FileHandle {
+            if let handle { return handle }
+            let fm = FileManager.default
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: url.path) {
+                try Data().write(to: url, options: .withoutOverwriting)
             }
-            let data = Data(line.utf8)
-            if fm.fileExists(atPath: url.path) {
-                let handle = try FileHandle(forWritingTo: url)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
-            } else {
-                try data.write(to: url, options: .atomic)
+            let opened = try FileHandle(forWritingTo: url)
+            handle = opened
+            bytes = try opened.seekToEnd()
+            return opened
+        }
+
+        func append(_ data: Data) throws {
+            do {
+                var writer = try openForAppend()
+                if bytes > 0 && bytes + UInt64(data.count) > limit {
+                    close()
+                    try removeBackup()
+                    try FileManager.default.moveItem(at: url, to: backup)
+                    writer = try openForAppend()
+                }
+                try writer.write(contentsOf: data)
+                bytes += UInt64(data.count)
+            } catch {
+                close()
+                throw error
             }
-        } catch {
-            // Avoid recursive logging on disk failure.
         }
     }
 }

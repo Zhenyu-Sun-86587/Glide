@@ -46,7 +46,7 @@ enum AppSwitcherPreviewProvider {
     )
     private static let cacheLock = NSLock()
     private static var cache: [CGWindowID: CacheEntry] = [:]
-    private static let cacheLifetime: TimeInterval = 60
+    static let cacheLifetime: TimeInterval = 60
     /// A capture is expensive enough that the cache should outlive one pass over
     /// the running apps. At the old 18 it did not: browsing a dozen multi-window
     /// apps evicted the previews from the start of the rail before the user got
@@ -60,6 +60,7 @@ enum AppSwitcherPreviewProvider {
     /// enough that visiting the window's Space makes it eligible again.
     private static var unavailable: Set<CGWindowID> = []
 
+    /// Idle cleanup also releases frozen off-Space captures, including closed windows.
     /// Callers gate on Screen Recording access once per switcher open and call
     /// `reset()` when it is missing, so neither of the hot paths below has to ask.
     static func reset() {

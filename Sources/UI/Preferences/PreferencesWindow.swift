@@ -42,6 +42,56 @@ final class PreferencesNavigator: ObservableObject {
     @Published var tab: PrefsTab = .gestures
 }
 
+@MainActor
+final class PreferencesWindowController: NSObject, NSWindowDelegate {
+    static let shared = PreferencesWindowController()
+    private var window: NSWindow?
+
+    func show(tab: PrefsTab? = nil) {
+        if let tab { PreferencesNavigator.shared.tab = tab }
+        let preferences: NSWindow
+        if let window {
+            preferences = window
+        } else {
+            let root = PreferencesWindow()
+                .environmentObject(PreferencesStore.shared)
+                .environmentObject(EngineBridge.shared)
+            preferences = NSWindow(contentViewController: NSHostingController(rootView: root))
+            preferences.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            preferences.title = L("Glide Preferences", "Glide 偏好设置")
+            preferences.toolbarStyle = .unified
+            preferences.toolbar = NSToolbar(identifier: "GlidePreferences")
+            preferences.contentMinSize = NSSize(width: 760, height: 520)
+            preferences.setContentSize(NSSize(width: 820, height: 600))
+            preferences.center()
+            preferences.setFrameAutosaveName("preferences")
+            preferences.isReleasedWhenClosed = false
+            preferences.delegate = self
+            window = preferences
+        }
+        NSApp.setActivationPolicy(.regular)
+        if preferences.isMiniaturized { preferences.deminiaturize(nil) }
+        preferences.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        closing.contentViewController = nil
+        closing.contentView = nil
+        window = nil
+        Self.restoreAccessoryPolicy(closing: closing)
+    }
+
+    static func restoreAccessoryPolicy(closing: NSWindow) {
+        let hasRegularWindow = NSApp.windows.contains {
+            $0 !== closing && ($0.isVisible || $0.isMiniaturized)
+                && $0.canBecomeMain && !($0 is NSPanel)
+        }
+        if !hasRegularWindow { NSApp.setActivationPolicy(.accessory) }
+    }
+}
+
 struct PreferencesWindow: View {
     @ObservedObject private var navigator = PreferencesNavigator.shared
     @EnvironmentObject var preferencesStore: PreferencesStore
@@ -76,13 +126,6 @@ struct PreferencesWindow: View {
             .navigationTitle(selectedTab.localizedName)
         }
         .frame(minWidth: 760, minHeight: 520)
-        .onAppear {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        .onDisappear {
-            NSApp.setActivationPolicy(.accessory)
-        }
     }
 
     /// Engine status pinned under the sidebar — visible from every tab.

@@ -58,7 +58,9 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         // Closing counts as done either way — don't nag on every launch.
         UserDefaults.standard.set(true, forKey: Self.completedKey)
         window = nil
-        NSApp.setActivationPolicy(.accessory)
+        if let closing = notification.object as? NSWindow {
+            PreferencesWindowController.restoreAccessoryPolicy(closing: closing)
+        }
         if !AXIsProcessTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
             AXIsProcessTrustedWithOptions(options)
