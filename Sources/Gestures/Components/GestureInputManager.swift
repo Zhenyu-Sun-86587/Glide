@@ -319,14 +319,16 @@ final class GestureInputManager {
                     // down/up feedback — adding one reads as a triple "crunch".
                     let sample = eventUptime.flatMap { TouchTracker.discreteFrame(at: $0)?.frame }
                     let downTime = eventUptime ?? receipt
+                    let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
+                        ?? TouchTracker.physicalSessionKey(at: downTime)
                     DispatchQueue.main.async {
                         let engine = GestureEngine.shared
                         if engine.allowsLegacyPress(for: sample) {
                             engine.processClick(
                                 fingerCount: count,
                                 downUptime: downTime,
-                                sessionBridgeGeneration: sample?.bridgeGeneration,
-                                sessionStartUptime: sample?.sessionStartUptime
+                                sessionBridgeGeneration: session?.0,
+                                sessionStartUptime: session?.1
                             )
                         }
                     }
@@ -448,11 +450,13 @@ final class GestureInputManager {
             if event.type == .leftMouseUp {
                 let upTime = EventClock.uptime(for: event, received: receipt) ?? receipt
                 let sample = TouchTracker.discreteFrame(at: upTime)?.frame
+                let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
+                    ?? TouchTracker.physicalSessionKey(at: upTime)
                 DispatchQueue.main.async {
                     self.engine?.flushPendingClick(
                         at: upTime,
-                        sessionBridgeGeneration: sample?.bridgeGeneration,
-                        sessionStartUptime: sample?.sessionStartUptime
+                        sessionBridgeGeneration: session?.0,
+                        sessionStartUptime: session?.1
                     )
                 }
             }
@@ -572,8 +576,18 @@ final class GestureInputManager {
         guard TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) else { return }
         guard now - lastForceClickTime > forceCooldown else { return }
         lastForceClickTime = now
+        let forceUptime = uptime
+        let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
+            ?? TouchTracker.physicalSessionKey(at: forceUptime)
         DispatchQueue.main.async {
-            if engine.allowsLegacyPress(for: sample) { engine.processForceClick(fingerCount: count) }
+            if engine.allowsLegacyPress(for: sample) {
+                engine.processForceClick(
+                    fingerCount: count,
+                    eventUptime: forceUptime,
+                    sessionBridgeGeneration: session?.0,
+                    sessionStartUptime: session?.1
+                )
+            }
         }
     }
 

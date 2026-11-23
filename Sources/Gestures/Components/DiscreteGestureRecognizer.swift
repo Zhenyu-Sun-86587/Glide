@@ -1259,9 +1259,10 @@ final class DiscreteGestureRecognizer {
               eventUptime > releaseFloor else { return .init() }
         switch session.pressState {
         case .pressed(let cycleID, let pressedAt, behavior: .unknown, secondaryConfirmed: false, var baseline, let peak, let highFrames):
-            // Allow late-delivered rightDown whose acquisition timestamp slightly precedes
-            // stage-1 (`pressedAt`) within `secondaryRoutePairingWindow` of the same open cycle.
-            guard abs(eventUptime - pressedAt) <= configuration.secondaryRoutePairingWindow else { return .init() }
+            // Both onset timestamps (`pressedAt` and `eventUptime`) must strictly follow
+            // any observed release boundary so a released press can never pair forward (#4).
+            guard pressedAt > releaseFloor,
+                  abs(eventUptime - pressedAt) <= configuration.secondaryRoutePairingWindow else { return .init() }
             session.secondaryDownUptime = eventUptime
             if baseline <= 0 {
                 baseline = resolvedBaselineForce(for: session, observedFrame: observedFrame)
@@ -1276,10 +1277,12 @@ final class DiscreteGestureRecognizer {
                 highForceFrames: highFrames
             )
             phase = .twoFingerForceCandidate(session)
+            GLDTNoteSecondaryPressOnset(sessionStartUptime)
         case .ready:
             guard eventUptime >= lastInputUptime else { return .init() }
             session.secondaryDownUptime = eventUptime
             phase = .twoFingerForceCandidate(session)
+            GLDTNoteSecondaryPressOnset(sessionStartUptime)
         default:
             break
         }
@@ -1416,10 +1419,13 @@ final class DiscreteGestureRecognizer {
                 return result
             case .pressed(let cycleID, let pressedAt, let currentBehavior, let secondaryConfirmed, var baseline, let peak, let highForceFrames):
                 if stage == 1 {
+                    let releaseFloor = max(session.lastCompletedCycleReleaseUptime, session.lastSecondaryUpUptime)
                     if currentBehavior == .unknown,
                        pressureBehavior == .unknown,
                        !secondaryConfirmed,
                        let downAt = session.secondaryDownUptime,
+                       pressedAt > releaseFloor,
+                       downAt > releaseFloor,
                        abs(pressedAt - downAt) <= configuration.secondaryRoutePairingWindow {
                         if baseline <= 0 {
                             baseline = resolvedBaselineForce(for: session, observedFrame: observedFrame)
@@ -1434,6 +1440,7 @@ final class DiscreteGestureRecognizer {
                             highForceFrames: highForceFrames
                         )
                         phase = .twoFingerForceCandidate(session)
+                        GLDTNoteSecondaryPressOnset(sessionStartUptime)
                     }
                     return result
                 }
@@ -1460,15 +1467,21 @@ final class DiscreteGestureRecognizer {
                     emitNativeTwoFingerForce(for: session, bridgeGeneration: bridgeGeneration,
                                              sessionStartUptime: sessionStartUptime, observedFrame: observedFrame, into: &result)
                 } else {
+                    let releaseFloor = max(session.lastCompletedCycleReleaseUptime, session.lastSecondaryUpUptime)
+                    // An `.unknown` stage-1 pressure timestamped at or before an observed secondary
+                    // release belongs to that already-released press and must never start a new cycle (#4).
+                    if pressureBehavior == .unknown && eventUptime <= releaseFloor {
+                        return result
+                    }
                     lastInputUptime = eventUptime
                     let matchedZone = matchedTwoFingerForceZone(cx: session.latestCentroid.x, cy: session.latestCentroid.y)
                     result.claimsPhysicalPress = matchedZone != nil
                     result.pressOnset = matchedZone != nil
                     session.everPhysicalPress = true
                     // Require BOTH `.unknown` pressure behavior AND an associated `rightDown`
-                    // within `secondaryRoutePairingWindow` to confirm the secondary hardware route.
+                    // (both strictly after `releaseFloor`) within `secondaryRoutePairingWindow`.
                     let confirmedSecondary = (pressureBehavior == .unknown) && (session.secondaryDownUptime.map {
-                        abs(eventUptime - $0) <= configuration.secondaryRoutePairingWindow
+                        $0 > releaseFloor && abs(eventUptime - $0) <= configuration.secondaryRoutePairingWindow
                     } ?? false)
                     let baseline = (pressureBehavior == .unknown)
                         ? resolvedBaselineForce(for: session, observedFrame: observedFrame)
@@ -1484,6 +1497,9 @@ final class DiscreteGestureRecognizer {
                         highForceFrames: 0
                     )
                     phase = .twoFingerForceCandidate(session)
+                    if confirmedSecondary {
+                        GLDTNoteSecondaryPressOnset(sessionStartUptime)
+                    }
                     result.schedulePressTimeout = pressTimeout
                 }
             }

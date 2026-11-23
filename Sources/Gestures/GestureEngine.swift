@@ -316,16 +316,32 @@ final class GestureEngine {
     /// history. Always cancels un-committed candidates so dropped excursions cannot
     /// fabricate false matches; when a boundary/terminal was evicted (`droppedBoundary`),
     /// also finishes any displaced active owner (continuous swipe / App Switcher) cleanly (H3).
-    func handleQueueOverflowResync(droppedBoundary: Bool = false) {
+    func handleQueueOverflowResync(droppedBoundary: Bool = false,
+                                   sessionBridgeGeneration: UInt64 = 0,
+                                   sessionStartUptime: TimeInterval? = nil) {
         guard isRunning else { return }
         cancelHoldTimer()
         cancelDiscreteCandidate()
+        let packetKey: PhysicalSessionKey? = {
+            if sessionBridgeGeneration != 0, let s = sessionStartUptime, s > 0 {
+                return PhysicalSessionKey(bridgeGeneration: sessionBridgeGeneration, sessionStartUptime: s)
+            }
+            return nil
+        }()
+        // Evicting motion history of the active physical session (e.g. a 3F centroid
+        // excursion) must permanently disqualify Hold for that session so settling later
+        // cannot re-arm Hold on truncated motion history (#6). Any brand-new physical
+        // session clears `holdDisqualifiedSession` automatically on key change / all-up.
+        if let key = packetKey ?? currentActiveSessionKey {
+            holdDisqualifiedSession = key
+            holdDisqualifiedFallback = false
+        } else {
+            holdDisqualifiedFallback = true
+        }
         if droppedBoundary {
             finishIfNeeded()
             discreteClaimedThreeFingerSession = nil
             legacyClaimedThreeFingerSession = nil
-            holdDisqualifiedSession = nil
-            holdDisqualifiedFallback = false
             touchSessionStart = nil
             touchSessionDroppedBelowThree = false
             isSystemZoomSession = false
@@ -1087,6 +1103,8 @@ final class GestureEngine {
         let resolvedKey: PhysicalSessionKey?
         if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
             resolvedKey = PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
+        } else if let downUptime, let active = currentActiveSessionKey, downUptime < active.sessionStartUptime {
+            resolvedKey = nil
         } else {
             resolvedKey = currentActiveSessionKey
         }
@@ -1139,7 +1157,7 @@ final class GestureEngine {
             pendingClicks.append(entry)
             armPendingClickSafetyTimeout(forCycleID: cycleID)
         } else {
-            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey)
+            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey, eventUptime: downUptime)
         }
     }
 
@@ -1195,13 +1213,55 @@ final class GestureEngine {
         // and never let a late flush from session A claim or cancel a newer session B.
         if let key = pc.sessionKey, discreteClaimedThreeFingerSession == key { return }
         if pc.sessionKey == nil, discreteClaimedThreeFingerSession != nil { return }
-        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey)
+        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey, eventUptime: pc.downUptime)
     }
 
-    func processForceClick(fingerCount n: Int) {
+    func processForceClick(fingerCount n: Int,
+                           eventUptime: TimeInterval? = nil,
+                           sessionBridgeGeneration: UInt64? = nil,
+                           sessionStartUptime: TimeInterval? = nil) {
         if case .switchingApps = phase { return }
-        guard discreteClaimedThreeFingerSession == nil,
-              legacyClaimedThreeFingerSession == nil else { return }
+        // Resolve the originating session key for this stage-2 event so a delayed
+        // stage 2 from Session A supersedes ONLY Session A's pending click and NEVER
+        // claims or cancels a newer Session B (#2).
+        let explicitKey: PhysicalSessionKey? = {
+            if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
+                return PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
+            }
+            return nil
+        }()
+        let matchedPendingIndex: Int? = {
+            if let explicitKey {
+                return pendingClicks.lastIndex(where: {
+                    $0.sessionKey == explicitKey && (eventUptime == nil || $0.downUptime <= eventUptime!)
+                })
+            }
+            if let eventUptime {
+                return pendingClicks.lastIndex(where: { $0.downUptime <= eventUptime })
+            }
+            return pendingClicks.lastIndex(where: {
+                currentActiveSessionKey == nil || $0.sessionKey == currentActiveSessionKey || $0.sessionKey == nil
+            })
+        }()
+        let resolvedKey: PhysicalSessionKey?
+        if let explicitKey {
+            resolvedKey = explicitKey
+        } else if let idx = matchedPendingIndex {
+            resolvedKey = pendingClicks[idx].sessionKey
+        } else if let eventUptime, let active = currentActiveSessionKey, eventUptime < active.sessionStartUptime {
+            // Unkeyed delayed stage 2 timestamped before the active session began cannot belong to it.
+            resolvedKey = nil
+        } else {
+            resolvedKey = currentActiveSessionKey
+        }
+
+        if let key = resolvedKey {
+            guard discreteClaimedThreeFingerSession != key,
+                  legacyClaimedThreeFingerSession != key else { return }
+        } else if eventUptime == nil || currentActiveSessionKey == nil || eventUptime! >= currentActiveSessionKey!.sessionStartUptime {
+            guard discreteClaimedThreeFingerSession == nil,
+                  legacyClaimedThreeFingerSession == nil else { return }
+        }
         guard TouchTracker.areClickTouchesSimultaneous() else { return }
 
         // Resolve against the corner the fingers rest in (centroid is fresh — the
@@ -1213,19 +1273,32 @@ final class GestureEngine {
                 fingers: n, cx: currentCentroidX, cy: currentCentroidY,
                 margin: Settings.shared.tuning.forceClickMargin, modifiers: modifiers) else { return }
 
-        // Matched — supersede only the pending click belonging to this active session.
-        let activeKey = currentActiveSessionKey
-        for item in pendingClicks where (activeKey == nil || item.sessionKey == activeKey || item.sessionKey == nil) {
-            item.timeout?.cancel()
+        // Matched — supersede only the pending click belonging to the originating cycle/session.
+        if let idx = matchedPendingIndex {
+            pendingClicks[idx].timeout?.cancel()
+            pendingClicks.remove(at: idx)
+        } else if let key = resolvedKey {
+            for item in pendingClicks where item.sessionKey == key { item.timeout?.cancel() }
+            pendingClicks.removeAll { $0.sessionKey == key }
         }
-        pendingClicks.removeAll { activeKey == nil || $0.sessionKey == activeKey || $0.sessionKey == nil }
 
         if testActionObserver == nil { Haptic.forRule(rule) }   // at the deep press itself
-        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: activeKey)
+        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: resolvedKey, eventUptime: eventUptime)
     }
 
-    private func fireClickRule(_ rule: GestureRule, label: String, fingerCount n: Int, sessionKey: PhysicalSessionKey? = nil) {
-        let belongsToCurrentSession = (sessionKey == nil || sessionKey == currentActiveSessionKey)
+    private func fireClickRule(_ rule: GestureRule,
+                               label: String,
+                               fingerCount n: Int,
+                               sessionKey: PhysicalSessionKey? = nil,
+                               eventUptime: TimeInterval? = nil) {
+        let belongsToCurrentSession: Bool
+        if let sessionKey {
+            belongsToCurrentSession = (sessionKey == currentActiveSessionKey)
+        } else if let eventUptime, let active = currentActiveSessionKey {
+            belongsToCurrentSession = (eventUptime >= active.sessionStartUptime)
+        } else {
+            belongsToCurrentSession = true
+        }
         if belongsToCurrentSession {
             phase = .fired
             if n >= 3 {

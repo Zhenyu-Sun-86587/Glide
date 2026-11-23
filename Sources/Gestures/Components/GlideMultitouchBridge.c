@@ -108,9 +108,10 @@ static GLDTStatus last_start_status = GLDTStatusStartFailed;
 // Edge Controls and Surface Feel can request a lower floor.
 static int32_t minimum_contact_count = 3;
 static bool discrete_enabled = false;
-// At floor 2, a 2->1 boundary is forwarded but does not close the physical
-// session. Its final all-up still has to reach Swift.
-static bool discrete_session_open = false;
+// Once any active contact frame in a physical session has been forwarded to Swift
+// (whether discrete or legacy 3+ finger), its final all-up (count == 0) must also
+// reach Swift so staggered lifts (e.g. 3->2->0) always close the session cleanly (#5).
+static bool forwarded_session_open = false;
 // Track the physical session even below the forwarding floor. Enabling a rule
 // halfway through a contact must not turn the next movement into a new down.
 static double session_start_uptime = 0;
@@ -260,7 +261,7 @@ static void reset_forwarding_state_locked(void) {
 }
 
 static void reset_session_state_locked(void) {
-    discrete_session_open = false;
+    forwarded_session_open = false;
     session_start_uptime = 0;
     session_start_timestamp = 0;
     last_all_up_uptime = 0;
@@ -467,7 +468,15 @@ static int contact_frame_callback(
         ));
         if (should_forward) {
             if (!boundary) {
-                if (moved || force_changed || force_rose) {
+                if (moved || force_changed) {
+                    force_confirm_forwarded = 0;
+                    // A genuine rising press surge (e.g. 460 -> 700 after long pre-press dwell)
+                    // starts a fresh confirmation window (#3).
+                    if (force_changed && active_force_sum > last_forwarded_force_sum &&
+                        active_count == 2 && calibrated_secondary_force && active_force_sum >= 450.0f) {
+                        force_elevated_start_timestamp = timestamp;
+                    }
+                } else if (force_rose) {
                     force_confirm_forwarded = 0;
                 } else if (force_confirm) {
                     force_confirm_forwarded++;
@@ -496,8 +505,8 @@ static int contact_frame_callback(
         should_forward = true;
     }
     if (active_count == 0) {
-        should_forward = should_forward || (discrete_enabled && discrete_session_open);
-        discrete_session_open = false;
+        should_forward = should_forward || forwarded_session_open;
+        forwarded_session_open = false;
         finished_discrete_session_uptime = 0.0;
         last_forwarded_force_sum = 0.0f;
         force_elevated_start_timestamp = 0.0;
@@ -506,8 +515,8 @@ static int contact_frame_callback(
         last_radial_qualified = false;
         pinch_confirm_forwarded = 0;
         force_confirm_forwarded = 0;
-    } else if (discrete_enabled && should_forward) {
-        discrete_session_open = true;
+    } else if (should_forward) {
+        forwarded_session_open = true;
     }
     pthread_mutex_unlock(&state_lock);
 
@@ -585,7 +594,6 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
     }
     pthread_mutex_lock(&state_lock);
     discrete_enabled = discrete;
-    if (!discrete) discrete_session_open = false;
     if (minimum_contact_count != count) {
         minimum_contact_count = count;
         // Refresh the sample baseline, but keep an open stream open: the
@@ -604,6 +612,15 @@ void GLDTMarkDiscreteSessionFinished(double session_start_uptime_val) {
     pthread_mutex_lock(&state_lock);
     if (session_start_uptime > 0.0 && session_start_uptime == session_start_uptime_val) {
         finished_discrete_session_uptime = session_start_uptime_val;
+    }
+    pthread_mutex_unlock(&state_lock);
+}
+
+void GLDTNoteSecondaryPressOnset(double session_start_uptime_val) {
+    pthread_mutex_lock(&state_lock);
+    if (session_start_uptime > 0.0 && session_start_uptime == session_start_uptime_val) {
+        force_elevated_start_timestamp = 0.0;
+        force_confirm_forwarded = 0;
     }
     pthread_mutex_unlock(&state_lock);
 }

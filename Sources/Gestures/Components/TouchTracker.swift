@@ -140,63 +140,49 @@ enum TouchTracker {
             overflowTruncatedCandidate: false,
             overflowDroppedBoundary: false
         )
-        // When discrete gestures are inactive, preserve legacy backpressure coalescing
-        // for consecutive 3+ finger non-terminal frames within the same physical session.
-        // Whenever discrete is active or a boundary/terminal occurs, keep strict FIFO
-        // acquisition order so legacy arbitration can never inspect a later frame ahead
-        // of an earlier discrete sample (H3).
-        if !discreteActive,
-           discrete == nil,
-           let incomingLegacy = legacy,
-           incomingLegacy.count >= 3,
-           let last = pendingEnginePackets.last,
-           last.discrete == nil,
-           let existingLegacy = last.legacy,
-           existingLegacy.count >= 3,
-           existingLegacy.bridgeGeneration == incomingLegacy.bridgeGeneration,
-           existingLegacy.sessionStartUptime == incomingLegacy.sessionStartUptime {
-            pendingEnginePackets[pendingEnginePackets.count - 1] = packet
-        } else {
-            if pendingEnginePackets.count >= maxPendingEnginePackets {
-                // First prefer evicting an interior steady-state motion packet with no
-                // semantic boundary and no attached HID observations, marking the next
-                // surviving packet so un-committed candidates reject cleanly instead of
-                // misclassifying missing motion history (e.g. a dropped 2F centroid excursion).
-                if let dropIndex = pendingEnginePackets.firstIndex(where: {
-                    !$0.isSemanticBoundary && ($0.discrete?.hasPendingInputs != true)
-                }) {
-                    pendingEnginePackets.remove(at: dropIndex)
-                    let markIndex = min(dropIndex, pendingEnginePackets.count - 1)
-                    if markIndex >= 0 {
-                        let target = pendingEnginePackets[markIndex]
-                        pendingEnginePackets[markIndex] = EngineFramePacket(
-                            generation: target.generation,
-                            discrete: target.discrete,
-                            legacy: target.legacy,
-                            isSemanticBoundary: target.isSemanticBoundary,
-                            overflowTruncatedCandidate: true,
-                            overflowDroppedBoundary: target.overflowDroppedBoundary
-                        )
-                    }
-                } else {
-                    // Pathological saturation of 512+ boundary/input packets: enforce the
-                    // hard cap and flag boundary eviction so any displaced active owner
-                    // (e.g. continuous swipe or App Switcher) executes its release cleanly (H3).
-                    pendingEnginePackets.removeFirst()
-                    if let first = pendingEnginePackets.first {
-                        pendingEnginePackets[0] = EngineFramePacket(
-                            generation: first.generation,
-                            discrete: first.discrete,
-                            legacy: first.legacy,
-                            isSemanticBoundary: true,
-                            overflowTruncatedCandidate: true,
-                            overflowDroppedBoundary: true
-                        )
-                    }
+        // Keep strict FIFO acquisition order (bounded at 512 packets with semantic
+        // boundary preservation and overflow resync) in BOTH discrete and legacy-only
+        // modes so interior excursions (e.g. 3F Hold movement) are never silently
+        // erased by lossy last-packet coalescing (#6).
+        if pendingEnginePackets.count >= maxPendingEnginePackets {
+            // First prefer evicting an interior steady-state motion packet with no
+            // semantic boundary and no attached HID observations, marking the next
+            // surviving packet so un-committed candidates reject cleanly instead of
+            // misclassifying missing motion history (e.g. a dropped 2F/3F excursion).
+            if let dropIndex = pendingEnginePackets.firstIndex(where: {
+                !$0.isSemanticBoundary && ($0.discrete?.hasPendingInputs != true)
+            }) {
+                pendingEnginePackets.remove(at: dropIndex)
+                let markIndex = min(dropIndex, pendingEnginePackets.count - 1)
+                if markIndex >= 0 {
+                    let target = pendingEnginePackets[markIndex]
+                    pendingEnginePackets[markIndex] = EngineFramePacket(
+                        generation: target.generation,
+                        discrete: target.discrete,
+                        legacy: target.legacy,
+                        isSemanticBoundary: target.isSemanticBoundary,
+                        overflowTruncatedCandidate: true,
+                        overflowDroppedBoundary: target.overflowDroppedBoundary
+                    )
+                }
+            } else {
+                // Pathological saturation of 512+ boundary/input packets: enforce the
+                // hard cap and flag boundary eviction so any displaced active owner
+                // (e.g. continuous swipe or App Switcher) executes its release cleanly (H3).
+                pendingEnginePackets.removeFirst()
+                if let first = pendingEnginePackets.first {
+                    pendingEnginePackets[0] = EngineFramePacket(
+                        generation: first.generation,
+                        discrete: first.discrete,
+                        legacy: first.legacy,
+                        isSemanticBoundary: true,
+                        overflowTruncatedCandidate: true,
+                        overflowDroppedBoundary: true
+                    )
                 }
             }
-            pendingEnginePackets.append(packet)
         }
+        pendingEnginePackets.append(packet)
         let shouldSchedule = !frameDispatchScheduled
         if shouldSchedule { frameDispatchScheduled = true }
         frameDispatchLock.unlock()
@@ -220,7 +206,12 @@ enum TouchTracker {
             guard packet.generation == currentBridgeGeneration() else { continue }
             let engine = GestureEngine.shared
             if packet.overflowTruncatedCandidate || packet.overflowDroppedBoundary {
-                engine.handleQueueOverflowResync(droppedBoundary: packet.overflowDroppedBoundary)
+                let overflowSessionStart = packet.legacy?.sessionStartUptime ?? packet.discrete?.frame.sessionStartUptime ?? 0
+                engine.handleQueueOverflowResync(
+                    droppedBoundary: packet.overflowDroppedBoundary,
+                    sessionBridgeGeneration: packet.generation,
+                    sessionStartUptime: overflowSessionStart > 0 ? overflowSessionStart : nil
+                )
             }
             if let delivery = packet.discrete {
                 engine.onDiscreteTouchFrame(delivery.frame)
@@ -354,6 +345,10 @@ enum TouchTracker {
 
     fileprivate static var _bridgeGeneration: UInt64 = 1
     fileprivate static var _discreteGesturesEnabled: Bool = false
+    // Compact recent physical-session intervals tracked across BOTH discrete and
+    // legacy-only modes so async mouseDown / mouseUp / stage-2 events always carry
+    // their exact originating session identity (#2).
+    fileprivate static var physicalSessions: [(gen: UInt64, start: TimeInterval, end: TimeInterval?)] = []
     // A delayed pressure event must use the midpoint from its own sample.
     // Keep a bounded history for the current physical session only.
     fileprivate static var discreteFrames: [DiscreteFrameDelivery] = []
@@ -361,6 +356,36 @@ enum TouchTracker {
     fileprivate static var discreteSessionEnd: TimeInterval?
     fileprivate static var discreteSettingsUptime: TimeInterval = 0
     fileprivate static var finishedDiscreteSession: TimeInterval?
+
+    static func recordPhysicalSession(generation: UInt64,
+                                      start: TimeInterval,
+                                      sampleUptime: TimeInterval,
+                                      activeCount: Int32) {
+        guard generation != 0, start > 0 else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard generation == _bridgeGeneration else { return }
+        if activeCount > 0 {
+            if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
+                physicalSessions[idx].end = nil
+            } else {
+                if physicalSessions.count >= 8 { physicalSessions.removeFirst() }
+                physicalSessions.append((gen: generation, start: start, end: nil))
+            }
+        } else if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
+            physicalSessions[idx].end = sampleUptime
+        }
+    }
+
+    static func physicalSessionKey(at uptime: TimeInterval) -> (bridgeGeneration: UInt64, sessionStartUptime: TimeInterval)? {
+        guard uptime.isFinite else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let match = physicalSessions.last(where: { uptime >= $0.start && uptime <= ($0.end ?? .infinity) }) {
+            return (match.gen, match.start)
+        }
+        return nil
+    }
 
     static func finishDiscreteMotion(for frame: ContactFrameSnapshot) {
         stateLock.lock()
@@ -433,6 +458,7 @@ enum TouchTracker {
         _hadLegacySessionTouches = false
         _bridgeGeneration &+= 1
         let gen = _bridgeGeneration
+        physicalSessions.removeAll(keepingCapacity: true)
         discreteFrames.removeAll(keepingCapacity: true)
         evictedDiscreteFrames = false
         discreteSessionEnd = nil
@@ -565,6 +591,7 @@ enum TouchTracker {
         edgeContactID = nil
         edgeContactRun &+= 1
         edgeContactDisqualified = false
+        physicalSessions.removeAll(keepingCapacity: true)
         discreteFrames.removeAll(keepingCapacity: true)
         evictedDiscreteFrames = false
         discreteSessionEnd = nil
@@ -585,6 +612,12 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     let received = ProcessInfo.processInfo.systemUptime
     let sampleUptime = landingInterval.isFinite && landingInterval >= 0
         ? min(received, sessionStartUptime + landingInterval) : received
+    TouchTracker.recordPhysicalSession(
+        generation: generation,
+        start: sessionStartUptime,
+        sampleUptime: sampleUptime,
+        activeCount: count
+    )
     feedTrackPoint(points, count, timestamp, sessionStartUptime, sampleUptime, generation)
     feedEdgeControls(points, count, timestamp, sessionStartUptime, generation)
     feedSurfaceFeel(points, count, timestamp)

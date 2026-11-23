@@ -60,6 +60,10 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete);
 /// stationary confirmation forwarding to return to idle immediately.
 void GLDTMarkDiscreteSessionFinished(double session_start_uptime);
 
+/// Notifies the bridge that a confirmed secondary 2-finger press has begun so any
+/// prior pre-press dwell above 450 units never exhausts the squeeze confirmation window.
+void GLDTNoteSecondaryPressOnset(double session_start_uptime);
+
 /// Physical size of the sensor surface in millimetres, or false when the device or
 /// the symbol is unavailable.
 ///

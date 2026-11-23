@@ -2267,6 +2267,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(interruptedForceTriggered, "H4 #3a: interrupted 621->619x10->620x8 must confirm and trigger 2F Force Click")
 
+            // H4 Sign-off #3c: 1.8s pre-press dwell at pair force 460 followed by squeeze to 700 must forward >=2 samples at 700 and trigger!
+            box.frames.removeAll()
+            inject(214.000, [pt(1, 0.45, 0.50, pressure: 230), pt(2, 0.55, 0.50, pressure: 230)]) // 460
+            for step in 1...75 { // 1.80s dwell at 460
+                inject(214.000 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 230), pt(2, 0.55, 0.50, pressure: 230)])
+            }
+            for step in 76...83 { // 8 ticks at 700 after 1.8s dwell
+                inject(214.000 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 350), pt(2, 0.55, 0.50, pressure: 350)])
+            }
+            inject(216.100, [])
+            let dwell700 = box.frames.filter { $0.contacts.count == 2 && abs(($0.contacts[0].pressure + $0.contacts[1].pressure) - 700.0) < 0.1 }
+            check(dwell700.count >= 2,
+                  "H4 #3c: 1.8s pre-press dwell at 460 then squeeze to 700 must forward >=2 samples at 700 (got \(dwell700.count))")
+            var dwell700Triggered = false
+            for (idx, f) in box.frames.enumerated() {
+                if idx == 1 {
+                    // Press onset happens near the end of the 1.8s dwell (at baseline 460 -> threshold 680 < 700)
+                    _ = recH4.noteSecondaryDown(bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 1.80)
+                    _ = recH4.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: f.bridgeGeneration, sessionStartUptime: f.sessionStartUptime, eventUptime: f.sessionStartUptime + 1.805)
+                }
+                if case .forceClick(fingers: 2, _, _, _) = recH4.ingest(frame: f).trigger {
+                    dwell700Triggered = true
+                }
+            }
+            check(dwell700Triggered, "H4 #3c: 1.8s pre-press dwell at 460 followed by press + 700 squeeze must trigger 2F Force Click")
+
+            // H4 Sign-off #3d: 1.8s dwell at 610 followed by GLDTNoteSecondaryPressOnset + tiny +10 squeeze to 620 (<15) also forwards >=2 samples!
+            box.frames.removeAll()
+            inject(216.200, [pt(1, 0.45, 0.50, pressure: 305), pt(2, 0.55, 0.50, pressure: 305)]) // 610
+            let dwellStartUptime = box.frames.first!.sessionStartUptime
+            for step in 1...75 { // 1.80s dwell at 610
+                inject(216.200 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 305), pt(2, 0.55, 0.50, pressure: 305)])
+            }
+            GLDTNoteSecondaryPressOnset(dwellStartUptime)
+            for step in 76...83 { // tiny +10 squeeze to 620 after press onset
+                inject(216.200 + Double(step) * 0.024, [pt(1, 0.45, 0.50, pressure: 310), pt(2, 0.55, 0.50, pressure: 310)])
+            }
+            inject(218.300, [])
+            let dwell620 = box.frames.filter { $0.contacts.count == 2 && abs(($0.contacts[0].pressure + $0.contacts[1].pressure) - 620.0) < 0.1 }
+            check(dwell620.count >= 2,
+                  "H4 #3d: GLDTNoteSecondaryPressOnset after 1.8s dwell at 610 must forward >=2 samples on +10 squeeze to 620 (got \(dwell620.count))")
+
             // H4 Final #3b: Asymmetric single-finger move (0.35/0.65 -> 0.27/0.65 x10) then symmetric settle (0.31/0.69 x8) must trigger 2F Spread!
             box.frames.removeAll()
             inject(214.400, [pt(1, 0.35, 0.50), pt(2, 0.65, 0.50)])
@@ -2419,6 +2461,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(rec.ingest(frame: f2(13.87, start: 13.80, p0: 325, p1: 325)).trigger == nil,
                   "H5 #4: delayed rightDown after observed right-up must NEVER authorize post-release Force Click")
             _ = rec.ingest(frame: up(13.90, start: 13.80))
+
+            // 4e) H5 Sign-off #4 (Stale A stage 1 pairing forward with B down):
+            // A down (13.915) -> A up (13.940) -> delayed A stage 1 (.unknown, 13.930) -> B down (13.955) -> force 600, 650 MUST produce 0 actions!
+            _ = rec.ingest(frame: f2(13.905, start: 13.905, p0: 80, p1: 80))
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.905, eventUptime: 13.915)
+            _ = rec.noteMouseUp(secondary: true, bridgeGeneration: 950, sessionStartUptime: 13.905, eventUptime: 13.940)
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.905, eventUptime: 13.930)
+            _ = rec.noteSecondaryDown(associatedPressure: true, bridgeGeneration: 950, sessionStartUptime: 13.905, eventUptime: 13.955)
+            check(rec.ingest(frame: f2(13.960, start: 13.905, p0: 300, p1: 300)).trigger == nil,
+                  "H5 #4e: delayed A stage 1 before A up paired with B down (sample 1) must NOT trigger")
+            check(rec.ingest(frame: f2(13.970, start: 13.905, p0: 325, p1: 325)).trigger == nil,
+                  "H5 #4e: delayed A stage 1 before A up must NEVER pair forward with B down to trigger Force Click")
+            // A real B stage 1 (.unknown, 13.975 > 13.940) STILL pairs with B down (13.955 > 13.940) cleanly!
+            _ = rec.ingest(frame: f2(13.972, start: 13.905, p0: 80, p1: 80))
+            _ = rec.notePressure(stage: 1, pressureBehavior: .unknown, bridgeGeneration: 950, sessionStartUptime: 13.905, eventUptime: 13.975)
+            _ = rec.ingest(frame: f2(13.980, start: 13.905, p0: 300, p1: 300))
+            let validBForce = rec.ingest(frame: f2(13.990, start: 13.905, p0: 325, p1: 325))
+            check(validBForce.trigger != nil && validBForce.forceSource == .hardwareForceThreshold,
+                  "H5 #4e: genuine B stage 1 after A up must still pair with B down and fire Force Click")
+            _ = rec.ingest(frame: up(13.995, start: 13.905))
 
             // 5) M6: External / unknown trackpad profile (secondaryForceProfileSupported = false) stays native-stage-only
             _ = rec.ingest(frame: f2(14.00, start: 14.00, p0: 80, p1: 80, builtInProfile: false))
@@ -2941,6 +3003,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(323.120, [])
             drainMain()
 
+            // M5 Sign-off #5: Legacy-only mode (NO discrete rules -> discrete_enabled=false, floor=3):
+            // brief staggered 3->2->0 tap over 37ms + retouch 50ms later MUST deliver final all-up and reserve system zoom!
+            setupEngine(rules: [swipeUp3], edgeMarginEnabled: true)
+            inject(324.000, [pt(69, 0.42, 0.50), pt(70, 0.50, 0.50), pt(71, 0.58, 0.50)])
+            drainMain()
+            inject(324.020, [pt(69, 0.42, 0.50), pt(70, 0.50, 0.50)]) // staggered 3 -> 2 peel
+            drainMain()
+            inject(324.037, []) // 2 -> 0 all-up MUST reach Swift even in legacy-only floor-3 mode!
+            drainMain()
+            inject(324.087, [pt(72, 0.42, 0.50), pt(73, 0.50, 0.50), pt(74, 0.58, 0.50)])
+            drainMain()
+            check(engine.testIsSystemZoomSession,
+                  "M5 Sign-off #5: legacy-only floor-3 staggered 3->2->0 tap + retouch must deliver final all-up and reserve system zoom")
+            inject(324.120, [])
+            drainMain()
+
             // M1: App-filtered & modifier-filtered 3F Pinch in App B must NOT consume/block 3F Swipe in App A!
             let appBPinch = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop,
                                         appFilter: "com.example.AppB", modifierFilter: .commandHeld)
@@ -3093,6 +3171,73 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(346.200, [])
             drainMain()
 
+            // Sign-off #2c (Legacy-only delayed stage-2 Force Click attribution):
+            // ONLY legacy rules enabled (discrete_enabled = false, so discreteFrame == nil!):
+            // Session A queues pending Click -> A lifts -> Session B lands & queues pending Click ->
+            // Delayed Session A stage-2 arrives -> fires A Force Click, supersedes A Click, NEVER claims B ->
+            // A's late mouse-up fires NOTHING -> B's Force Click still succeeds!
+            setupEngine(rules: [click3, force3, swipeUp3], edgeMarginEnabled: false)
+            inject(347.000, [pt(102, 0.42, 0.50), pt(103, 0.50, 0.50), pt(104, 0.58, 0.50)])
+            drainMain()
+            let nowA = ProcessInfo.processInfo.systemUptime
+            let legacyKeyA = TouchTracker.physicalSessionKey(at: nowA)
+            check(legacyKeyA != nil, "Sign-off #2c: TouchTracker.physicalSessionKey must track sessions even in legacy-only mode")
+            engine.processClick(fingerCount: 3, downUptime: nowA,
+                                sessionBridgeGeneration: legacyKeyA?.bridgeGeneration,
+                                sessionStartUptime: legacyKeyA?.sessionStartUptime)
+            let forceUptimeA = nowA + 0.005
+            inject(347.040, [])
+            drainMain()
+            Thread.sleep(forTimeInterval: 0.015)
+            inject(347.100, [pt(105, 0.42, 0.50), pt(106, 0.50, 0.50), pt(107, 0.58, 0.50)])
+            drainMain()
+            let nowB = ProcessInfo.processInfo.systemUptime
+            let legacyKeyB = TouchTracker.physicalSessionKey(at: nowB)
+            check(legacyKeyB != nil && legacyKeyB?.sessionStartUptime != legacyKeyA?.sessionStartUptime,
+                  "Sign-off #2c: Session B must resolve a distinct physical session key in legacy-only mode")
+            engine.processClick(fingerCount: 3, downUptime: nowB,
+                                sessionBridgeGeneration: legacyKeyB?.bridgeGeneration,
+                                sessionStartUptime: legacyKeyB?.sessionStartUptime)
+            // Delayed Session A stage 2 arrives (even without explicit key, matched by eventUptime, AND with explicit key!)
+            engine.processForceClick(fingerCount: 3, eventUptime: forceUptimeA,
+                                     sessionBridgeGeneration: legacyKeyA?.bridgeGeneration,
+                                     sessionStartUptime: legacyKeyA?.sessionStartUptime)
+            check(actions.count == 1 && actions[0].rule.direction == .forceClick,
+                  "Sign-off #2c: delayed Session A stage 2 must fire A's Force Click")
+            check(!engine.testHasLegacyThreeFingerClaim,
+                  "Sign-off #2c: delayed Session A stage 2 must NEVER claim Session B")
+            // Session A's late release must NOT also fire Click (A's pending click was superseded by A's Force Click!)
+            engine.flushPendingClick(at: forceUptimeA + 0.003,
+                                     sessionBridgeGeneration: legacyKeyA?.bridgeGeneration,
+                                     sessionStartUptime: legacyKeyA?.sessionStartUptime)
+            check(actions.count == 1,
+                  "Sign-off #2c: A's release after A's delayed stage 2 must NOT also fire Click (got \(actions.map(\.rule.direction.rawValue)))")
+            // Session B escalates to Force Click -> MUST succeed!
+            engine.processForceClick(fingerCount: 3, eventUptime: nowB + 0.005,
+                                     sessionBridgeGeneration: legacyKeyB?.bridgeGeneration,
+                                     sessionStartUptime: legacyKeyB?.sessionStartUptime)
+            check(actions.count == 2 && actions[1].rule.direction == .forceClick,
+                  "Sign-off #2c: Session B's Force Click must succeed cleanly (got \(actions.map(\.rule.direction.rawValue)))")
+            inject(347.200, [])
+            drainMain()
+
+            // Sign-off #2d: Force-only legacy rule (no pending Click) — unkeyed delayed A stage 2 (eventUptime < B.start) must NOT claim B!
+            setupEngine(rules: [force3, spread3], edgeMarginEnabled: false)
+            inject(348.000, [pt(108, 0.42, 0.50), pt(109, 0.50, 0.50), pt(110, 0.58, 0.50)])
+            drainMain()
+            let earlyStage2Uptime = ProcessInfo.processInfo.systemUptime
+            inject(348.030, [])
+            drainMain()
+            Thread.sleep(forTimeInterval: 0.015)
+            inject(348.100, [pt(111, 0.42, 0.50), pt(112, 0.50, 0.50), pt(113, 0.58, 0.50)])
+            drainMain()
+            engine.processForceClick(fingerCount: 3, eventUptime: earlyStage2Uptime)
+            check(actions.count == 1 && actions[0].rule.direction == .forceClick, "Sign-off #2d: delayed stage 2 fires A")
+            check(!engine.testHasLegacyThreeFingerClaim,
+                  "Sign-off #2d: delayed stage 2 older than Session B start must NEVER claim Session B")
+            inject(348.200, [])
+            drainMain()
+
             // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary AND reject truncated 2F excursion AND never strand continuous swipe!
             setupEngine(rules: [spread3], edgeMarginEnabled: false)
             inject(350.000, [pt(100, 0.42, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58, 0.50)])
@@ -3169,7 +3314,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(390.000, [])
             drainMain()
 
-            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7 + Re-verify #1-#10 + Final) passed.")
+            // Sign-off #6d: 3F centroid excursion followed by 520 settled frames (evicting the excursion!) MUST permanently disqualify 3F Hold (both discrete+legacy AND legacy-only)!
+            for (label, rulesForHoldTest) in [("mixed", [hold3, spread3]), ("legacy-only", [hold3, swipeUp3])] {
+                setupEngine(rules: rulesForHoldTest, edgeMarginEnabled: false)
+                inject(392.000, [pt(140, 0.42, 0.50), pt(141, 0.50, 0.50), pt(142, 0.58, 0.50)])
+                // Interior centroid excursion (+0.06 > tapMaxMovement 0.03)
+                inject(392.020, [pt(140, 0.48, 0.50), pt(141, 0.56, 0.50), pt(142, 0.64, 0.50)])
+                // 520 settled frames back at the starting position -> queue overflow evicts the excursion!
+                for step in 1...520 {
+                    let jitter: Float = (step % 2 == 0) ? 0.002 : -0.002
+                    inject(392.040 + Double(step) * 0.02, [
+                        pt(140, 0.42 + jitter, 0.50), pt(141, 0.50, 0.50), pt(142, 0.58 - jitter, 0.50),
+                    ])
+                }
+                drainMain()
+                check(!engine.testIsHoldArmed,
+                      "Sign-off #6d (\(label)): evicting 3F centroid excursion under queue saturation must permanently disqualify Hold")
+                // Verify settling even more frames in the same session still never re-arms Hold!
+                inject(403.000, [pt(140, 0.42, 0.50), pt(141, 0.50, 0.50), pt(142, 0.58, 0.50)])
+                drainMain()
+                check(!engine.testIsHoldArmed && actions.isEmpty,
+                      "Sign-off #6d (\(label)): subsequent settled frames after overflow must NOT re-arm or fire Hold")
+                inject(403.100, [])
+                drainMain()
+            }
+
+            print("[TEST-DISCRETE] Full-stack C->TouchTracker->GestureEngine regressions (H2, H3, M1, M2, M5, M7 + Re-verify #1-#10 + Final + Sign-off #2-#6) passed.")
         }
     }
 
