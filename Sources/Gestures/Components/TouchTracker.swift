@@ -356,6 +356,8 @@ enum TouchTracker {
         var cy: Float
         var hasCentroid: Bool
         var hasFilteredCentroid: Bool
+        var filteredCount: Int
+        var filteredPeak: Int
     }
     fileprivate static var physicalSessions: [PhysicalSessionRecord] = []
     // A delayed pressure event must use the midpoint from its own sample.
@@ -370,6 +372,7 @@ enum TouchTracker {
                                       start: TimeInterval,
                                       sampleUptime: TimeInterval,
                                       activeCount: Int32,
+                                      filteredCount: Int = 0,
                                       cx: Float? = nil,
                                       cy: Float? = nil,
                                       isFilteredCentroid: Bool = false) {
@@ -380,6 +383,10 @@ enum TouchTracker {
         if activeCount > 0 {
             if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
                 physicalSessions[idx].end = nil
+                if filteredCount > 0 {
+                    physicalSessions[idx].filteredCount = filteredCount
+                    physicalSessions[idx].filteredPeak = max(physicalSessions[idx].filteredPeak, filteredCount)
+                }
                 if let cx, let cy, (isFilteredCentroid || !physicalSessions[idx].hasFilteredCentroid) {
                     physicalSessions[idx].cx = cx
                     physicalSessions[idx].cy = cy
@@ -395,7 +402,9 @@ enum TouchTracker {
                     cx: cx ?? 0.5,
                     cy: cy ?? 0.5,
                     hasCentroid: (cx != nil && cy != nil),
-                    hasFilteredCentroid: (cx != nil && cy != nil && isFilteredCentroid)
+                    hasFilteredCentroid: (cx != nil && cy != nil && isFilteredCentroid),
+                    filteredCount: filteredCount,
+                    filteredPeak: filteredCount
                 ))
             }
         } else if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
@@ -409,12 +418,21 @@ enum TouchTracker {
     }
 
     static func physicalSessionContext(at uptime: TimeInterval)
-        -> (bridgeGeneration: UInt64, sessionStartUptime: TimeInterval, cx: Float?, cy: Float?)? {
+        -> (bridgeGeneration: UInt64, sessionStartUptime: TimeInterval, cx: Float?, cy: Float?,
+            filteredCount: Int, filteredPeak: Int, isClosed: Bool)? {
         guard uptime.isFinite else { return nil }
         stateLock.lock()
         defer { stateLock.unlock() }
         if let match = physicalSessions.last(where: { uptime >= $0.start && uptime <= ($0.end ?? .infinity) }) {
-            return (match.gen, match.start, match.hasCentroid ? match.cx : nil, match.hasCentroid ? match.cy : nil)
+            return (
+                match.gen,
+                match.start,
+                match.hasCentroid ? match.cx : nil,
+                match.hasCentroid ? match.cy : nil,
+                match.filteredCount,
+                match.filteredPeak,
+                match.end != nil
+            )
         }
         return nil
     }
@@ -694,6 +712,7 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
         start: sessionStartUptime,
         sampleUptime: sampleUptime,
         activeCount: count,
+        filteredCount: activeTouches.count,
         cx: sessionCX,
         cy: sessionCY,
         isFilteredCentroid: isFilteredCentroid

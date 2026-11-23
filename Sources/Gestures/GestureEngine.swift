@@ -188,6 +188,7 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -260,6 +261,7 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -305,6 +307,7 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        inputManager?.resetLegacyForceDedup()
         loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         testActionObserver = nil
@@ -333,6 +336,7 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()

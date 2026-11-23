@@ -94,6 +94,16 @@ final class GestureInputManager {
     var pressureMonitor: Any?
     var lastForceClickTime: TimeInterval = 0
     let forceCooldown: TimeInterval = 0.4
+    /// Per-session deduplication for legacy stage-2 deep press observations across
+    /// suppression tap + AppKit monitors so duplicate observers for the same press
+    /// never double-dispatch, while a distinct subsequent session B (even <400ms later)
+    /// is never blocked by session A's cooldown (#2).
+    private var seenLegacyForceSessions: [(gen: UInt64, start: TimeInterval)] = []
+
+    func resetLegacyForceDedup() {
+        seenLegacyForceSessions.removeAll(keepingCapacity: true)
+        lastForceClickTime = 0
+    }
 
     init(engine: GestureEngine) {
         self.engine = engine
@@ -574,17 +584,45 @@ final class GestureInputManager {
             engine.observeDiscreteInput(.pressure(stage: event.stage, behavior: behavior), uptime: uptime, diagnose: transition)
         }
         guard event.stage >= 2 else { return }
+        dispatchLegacyStage2(uptime: uptime, receipt: now, modifiers: CapturedModifiers(event.modifierFlags))
+    }
+
+    /// Routes a stage-2+ pressure event to legacy 3+ finger Force Click dispatch.
+    /// Deduplicates by originating physical session `(bridgeGeneration, sessionStartUptime)`
+    /// so duplicate observers on the same press are suppressed without blocking a newer
+    /// session B arriving within 400ms (#2).
+    func dispatchLegacyStage2(uptime: TimeInterval,
+                              receipt: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                              modifiers: CapturedModifiers = CapturedModifiers([])) {
+        guard let engine, engine.isRunning else { return }
         let sample = TouchTracker.discreteFrame(at: uptime)?.frame
         guard engine.allowsLegacyPress(for: sample) else { return }
-        let count = TouchTracker.getThreeFingerCount()
-        let peak = TouchTracker.getSessionPeakActiveTouches()
-        guard TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) else { return }
-        guard now - lastForceClickTime > forceCooldown else { return }
-        lastForceClickTime = now
-        let forceUptime = uptime
-        let ctx = TouchTracker.physicalSessionContext(at: forceUptime)
+        let ctx = TouchTracker.physicalSessionContext(at: uptime)
         let sessionGen = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
         let sessionStart = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
+
+        let count: Int
+        if let ctx, ctx.isClosed, ctx.filteredCount >= 3 {
+            // Delayed stage-2 event for an already-lifted session A: validate against
+            // session A's own recorded contact count instead of a newer session B's count.
+            guard ctx.filteredPeak >= ctx.filteredCount else { return }
+            count = ctx.filteredCount
+        } else {
+            let liveCount = TouchTracker.getThreeFingerCount()
+            let livePeak = TouchTracker.getSessionPeakActiveTouches()
+            guard TouchTracker.clickGestureMatchesFingerState(count: liveCount, peak: livePeak) else { return }
+            count = liveCount
+        }
+
+        if let g = sessionGen, let s = sessionStart, g != 0, s > 0 {
+            guard !seenLegacyForceSessions.contains(where: { $0.gen == g && $0.start == s }) else { return }
+            if seenLegacyForceSessions.count >= 8 { seenLegacyForceSessions.removeFirst() }
+            seenLegacyForceSessions.append((gen: g, start: s))
+        } else {
+            guard receipt - lastForceClickTime > forceCooldown else { return }
+            lastForceClickTime = receipt
+        }
+
         let sampleCentroid: (Float, Float)? = {
             guard let contacts = sample?.contacts, !contacts.isEmpty else { return nil }
             let sx = contacts.reduce(Float(0)) { $0 + $1.x }
@@ -593,17 +631,16 @@ final class GestureInputManager {
         }()
         let forceCX = ctx?.cx ?? sampleCentroid?.0
         let forceCY = ctx?.cy ?? sampleCentroid?.1
-        let forceModifiers = CapturedModifiers(event.modifierFlags)
         DispatchQueue.main.async {
             if engine.allowsLegacyPress(for: sample) {
                 engine.processForceClick(
                     fingerCount: count,
-                    eventUptime: forceUptime,
+                    eventUptime: uptime,
                     sessionBridgeGeneration: sessionGen,
                     sessionStartUptime: sessionStart,
                     cx: forceCX,
                     cy: forceCY,
-                    eventModifiers: forceModifiers
+                    eventModifiers: modifiers
                 )
             }
         }
@@ -613,6 +650,7 @@ final class GestureInputManager {
         interactionMonitors.forEach { NSEvent.removeMonitor($0) }
         interactionMonitors.removeAll()
         pressureMonitor = nil
+        resetLegacyForceDedup()
         setDiscreteInputObservation(pressure: false, pressActions: false)
     }
 

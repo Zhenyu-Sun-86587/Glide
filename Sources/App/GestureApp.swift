@@ -3377,6 +3377,124 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(349.200, [])
             drainMain()
 
+            // Sign-off #2h (Production GestureInputManager.dispatchLegacyStage2 per-session dedup at 100ms spacing!):
+            // Verifies ALL THREE replays directly through GestureInputManager's pressure observer path:
+            // (1) duplicate observer for A is deduped, AND
+            // (2) Session B stage 2 arriving only 100ms (< 400ms!) after A's delayed stage 2 STILL fires B's corner Force Click!
+            do {
+                // 2h-1: Bottom-Left A vs Top-Right B, A stage 2 first (plus duplicate observer), then B stage 2 at +100ms
+                setupEngine(rules: [click3, force3BL, force3TR], edgeMarginEnabled: false)
+                inject(349.300, [pt(132, 0.05, 0.05), pt(133, 0.07, 0.06), pt(134, 0.09, 0.07)]) // BL A
+                drainMain()
+                let tA1 = ProcessInfo.processInfo.systemUptime
+                let ctxA1 = TouchTracker.physicalSessionContext(at: tA1)
+                engine.processClick(fingerCount: 3, downUptime: tA1,
+                                    sessionBridgeGeneration: ctxA1?.bridgeGeneration,
+                                    sessionStartUptime: ctxA1?.sessionStartUptime,
+                                    cx: ctxA1?.cx, cy: ctxA1?.cy)
+                inject(349.340, [])
+                drainMain()
+                Thread.sleep(forTimeInterval: 0.015)
+                inject(349.400, [pt(135, 0.91, 0.91), pt(136, 0.93, 0.93), pt(137, 0.95, 0.95)]) // TR B
+                drainMain()
+                let tB1 = ProcessInfo.processInfo.systemUptime
+                let ctxB1 = TouchTracker.physicalSessionContext(at: tB1)
+                engine.processClick(fingerCount: 3, downUptime: tB1,
+                                    sessionBridgeGeneration: ctxB1?.bridgeGeneration,
+                                    sessionStartUptime: ctxB1?.sessionStartUptime,
+                                    cx: ctxB1?.cx, cy: ctxB1?.cy)
+                // Deliver A's delayed stage 2 twice (simulating suppression tap + AppKit global monitor)
+                let receiptA = tB1 + 0.010
+                engine.inputManager.dispatchLegacyStage2(uptime: tA1 + 0.002, receipt: receiptA)
+                engine.inputManager.dispatchLegacyStage2(uptime: tA1 + 0.002, receipt: receiptA + 0.001)
+                drainMain()
+                check(actions.count == 1 && actions[0].rule.zone == .bottomLeft,
+                      "Sign-off #2h-1: duplicate A stage-2 observers must fire Bottom-Left exactly once")
+                engine.flushPendingClick(at: tA1 + 0.006,
+                                         sessionBridgeGeneration: ctxA1?.bridgeGeneration,
+                                         sessionStartUptime: ctxA1?.sessionStartUptime)
+                check(actions.count == 1, "Sign-off #2h-1: A's release after stage 2 must emit nothing")
+                // Deliver B's stage 2 only 100ms after A's receipt (< 400ms old global cooldown!)
+                engine.inputManager.dispatchLegacyStage2(uptime: tB1 + 0.004, receipt: receiptA + 0.100)
+                drainMain()
+                check(actions.count == 2 && actions[1].rule.zone == .topRight && actions[1].rule.action == .missionControl,
+                      "Sign-off #2h-1: B's stage 2 at +100ms MUST dispatch Top-Right Force Click (got \(actions.map { "\($0.rule.direction.rawValue):\($0.rule.zone.rawValue)" }))")
+                inject(349.500, [])
+                drainMain()
+
+                // 2h-2: Same corners, A's release FIRST, then A's delayed stage 2, then B's stage 2 at +100ms
+                setupEngine(rules: [click3, force3BL, force3TR], edgeMarginEnabled: false)
+                inject(349.550, [pt(138, 0.05, 0.05), pt(139, 0.07, 0.06), pt(140, 0.09, 0.07)]) // BL A
+                drainMain()
+                let tA2 = ProcessInfo.processInfo.systemUptime
+                let ctxA2 = TouchTracker.physicalSessionContext(at: tA2)
+                engine.processClick(fingerCount: 3, downUptime: tA2,
+                                    sessionBridgeGeneration: ctxA2?.bridgeGeneration,
+                                    sessionStartUptime: ctxA2?.sessionStartUptime,
+                                    cx: ctxA2?.cx, cy: ctxA2?.cy)
+                inject(349.590, [])
+                drainMain()
+                Thread.sleep(forTimeInterval: 0.015)
+                inject(349.650, [pt(141, 0.91, 0.91), pt(142, 0.93, 0.93), pt(143, 0.95, 0.95)]) // TR B
+                drainMain()
+                let tB2 = ProcessInfo.processInfo.systemUptime
+                let ctxB2 = TouchTracker.physicalSessionContext(at: tB2)
+                engine.processClick(fingerCount: 3, downUptime: tB2,
+                                    sessionBridgeGeneration: ctxB2?.bridgeGeneration,
+                                    sessionStartUptime: ctxB2?.sessionStartUptime,
+                                    cx: ctxB2?.cx, cy: ctxB2?.cy)
+                engine.flushPendingClick(at: tA2 + 0.006,
+                                         sessionBridgeGeneration: ctxA2?.bridgeGeneration,
+                                         sessionStartUptime: ctxA2?.sessionStartUptime)
+                let receiptA2 = tB2 + 0.010
+                engine.inputManager.dispatchLegacyStage2(uptime: tA2 + 0.002, receipt: receiptA2)
+                drainMain()
+                check(actions.count == 1 && actions[0].rule.direction == .click,
+                      "Sign-off #2h-2: A release first + A delayed stage 2 must emit Click only")
+                engine.inputManager.dispatchLegacyStage2(uptime: tB2 + 0.004, receipt: receiptA2 + 0.100)
+                drainMain()
+                check(actions.count == 2 && actions[1].rule.zone == .topRight && actions[1].rule.action == .missionControl,
+                      "Sign-off #2h-2: B's stage 2 at +100ms MUST dispatch Top-Right Force Click (got \(actions.map { "\($0.rule.direction.rawValue):\($0.rule.zone.rawValue)" }))")
+                inject(349.750, [])
+                drainMain()
+
+                // 2h-3: Center A (unmatched stage 2) vs Bottom-Left B -> B's stage 2 at +100ms MUST dispatch Bottom-Left!
+                setupEngine(rules: [click3, force3BL], edgeMarginEnabled: false)
+                inject(349.800, [pt(144, 0.42, 0.50), pt(145, 0.50, 0.50), pt(146, 0.58, 0.50)]) // Center A
+                drainMain()
+                let tA3 = ProcessInfo.processInfo.systemUptime
+                let ctxA3 = TouchTracker.physicalSessionContext(at: tA3)
+                engine.processClick(fingerCount: 3, downUptime: tA3,
+                                    sessionBridgeGeneration: ctxA3?.bridgeGeneration,
+                                    sessionStartUptime: ctxA3?.sessionStartUptime,
+                                    cx: ctxA3?.cx, cy: ctxA3?.cy)
+                inject(349.840, [])
+                drainMain()
+                Thread.sleep(forTimeInterval: 0.015)
+                inject(349.900, [pt(147, 0.05, 0.05), pt(148, 0.07, 0.06), pt(149, 0.09, 0.07)]) // BL B
+                drainMain()
+                let tB3 = ProcessInfo.processInfo.systemUptime
+                let ctxB3 = TouchTracker.physicalSessionContext(at: tB3)
+                engine.processClick(fingerCount: 3, downUptime: tB3,
+                                    sessionBridgeGeneration: ctxB3?.bridgeGeneration,
+                                    sessionStartUptime: ctxB3?.sessionStartUptime,
+                                    cx: ctxB3?.cx, cy: ctxB3?.cy)
+                let receiptA3 = tB3 + 0.010
+                engine.inputManager.dispatchLegacyStage2(uptime: tA3 + 0.002, receipt: receiptA3)
+                drainMain()
+                check(actions.isEmpty, "Sign-off #2h-3: Center A stage 2 must not match BL")
+                engine.flushPendingClick(at: tA3 + 0.006,
+                                         sessionBridgeGeneration: ctxA3?.bridgeGeneration,
+                                         sessionStartUptime: ctxA3?.sessionStartUptime)
+                check(actions.count == 1 && actions[0].rule.direction == .click, "Sign-off #2h-3: Center A release fires Click")
+                engine.inputManager.dispatchLegacyStage2(uptime: tB3 + 0.004, receipt: receiptA3 + 0.100)
+                drainMain()
+                check(actions.count == 2 && actions[1].rule.zone == .bottomLeft && actions[1].rule.action == .lockScreen,
+                      "Sign-off #2h-3: Bottom-Left B stage 2 at +100ms MUST dispatch Bottom-Left Force Click (got \(actions.map { "\($0.rule.direction.rawValue):\($0.rule.zone.rawValue)" }))")
+                inject(349.980, [])
+                drainMain()
+            }
+
             // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary AND reject truncated 2F excursion AND never strand continuous swipe!
             setupEngine(rules: [spread3], edgeMarginEnabled: false)
             inject(350.000, [pt(100, 0.42, 0.50), pt(101, 0.50, 0.50), pt(102, 0.58, 0.50)])
