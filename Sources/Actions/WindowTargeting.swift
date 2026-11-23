@@ -2207,21 +2207,16 @@ enum NativeZoomPlanner {
     }
 
     /// Strict window identity comparison preserving AX read errors from `_AXUIElementGetWindow`
-    /// separately from verified identity mismatches (#2, #10).
+    /// separately from verified identity mismatches (#2, #10). Either operand's `.failed(rawError)`
+    /// takes strict precedence over unavailable, zero, or unequal window IDs.
     static func compareWindowIDs(lhs: NativeZoomWindowIDRead,
                                  rhs: NativeZoomWindowIDRead,
                                  expectedID: CGWindowID?) -> NativeZoomStrictWindowMatch {
-        let idL: CGWindowID
-        switch lhs {
-        case .found(let id) where id > 0: idL = id
-        case .found, .unavailable:        return .different
-        case .failed(let err):            return .failed(err)
-        }
-        let idR: CGWindowID
-        switch rhs {
-        case .found(let id) where id > 0: idR = id
-        case .found, .unavailable:        return .different
-        case .failed(let err):            return .failed(err)
+        if case .failed(let err) = lhs { return .failed(err) }
+        if case .failed(let err) = rhs { return .failed(err) }
+        guard case .found(let idL) = lhs, idL > 0,
+              case .found(let idR) = rhs, idR > 0 else {
+            return .different
         }
         if let expectedID, expectedID > 0, (idL != expectedID || idR != expectedID) {
             return .different

@@ -4125,10 +4125,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(NativeZoomPlanner.compareWindowIDs(lhs: .found(101), rhs: .failed(AXError.invalidUIElement.rawValue), expectedID: 101)
                   == .failed(AXError.invalidUIElement.rawValue),
                   "Stage 4 #10c-2: _AXUIElementGetWindow invalidUIElement (-25202) on target window must propagate .failed(-25202)")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .unavailable, rhs: .failed(AXError.cannotComplete.rawValue), expectedID: 101)
+                  == .failed(AXError.cannotComplete.rawValue),
+                  "Stage 4 #10c-3: unavailable focused ID + target timeout (-25204) must propagate .failed(-25204)")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .found(0), rhs: .failed(AXError.invalidUIElement.rawValue), expectedID: 101)
+                  == .failed(AXError.invalidUIElement.rawValue),
+                  "Stage 4 #10c-4: zero focused ID + target invalidUIElement (-25202) must propagate .failed(-25202)")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .found(202), rhs: .failed(AXError.cannotComplete.rawValue), expectedID: 101)
+                  == .failed(AXError.cannotComplete.rawValue),
+                  "Stage 4 #10c-5: unequal focused ID + target timeout (-25204) must propagate .failed(-25204)")
             check(NativeZoomPlanner.compareWindowIDs(lhs: .found(202), rhs: .found(101), expectedID: 101) == .different,
-                  "Stage 4 #10c-3: distinct valid window IDs must classify as verified .different")
+                  "Stage 4 #10c-6: distinct valid window IDs must classify as verified .different")
             check(NativeZoomPlanner.compareWindowIDs(lhs: .found(101), rhs: .found(101), expectedID: 101) == .same,
-                  "Stage 4 #10c-4: matching positive window IDs must classify as .same")
+                  "Stage 4 #10c-7: matching positive window IDs must classify as .same")
 
             fake.focusedWindowID = 101
             fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)
