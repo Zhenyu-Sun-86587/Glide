@@ -3874,6 +3874,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             var verifyFocusCount = 0
             var lastObservedDeadline: TimeInterval?
             var focusCalls: [CGWindowID] = []
+            var capturedFocusGuards: [() -> Bool] = []
             var windowActionCalls: [(NativeZoomPath, CGWindowID)] = []
             var menuActionCalls: [CGWindowID] = []
 
@@ -3935,6 +3936,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             func focusTargetWindow(_ target: NativeZoomResolvedWindow, shouldContinue: @escaping () -> Bool) {
+                capturedFocusGuards.append(shouldContinue)
                 guard shouldContinue() else { return }
                 if let id = target.windowID {
                     focusCalls.append(id)
@@ -4093,13 +4095,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "Stage 4 #4b: deferred worker must receive original 350ms submission deadline, not +120ms (budget=\(deferredObservedDeadline - deadlineSubmitStart))")
             check(deadlineOutcomes == [.cannotComplete(.axWindowMenu, axError: AXError.cannotComplete.rawValue)] && fake.menuActionCalls.isEmpty,
                   "Stage 4 #4b: deferred menu crossing 350ms submission limit must return cannotComplete(-25204) with 0 presses (got \(deadlineOutcomes), presses=\(fake.menuActionCalls))")
+            // #4c: Queued main-queue app-activation callback firing AFTER timeout must be rejected by shouldContinue()!
+            check(fake.capturedFocusGuards.last?() == false,
+                  "Stage 4 #4c-1: queued app-activation fallback must be rejected once submission deadline expires")
             fake.onMenuScan = nil
             fake.deferredFocusDelay = 0
+
+            // #4c-2: Even BEFORE 350ms deadline, once deferred request reaches terminal completion, queued activation must be rejected!
+            fake.capturedFocusGuards.removeAll()
+            fake.focusedWindowID = 202
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: false)
+            fake.menuActionCalls.removeAll()
+            var fastDeferredOutcomes: [NativeZoomResult] = []
+            _ = WindowTargeting.shared.performNativeZoom(
+                capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil))
+            ) { fastDeferredOutcomes.append($0) }
+            check(fastDeferredOutcomes == [.performed(.axWindowMenu)] && fake.capturedFocusGuards.last?() == false,
+                  "Stage 4 #4c-2: queued app-activation fallback must be invalidated immediately upon terminal completion (outcomes=\(fastDeferredOutcomes))")
 
             // #10b: Failed final AXFocusedWindow read preserves raw AXError separately from verified mismatch!
             var loggedLines: [String] = []
             WindowTargeting.shared.testNativeZoomLogObserver = { loggedLines.append($0) }
             defer { WindowTargeting.shared.testNativeZoomLogObserver = nil }
+
+            // #10c: Pure strict window-ID comparison preserves _AXUIElementGetWindow AXErrors separately from mismatch!
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .failed(AXError.cannotComplete.rawValue), rhs: .found(101), expectedID: 101)
+                  == .failed(AXError.cannotComplete.rawValue),
+                  "Stage 4 #10c-1: _AXUIElementGetWindow timeout (-25204) on focused window must propagate .failed(-25204)")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .found(101), rhs: .failed(AXError.invalidUIElement.rawValue), expectedID: 101)
+                  == .failed(AXError.invalidUIElement.rawValue),
+                  "Stage 4 #10c-2: _AXUIElementGetWindow invalidUIElement (-25202) on target window must propagate .failed(-25202)")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .found(202), rhs: .found(101), expectedID: 101) == .different,
+                  "Stage 4 #10c-3: distinct valid window IDs must classify as verified .different")
+            check(NativeZoomPlanner.compareWindowIDs(lhs: .found(101), rhs: .found(101), expectedID: 101) == .same,
+                  "Stage 4 #10c-4: matching positive window IDs must classify as .same")
 
             fake.focusedWindowID = 101
             fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)

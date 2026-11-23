@@ -62,6 +62,7 @@ final class WindowTargeting {
     private let nativeZoomLock = NSLock()
     private let nativeZoomQueue = DispatchQueue(label: "com.glide.native-zoom", qos: .userInitiated)
     private var nativeZoomRequestCounter: UInt64 = 0
+    private var liveNativeZoomReqID: UInt64 = 0
     private var pendingNativeZoomWorkItem: DispatchWorkItem?
     private var activeNativeZoomCompletion: (reqID: UInt64, handler: (NativeZoomResult) -> Void)?
     /// Offline self-test seams (`--test-discrete-gestures` only; nil in production).
@@ -525,6 +526,7 @@ final class WindowTargeting {
     func cancelPendingNativeZoom() {
         nativeZoomLock.lock()
         nativeZoomRequestCounter &+= 1
+        liveNativeZoomReqID = 0
         let oldWork = pendingNativeZoomWorkItem
         let oldActive = activeNativeZoomCompletion
         pendingNativeZoomWorkItem = nil
@@ -537,18 +539,30 @@ final class WindowTargeting {
 
     private func deliverNativeZoomCompletion(reqID: UInt64, result: NativeZoomResult) {
         nativeZoomLock.lock()
+        if liveNativeZoomReqID == reqID {
+            liveNativeZoomReqID = 0
+        }
+        if pendingNativeZoomWorkItem != nil && nativeZoomRequestCounter == reqID {
+            pendingNativeZoomWorkItem = nil
+        }
         let handler: ((NativeZoomResult) -> Void)?
         if let active = activeNativeZoomCompletion, active.reqID == reqID {
             handler = active.handler
             activeNativeZoomCompletion = nil
-            if pendingNativeZoomWorkItem != nil && nativeZoomRequestCounter == reqID {
-                pendingNativeZoomWorkItem = nil
-            }
         } else {
             handler = nil
         }
         nativeZoomLock.unlock()
         handler?(result)
+    }
+
+    /// True only while `reqID` is still the current non-terminal request AND within its
+    /// original 350 ms submission deadline — used to gate queued app-activation fallbacks (#4).
+    private func isNativeZoomFocusStillAllowed(reqID: UInt64, deadline: TimeInterval) -> Bool {
+        guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+        nativeZoomLock.lock()
+        defer { nativeZoomLock.unlock() }
+        return nativeZoomRequestCounter == reqID && liveNativeZoomReqID == reqID
     }
 
     /// Single atomic ordering point between cancellation/superseding and committing to dispatch (#8).
@@ -569,6 +583,9 @@ final class WindowTargeting {
         }
         guard ProcessInfo.processInfo.systemUptime < deadline else {
             return .timedOut
+        }
+        if liveNativeZoomReqID == reqID {
+            liveNativeZoomReqID = 0
         }
         let handler: ((NativeZoomResult) -> Void)?
         if let active = activeNativeZoomCompletion, active.reqID == reqID {
@@ -610,6 +627,7 @@ final class WindowTargeting {
         nativeZoomLock.lock()
         nativeZoomRequestCounter &+= 1
         let reqID = nativeZoomRequestCounter
+        liveNativeZoomReqID = reqID
         let supersededWork = pendingNativeZoomWorkItem
         let supersededActive = activeNativeZoomCompletion
         pendingNativeZoomWorkItem = nil
@@ -869,7 +887,7 @@ final class WindowTargeting {
                 return r
             }
             backend.focusTargetWindow(target, shouldContinue: { [weak self] in
-                self?.isCurrentNativeZoomRequest(reqID) == true
+                self?.isNativeZoomFocusStillAllowed(reqID: reqID, deadline: deadline) == true
             })
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isCurrentNativeZoomRequest(reqID) else { return }
@@ -1663,10 +1681,21 @@ final class WindowTargeting {
         }
     }
 
-    fileprivate func cgWindowID(for window: AXUIElement) -> CGWindowID? {
+    fileprivate func lookupCGWindowID(for window: AXUIElement) -> NativeZoomWindowIDRead {
         var windowID: UInt32 = 0
-        guard _AXUIElementGetWindow(window, &windowID) == .success, windowID > 0 else { return nil }
-        return windowID
+        let err = _AXUIElementGetWindow(window, &windowID)
+        if err == .success {
+            return windowID > 0 ? .found(windowID) : .unavailable
+        }
+        if err == .attributeUnsupported || err == .noValue {
+            return .unavailable
+        }
+        return .failed(err.rawValue)
+    }
+
+    fileprivate func cgWindowID(for window: AXUIElement) -> CGWindowID? {
+        if case .found(let id) = lookupCGWindowID(for: window) { return id }
+        return nil
     }
 
     private func axString(_ element: AXUIElement, attribute: CFString) -> String? {
@@ -2177,6 +2206,29 @@ enum NativeZoomPlanner {
         }
     }
 
+    /// Strict window identity comparison preserving AX read errors from `_AXUIElementGetWindow`
+    /// separately from verified identity mismatches (#2, #10).
+    static func compareWindowIDs(lhs: NativeZoomWindowIDRead,
+                                 rhs: NativeZoomWindowIDRead,
+                                 expectedID: CGWindowID?) -> NativeZoomStrictWindowMatch {
+        let idL: CGWindowID
+        switch lhs {
+        case .found(let id) where id > 0: idL = id
+        case .found, .unavailable:        return .different
+        case .failed(let err):            return .failed(err)
+        }
+        let idR: CGWindowID
+        switch rhs {
+        case .found(let id) where id > 0: idR = id
+        case .found, .unavailable:        return .different
+        case .failed(let err):            return .failed(err)
+        }
+        if let expectedID, expectedID > 0, (idL != expectedID || idR != expectedID) {
+            return .different
+        }
+        return idL == idR ? .same : .different
+    }
+
     /// Maps an `AXUIElementPerformAction` outcome into a single terminal result
     /// with no retry and no fallback chain.
     static func mapAXResult(_ error: AXError, path: NativeZoomPath) -> NativeZoomResult {
@@ -2262,6 +2314,18 @@ struct NativeZoomResolvedWindow {
 enum NativeZoomTargetResolution {
     case resolved(NativeZoomResolvedWindow, source: String)
     case failed(NativeZoomResult, rawAXError: Int32?, source: String)
+}
+
+enum NativeZoomWindowIDRead: Equatable {
+    case found(CGWindowID)
+    case unavailable
+    case failed(Int32)
+}
+
+enum NativeZoomStrictWindowMatch: Equatable {
+    case same
+    case different
+    case failed(Int32)
 }
 
 enum NativeZoomFocusVerification: Equatable {
@@ -2364,8 +2428,13 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
                     let tErr = AXError.cannotComplete.rawValue
                     return .failed(.cannotComplete(nil, axError: tErr), rawAXError: tErr, source: "captured_timeout")
                 }
-                if targeting.cgWindowID(for: w) == targetID {
+                switch targeting.lookupCGWindowID(for: w) {
+                case .found(let wid) where wid == targetID:
                     return .resolved(makeResolved(window: w, pid: snap.pid, knownID: targetID), source: "captured")
+                case .failed(let err) where err == AXError.cannotComplete.rawValue || err == AXError.apiDisabled.rawValue:
+                    return .failed(NativeZoomPlanner.mapInspectionError(err), rawAXError: err, source: "captured_wid_err")
+                default:
+                    continue
                 }
             }
             return .failed(.targetChanged, rawAXError: nil, source: "captured_closed")
@@ -2463,7 +2532,16 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
             out.reserveCapacity(windows.count)
             for w in windows {
                 guard applyTimeout(w, deadline: deadline) else { hitTimedOut = true; return [] }
-                let wid = targeting.cgWindowID(for: w)
+                let wid: CGWindowID?
+                switch targeting.lookupCGWindowID(for: w) {
+                case .found(let id):
+                    wid = id
+                case .failed(let err) where err == AXError.cannotComplete.rawValue:
+                    hitTimedOut = true
+                    return []
+                default:
+                    wid = nil
+                }
                 let frame: CGRect? = (wid != nil) ? nil : readFrame(ofElement: w, deadline: deadline)
                 out.append((wid, frame))
             }
@@ -2701,11 +2779,10 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
         let mainErr = AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainRef)
         if mainErr == .success {
             guard let appMain = axElement(mainRef) else { return .notFocused }
-            guard applyTimeout(appMain, deadline: deadline) else {
-                return .failed(AXError.cannotComplete.rawValue)
-            }
-            if !sameWindowStrict(appMain, targetEl, expectedID: target.windowID) {
-                return .notFocused
+            switch compareWindowStrict(appMain, targetEl, expectedID: target.windowID, deadline: deadline) {
+            case .same: break
+            case .different: return .notFocused
+            case .failed(let err): return .failed(err)
             }
         } else if mainErr != .attributeUnsupported && mainErr != .noValue {
             return .failed(mainErr.rawValue)
@@ -2726,24 +2803,31 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
         guard let appFocused = axElement(focusedRef) else {
             return .notFocused
         }
-        guard applyTimeout(appFocused, deadline: deadline) else {
-            return .failed(AXError.cannotComplete.rawValue)
+        switch compareWindowStrict(appFocused, targetEl, expectedID: target.windowID, deadline: deadline) {
+        case .same: return .confirmedFocused
+        case .different: return .notFocused
+        case .failed(let err): return .failed(err)
         }
-        guard sameWindowStrict(appFocused, targetEl, expectedID: target.windowID) else {
-            return .notFocused
-        }
-
-        return .confirmedFocused
     }
 
-    /// Strict window identity equality requiring a positive matching CGWindowID (#2).
-    private func sameWindowStrict(_ lhs: AXUIElement, _ rhs: AXUIElement, expectedID: CGWindowID?) -> Bool {
-        guard let idL = targeting.cgWindowID(for: lhs), idL > 0,
-              let idR = targeting.cgWindowID(for: rhs), idR > 0 else {
-            return false
+    /// Strict window identity equality requiring positive matching CGWindowIDs,
+    /// preserving raw AXErrors from `_AXUIElementGetWindow` separately from mismatches (#2, #10).
+    private func compareWindowStrict(_ lhs: AXUIElement,
+                                     _ rhs: AXUIElement,
+                                     expectedID: CGWindowID?,
+                                     deadline: TimeInterval) -> NativeZoomStrictWindowMatch {
+        guard applyTimeout(lhs, deadline: deadline) else {
+            return .failed(AXError.cannotComplete.rawValue)
         }
-        if let expectedID, expectedID > 0, idL != expectedID { return false }
-        return idL == idR
+        let lhsRead = targeting.lookupCGWindowID(for: lhs)
+        if case .failed = lhsRead {
+            return NativeZoomPlanner.compareWindowIDs(lhs: lhsRead, rhs: .unavailable, expectedID: expectedID)
+        }
+        guard applyTimeout(rhs, deadline: deadline) else {
+            return .failed(AXError.cannotComplete.rawValue)
+        }
+        let rhsRead = targeting.lookupCGWindowID(for: rhs)
+        return NativeZoomPlanner.compareWindowIDs(lhs: lhsRead, rhs: rhsRead, expectedID: expectedID)
     }
 
     func focusTargetWindow(_ target: NativeZoomResolvedWindow, shouldContinue: @escaping () -> Bool) {
