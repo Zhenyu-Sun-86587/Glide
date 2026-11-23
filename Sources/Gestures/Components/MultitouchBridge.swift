@@ -70,7 +70,20 @@ final class MultitouchBridge {
         )
         let surfaceFeelActive = Settings.shared.surfaceFeel.enabled
         let existingFloor = (trackPointActive || edgeControlsActive || surfaceFeelActive) ? 1 : 3
-        let discreteFloor = GestureRuleResolver.minimumDiscreteRuleFingers()
-        GLDTSetMinimumContactCount(Int32(min(existingFloor, discreteFloor ?? 3)), discreteFloor != nil)
+        let caps = GestureRuleResolver.discreteGestureCapabilities()
+        var radialMask: UInt32 = 0
+        if caps.needsTwoFingerPinch { radialMask |= 1 << 2 }
+        if caps.needsThreeFingerPinch { radialMask |= 1 << 3 }
+        for n in 4...5 {
+            if let directions = caps.chords[n], directions.contains(.pinch) || directions.contains(.spread) {
+                radialMask |= 1 << n
+            }
+        }
+        var rotationMask: UInt32 = 0
+        for (count, directions) in caps.chords where directions.contains(.rotateLeft) || directions.contains(.rotateRight) {
+            rotationMask |= 1 << count
+        }
+        GLDTSetMinimumContactCount(Int32(min(existingFloor, caps.minimumRequiredFingers ?? 3)), caps.isActive,
+                                   radialMask, rotationMask, !caps.chords.isEmpty)
     }
 }

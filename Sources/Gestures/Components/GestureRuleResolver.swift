@@ -119,6 +119,13 @@ final class GestureRuleResolver {
     static func discreteGestureCapabilities(in rules: [GestureRule] = Settings.shared.rules) -> DiscreteGestureCapabilities {
         var capabilities = DiscreteGestureCapabilities()
         for rule in rules where rule.isActive && !rule.isKeyboardBinding {
+            switch (rule.fingers, rule.direction) {
+            case (2, .tapHold), (3...5, .tap), (2...4, .doubleTap),
+                 (2...3, .tipTapLeft), (2...3, .tipTapRight), (2...3, .rotateLeft), (2...3, .rotateRight),
+                 (4...5, .pinch), (4...5, .spread):
+                capabilities.chords[rule.fingers, default: []].insert(rule.direction)
+            default: break
+            }
             if rule.fingers == 1, TrackpadZone.cornerCases.contains(rule.zone) {
                 switch rule.direction {
                 case .tap:

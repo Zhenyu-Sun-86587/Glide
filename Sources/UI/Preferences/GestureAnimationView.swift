@@ -28,6 +28,8 @@ struct GestureAnimationView: View {
     var continuous: Bool
     var action: GestureAction
     var showLabel: Bool
+    /// Render a particular animation phase for a still preview.
+    var fixedProgress: Double?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appearsActive) private var windowAppearsActive
@@ -100,7 +102,9 @@ struct GestureAnimationView: View {
                 }
 
                 // Animated finger cluster and ripples
-                if reduceMotion || !windowAppearsActive {
+                if let fixedProgress {
+                    animatedGestureContent(progress: fixedProgress)
+                } else if reduceMotion || !windowAppearsActive {
                     staticGestureContent
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
@@ -340,7 +344,8 @@ struct GestureAnimationView: View {
             }
 
             // Finger dot cluster
-            fingerCluster(scale: state.dotScale, radialScale: state.radialScale, opacity: state.opacity)
+            fingerCluster(scale: state.dotScale, radialScale: state.radialScale, opacity: state.opacity, tipOpacity: state.tipOpacity)
+                .rotationEffect(.degrees(state.angle))
                 .offset(x: state.clusterOffset.width + zoneCenterOffset.width,
                         y: state.clusterOffset.height + zoneCenterOffset.height)
         }
@@ -356,6 +361,8 @@ struct GestureAnimationView: View {
         var isMoving: Bool = false
         var dotScale: CGFloat = 1.0
         var radialScale: CGFloat = 1.0
+        var angle: Double = 0
+        var tipOpacity: Double = 1
         var opacity: Double = 1.0
         var rippleRadius: CGFloat = 0.0
         var rippleOpacity: Double = 0.0
@@ -371,7 +378,13 @@ struct GestureAnimationView: View {
         let verticalSpan: CGFloat = isZoned ? 10.0 : 22.0
 
         switch direction {
-        case .tap:
+        case .tipTapLeft, .tipTapRight:
+            state.tipOpacity = max(0, sin(progress * 4 * .pi))
+        case .rotateLeft, .rotateRight:
+            state.angle = (direction == .rotateLeft ? -50 : 50) * smoothStep(progress / 0.8)
+            state.opacity = min(1, (1 - progress) * 7)
+        case .tap, .doubleTap:
+            let progress = direction == .doubleTap ? (progress * 2).truncatingRemainder(dividingBy: 1) : progress
             if progress < 0.14 {
                 let p = progress / 0.14
                 state.opacity = p
@@ -654,7 +667,7 @@ struct GestureAnimationView: View {
     // MARK: - Finger Dot Cluster
     // ─────────────────────────────────────────────────────────────────────────
 
-    private func fingerCluster(scale: CGFloat, radialScale: CGFloat = 1.0, opacity: Double) -> some View {
+    private func fingerCluster(scale: CGFloat, radialScale: CGFloat = 1.0, opacity: Double, tipOpacity: Double = 1) -> some View {
         let basePositions = (direction == .pinch || direction == .spread)
             ? pinchFingerOffsets(count: fingerCount)
             : fingerOffsets(count: fingerCount)
@@ -667,6 +680,7 @@ struct GestureAnimationView: View {
                 let pos = positions[idx]
                 singleFingerDot
                     .scaleEffect(scale)
+                    .opacity((direction == .tipTapLeft && idx == 0) || (direction == .tipTapRight && idx == positions.count - 1) ? tipOpacity : 1)
                     .offset(x: pos.x, y: pos.y)
             }
         }
@@ -687,6 +701,11 @@ struct GestureAnimationView: View {
                 CGPoint(x: 0, y: -14),
                 CGPoint(x: 15, y: 8)
             ]
+        case 4, 5:
+            return (0..<count).map { index in
+                let angle = 2 * Double.pi * Double(index) / Double(count)
+                return CGPoint(x: cos(angle) * 19, y: sin(angle) * 19)
+            }
         default:
             return fingerOffsets(count: count)
         }

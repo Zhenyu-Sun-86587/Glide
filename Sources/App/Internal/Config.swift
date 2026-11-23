@@ -294,6 +294,11 @@ extension GlideConfig {
             case .click:                typeStr = "click"
             case .tapHold:              typeStr = "hold"
             case .pinch:                typeStr = "pinch"
+            case .doubleTap: typeStr = "double_tap"
+            case .tipTapLeft: typeStr = "tip_tap_left"
+            case .tipTapRight: typeStr = "tip_tap_right"
+            case .rotateLeft: typeStr = "rotate_left"
+            case .rotateRight: typeStr = "rotate_right"
             case .spread:               typeStr = "spread"
             default:                    typeStr = "swipe"
             }
@@ -459,6 +464,16 @@ extension GlideConfig {
                 direction = .tapHold
             } else if g.type == "pinch" {
                 direction = .pinch
+            } else if g.type == "double_tap" {
+                direction = .doubleTap
+            } else if g.type == "tip_tap_left" {
+                direction = .tipTapLeft
+            } else if g.type == "tip_tap_right" {
+                direction = .tipTapRight
+            } else if g.type == "rotate_left" {
+                direction = .rotateLeft
+            } else if g.type == "rotate_right" {
+                direction = .rotateRight
             } else if g.type == "spread" {
                 direction = .spread
             } else {
@@ -541,7 +556,7 @@ extension GlideConfig {
         case .forceClick: return "none"
         case .tapHold:    return "none"
         case .pinch:      return "none"
-        case .spread:     return "none"
+        case .spread, .doubleTap, .tipTapLeft, .tipTapRight, .rotateLeft, .rotateRight: return "none"
         }
     }
 

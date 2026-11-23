@@ -42,6 +42,8 @@ struct ContactFrameSnapshot: Equatable {
     let sessionStartUptime: TimeInterval // Host monotonic clock stamped at session start.
     let hostUptime: TimeInterval         // Sample acquisition time mapped to host uptime.
     let landingInterval: TimeInterval    // Device elapsed time, including frames below the C floor.
+    let sessionSequence: UInt64
+    let leadingContactMoved: Bool
     let rawActiveCount: Int
     let contacts: [ContactSnapshot]
     let deviceSupportsForce: Bool
@@ -56,6 +58,7 @@ struct ContactFrameSnapshot: Equatable {
          landingInterval: TimeInterval,
          rawActiveCount: Int,
          contacts: [ContactSnapshot],
+         sessionSequence: UInt64 = 0, leadingContactMoved: Bool = false,
          deviceSupportsForce: Bool = false,
          secondaryForceProfileSupported: Bool? = nil) {
         self.bridgeGeneration = bridgeGeneration
@@ -63,6 +66,8 @@ struct ContactFrameSnapshot: Equatable {
         self.sessionStartUptime = sessionStartUptime
         self.hostUptime = hostUptime
         self.landingInterval = landingInterval
+        self.sessionSequence = sessionSequence
+        self.leadingContactMoved = leadingContactMoved
         self.rawActiveCount = rawActiveCount
         self.contacts = contacts
         self.deviceSupportsForce = deviceSupportsForce
@@ -88,23 +93,28 @@ struct DiscreteGestureCapabilities: Equatable {
     var threeFingerPinch: Bool = false
     var threeFingerSpread: Bool = false
 
+    var chords: [Int: Set<GestureDirection>] = [:]
+
     var needsOneFinger: Bool {
         !tapZones.isEmpty || !holdZones.isEmpty || !clickZones.isEmpty || !forceClickZones.isEmpty
     }
     var needsTwoFingerPinch: Bool { twoFingerPinch || twoFingerSpread }
     var needsTwoFingers: Bool { !twoFingerForceZones.isEmpty || needsTwoFingerPinch }
     var needsThreeFingerPinch: Bool { threeFingerPinch || threeFingerSpread }
-    var isActive: Bool { needsOneFinger || needsTwoFingers || needsThreeFingerPinch }
+    var isActive: Bool { needsOneFinger || needsTwoFingers || needsThreeFingerPinch || !chords.isEmpty }
     var observesPressActions: Bool { !clickZones.isEmpty || !forceClickZones.isEmpty || !twoFingerForceZones.isEmpty }
     /// Keep listen-only pressure observation active whenever any discrete rule is active so
     /// physical presses (`stage >= 1`) cancel armed 2F/3F pinch/spread sessions even in pinch-only configs.
     var observesPressureInput: Bool { isActive }
 
     var minimumRequiredFingers: Int? {
-        if needsOneFinger { return 1 }
-        if needsTwoFingers { return 2 }
-        if needsThreeFingerPinch { return 3 }
-        return nil
+        var floor = needsOneFinger ? 1 : needsTwoFingers ? 2 : needsThreeFingerPinch ? 3 : nil
+        for (count, directions) in chords {
+            let tip = directions.contains(.tipTapLeft) || directions.contains(.tipTapRight)
+            let required = tip ? count - 1 : count
+            floor = min(floor ?? required, required)
+        }
+        return floor
     }
 }
 
@@ -126,9 +136,9 @@ struct DiscreteGestureConfiguration: Equatable {
     /// Maximum cumulative path length (normalized) for a 1-finger corner Tap.
     var tapMaxPathLength: Float = 0.045
     /// Maximum net displacement from start (normalized) for a stationary 1-finger Hold.
-    var holdMaxDisplacement: Float = 0.02
+    var holdMaxDisplacement: Float = GLDT_CHORD_MAX_DISPLACEMENT
     /// Maximum cumulative path length (normalized) for a stationary 1-finger Hold.
-    var holdMaxPathLength: Float = 0.035
+    var holdMaxPathLength: Float = GLDT_CHORD_MAX_PATH
     /// Motionless contact duration (seconds) before stationary 1-finger Hold triggers.
     var holdDuration: TimeInterval = 0.5
     /// Trackpad aspect ratio (`height / width`) used to convert vertical delta into pad-width units
@@ -205,6 +215,7 @@ enum DiscreteGestureTrigger: Equatable {
     case tapHold(fingers: Int, zone: TrackpadZone)
     case click(fingers: Int, zone: TrackpadZone)
     case forceClick(fingers: Int, zone: TrackpadZone, cx: Float, cy: Float)
+    case chord(fingers: Int, direction: GestureDirection)
     case pinch(fingers: Int)
     case spread(fingers: Int)
 }
@@ -215,6 +226,7 @@ struct DiscreteHoldSchedule: Equatable {
     let sessionStartUptime: TimeInterval
     let contactID: Int32
     let deadlineUptime: TimeInterval
+    var secondContactID: Int32? = nil
 }
 
 struct DiscretePressTimeoutSchedule: Equatable {
@@ -327,12 +339,12 @@ final class DiscreteGestureRecognizer {
         var lastTimestamp: TimeInterval
     }
 
-    private enum PinchDirection: Equatable {
+    enum PinchDirection: Equatable {
         case pinch
         case spread
     }
 
-    private struct PinchTracker {
+    struct PinchTracker {
         let fingers: Int
         let verticalScale: Float
         let startTimestamp: TimeInterval
@@ -403,6 +415,7 @@ final class DiscreteGestureRecognizer {
     var capabilities: DiscreteGestureCapabilities
     var configuration: DiscreteGestureConfiguration
 
+    private(set) var chord = ChordGestureRecognizer()
     private var phase: Phase = .idle
     private var lastConsumedStart: TimeInterval?
     private var nextSessionID: UInt64 = 0
@@ -416,6 +429,7 @@ final class DiscreteGestureRecognizer {
     // Only these phases are irreversible until all-up. In particular, a
     // leading singleton can still become a two-finger Force Click candidate.
     var finishedSessionStart: TimeInterval? {
+        if !capabilities.chords.isEmpty && !chord.finished { return nil }
         switch phase {
         case .rejected, .consumed: return latestSessionStart
         default: return nil
@@ -430,6 +444,7 @@ final class DiscreteGestureRecognizer {
 
     /// Clears all state and advances the accepted bridge generation.
     func reset(newBridgeGeneration: UInt64) {
+        chord = ChordGestureRecognizer()
         lastConsumedStart = nil
         currentBridgeGeneration = newBridgeGeneration
         latestSessionStart = -.infinity
@@ -478,7 +493,33 @@ final class DiscreteGestureRecognizer {
                 reserveTap: Bool = false,
                 reserveHold: Bool = false,
                 legacySwipeClaimed: Bool = false,
+                zoomRetouch: Bool = false,
                 canCommitTrigger: ((DiscreteGestureTrigger) -> Bool)? = nil) -> DiscreteRecognitionResult {
+        guard frame.bridgeGeneration == currentBridgeGeneration, frame.sessionStartUptime >= latestSessionStart else { return .init() }
+        var result = ingestLegacy(frame: frame, externalOwnerActive: externalOwnerActive, reserveTap: reserveTap,
+                                  reserveHold: reserveHold, legacySwipeClaimed: legacySwipeClaimed || zoomRetouch,
+                                  canCommitTrigger: canCommitTrigger)
+        guard !capabilities.chords.isEmpty else { return result }
+        let blocked = externalOwnerActive || legacySwipeClaimed || result.trigger != nil
+            || lastUnassociatedPress >= frame.sessionStartUptime
+        if let candidate = chord.ingest(frame, rules: capabilities.chords, geometry: self, blocked: blocked,
+                                        reserveHold: reserveHold, zoomRetouch: zoomRetouch, result: &result),
+           canCommitTrigger?(candidate) != false {
+            chord.commit(candidate)
+            consumeSession()
+            result.cancelHold = true
+            result.cancelPressTimeout = true
+            result.trigger = candidate
+        }
+        return result
+    }
+
+    private func ingestLegacy(frame: ContactFrameSnapshot,
+                              externalOwnerActive: Bool,
+                              reserveTap: Bool,
+                              reserveHold: Bool,
+                              legacySwipeClaimed: Bool,
+                              canCommitTrigger: ((DiscreteGestureTrigger) -> Bool)?) -> DiscreteRecognitionResult {
         var result = DiscreteRecognitionResult()
 
         guard frame.bridgeGeneration == currentBridgeGeneration, capabilities.isActive,
@@ -1208,6 +1249,7 @@ final class DiscreteGestureRecognizer {
     @discardableResult
     func cancelCandidate(reason: String = "external owner committed") -> DiscreteRecognitionResult {
         var result = DiscreteRecognitionResult()
+        chord.cancel()
         switch phase {
         case .singleCornerCandidate(let session):
             result.cancelHold = true
@@ -1252,6 +1294,7 @@ final class DiscreteGestureRecognizer {
               sessionStartUptime == latestSessionStart,
               eventUptime.isFinite,
               eventUptime >= sessionStartUptime else { return .init() }
+        chord.cancel()
         if externalOwnerActive { return cancelCandidate() }
         guard case .twoFingerForceCandidate(var session) = phase else { return .init() }
         let releaseFloor = max(session.lastCompletedCycleReleaseUptime, session.lastSecondaryUpUptime)
@@ -1308,6 +1351,7 @@ final class DiscreteGestureRecognizer {
         guard acceptsInput(bridgeGeneration, sessionStartUptime, eventUptime), stage >= 0 else { return .init() }
         if externalOwnerActive { return cancelCandidate() }
         if stage == 0 { return releasePress(at: eventUptime, isStage0: true, secondary: nil) }
+        chord.cancel()
         if let deadline = pressTimeout?.deadlineUptime, eventUptime >= deadline { return cancelCandidate(reason: "press deadline elapsed") }
         var result = DiscreteRecognitionResult()
         switch phase {
@@ -1763,7 +1807,15 @@ final class DiscreteGestureRecognizer {
         }
 
         consumeSession()
+        chord.cancel()
         return .tapHold(fingers: 1, zone: session.corner)
+    }
+
+    func commitPairHold(_ schedule: DiscreteHoldSchedule, now: TimeInterval) -> Bool {
+        guard currentBridgeGeneration == schedule.bridgeGeneration,
+              chord.commitHold(schedule, now: now) else { return false }
+        consumeSession()
+        return true
     }
 
     /// Evaluates a scheduled pending-press timeout so a long button-hold or missed release
@@ -1939,16 +1991,16 @@ final class DiscreteGestureRecognizer {
         AppLogger.diagnostic(String(format: "[Discrete] 3F pinch ready session=%.6f r0=%.4f", latestSessionStart, tracker.initialRadius))
     }
 
-    private enum PinchEvaluation {
+    enum PinchEvaluation {
         case tracking
         case triggered(PinchDirection)
         case disqualified(String)
     }
 
-    private func makePinchTracker(contacts: [ContactSnapshot], timestamp: TimeInterval,
+    func makePinchTracker(contacts: [ContactSnapshot], timestamp: TimeInterval,
                                   verticalScale: Float,
                                   allowPinch: Bool, allowSpread: Bool) -> PinchTracker? {
-        guard allowPinch || allowSpread, contacts.count == 2 || contacts.count == 3 else { return nil }
+        guard allowPinch || allowSpread, (2...5).contains(contacts.count) else { return nil }
         let vScale = verticalScale
         var positions: [Int32: (x: Float, y: Float)] = [:]
         var sumX: Float = 0, sumY: Float = 0
@@ -1982,7 +2034,7 @@ final class DiscreteGestureRecognizer {
         )
     }
 
-    private func evaluatePinch(tracker: inout PinchTracker, contacts: [ContactSnapshot], timestamp: TimeInterval) -> PinchEvaluation {
+    func evaluatePinch(tracker: inout PinchTracker, contacts: [ContactSnapshot], timestamp: TimeInterval) -> PinchEvaluation {
         if timestamp < tracker.lastSampleTimestamp {
             return .disqualified("pinch timestamp regressed")
         }
@@ -2075,7 +2127,7 @@ final class DiscreteGestureRecognizer {
         }
 
         let agreeingCount = radialProjections.filter { $0 >= configuration.pinchMinFingerRadialMove }.count
-        guard agreeingCount >= 2 else {
+        guard agreeingCount >= max(2, radialProjections.count / 2 + 1) else {
             tracker.candidateDirection = nil
             tracker.consistentFrames = 0
             return .tracking

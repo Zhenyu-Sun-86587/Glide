@@ -90,6 +90,11 @@ extension GestureDirection {
         case .click:          return L("Click", "点按")
         case .forceClick:     return L("Force Click", "用力按压")
         case .tapHold:        return L("Tap & Hold", "轻触长按")
+        case .doubleTap: return L("Double Tap", "双轻点")
+        case .tipTapLeft: return L("TipTap Left", "左侧指尖轻点")
+        case .tipTapRight: return L("TipTap Right", "右侧指尖轻点")
+        case .rotateLeft: return L("Rotate Left", "逆时针旋转")
+        case .rotateRight: return L("Rotate Right", "顺时针旋转")
         case .pinch:          return L("Pinch", "捏合")
         case .spread:         return L("Spread", "张开")
         case .swipeLeftRight: return L("Left / Right", "左 / 右轻扫")
@@ -242,6 +247,7 @@ extension GestureAction {
         case .emptyTrash:              return L("Empty Trash", "清倒废纸篓")
         case .openFinder:              return L("Open Finder", "打开访达")
         case .openDownloads:           return L("Open Downloads", "打开下载文件夹")
+        case .middleClick: return L("Middle Click", "鼠标中键点按")
         case .doNothing:               return L("Do Nothing", "无操作")
         }
     }

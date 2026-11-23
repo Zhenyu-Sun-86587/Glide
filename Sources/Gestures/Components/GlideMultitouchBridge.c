@@ -108,6 +108,18 @@ static GLDTStatus last_start_status = GLDTStatusStartFailed;
 // Edge Controls and Surface Feel can request a lower floor.
 static int32_t minimum_contact_count = 3;
 static bool discrete_enabled = false;
+static uint32_t pinch_count_mask = 0;
+static uint32_t rotation_count_mask = 0;
+static double rotation_start_timestamp = 0;
+static bool rotation_confirmation_pending = false;
+static bool chords_enabled = false;
+static GLDTFrameInfo chord_frame_info;
+typedef struct {
+    int32_t id;
+    float origin_x, origin_y, last_x, last_y, travel;
+} LeadingContact;
+static LeadingContact leading_contacts[5];
+static int32_t leading_count = 0;
 static bool sparse_consumers_idle = false;
 static bool edge_margin_enabled = false;
 static float edge_min_x, edge_max_x, edge_min_y, edge_max_y;
@@ -120,10 +132,10 @@ static bool forwarded_session_open = false;
 static double session_start_uptime = 0;
 static double session_start_timestamp = 0;
 static double last_all_up_uptime = 0;
-// Monotonically growing landing ID set for 1/2/3-finger eligibility across all
+// Monotonically growing landing ID set for up to five fingers across all
 // forwarding floors. Supports 0->2, 1->2, 0->3, 1->3, 2->3, and 1->2->3 while
-// latching invalid until true all-up on ID loss/replacement, premature drop, or >3.
-static int32_t landing_ids[3];
+// latching invalid until true all-up on ID loss/replacement, premature drop, or >5.
+static int32_t landing_ids[5];
 static int32_t landing_id_count = 0;
 static int32_t landing_peak_count = 0;
 static bool landing_valid = false;
@@ -294,6 +306,44 @@ static void reset_session_state_locked(void) {
     landing_valid = false;
 }
 
+// Keep only the contacts first seen below the forwarding floor. Follow those
+// IDs across the handoff so motion split across that boundary also counts.
+// A disqualified stroke needs no more position work until the next landing.
+static void track_leading_contacts(const int32_t *ids, const float *x, const float *y,
+                                   int32_t count, bool enrolling, float vertical_scale) {
+    // A lifted ID may be recycled for a new tip while other anchors remain.
+    for (int32_t j = leading_count - 1; j >= 0; j--) {
+        if (!ids_contain_all(ids, count, &leading_contacts[j].id, 1)) {
+            leading_contacts[j] = leading_contacts[--leading_count];
+        }
+    }
+    for (int32_t i = 0; i < count; i++) {
+        int32_t j = 0;
+        while (j < leading_count && leading_contacts[j].id != ids[i]) j++;
+        if (j == leading_count && (!enrolling || leading_count == 5)) continue;
+        if (!(x[i] >= 0 && x[i] <= 1 && y[i] >= 0 && y[i] <= 1)) {
+            chord_frame_info.leading_contact_moved = true;
+            leading_count = 0;
+            return;
+        }
+        float py = y[i] * vertical_scale;
+        if (j == leading_count) {
+            leading_contacts[leading_count++] = (LeadingContact){ids[i], x[i], py, x[i], py, 0};
+            continue;
+        }
+        LeadingContact *finger = &leading_contacts[j];
+        finger->travel += hypotf(x[i] - finger->last_x, py - finger->last_y);
+        finger->last_x = x[i];
+        finger->last_y = py;
+        if (finger->travel > GLDT_CHORD_MAX_PATH ||
+            hypotf(x[i] - finger->origin_x, py - finger->origin_y) > GLDT_CHORD_MAX_DISPLACEMENT) {
+            chord_frame_info.leading_contact_moved = true;
+            leading_count = 0;
+            return;
+        }
+    }
+}
+
 static int contact_frame_callback(
     MTDeviceRef callback_device,
     MTTouch *touches,
@@ -338,7 +388,10 @@ static int contact_frame_callback(
         session_start_uptime = timestamp > last_all_up_uptime && timestamp <= received && received - timestamp <= 0.100
             ? timestamp : received;
         session_start_timestamp = timestamp;
-        if (active_count >= 1 && active_count <= 3 && ids_unique_small(active_identifiers, active_count)) {
+        chord_frame_info.session_sequence++;
+        chord_frame_info.leading_contact_moved = false;
+        leading_count = 0;
+        if (active_count >= 1 && active_count <= 5 && ids_unique_small(active_identifiers, active_count)) {
             landing_valid = true;
             landing_id_count = active_count;
             landing_peak_count = active_count;
@@ -353,8 +406,8 @@ static int contact_frame_callback(
     } else if (active_count > 0 && landing_valid) {
         // Track the monotonically growing ID set across all floors (1, 2, 3):
         // allows direct 0->2/0->3, 1->2, 1->3, 2->3, and 1->2->3 while latching
-        // invalid until true all-up on ID loss/replacement, premature drop, or >3.
-        if (active_count > 3 ||
+        // invalid until true all-up on ID loss/replacement, premature drop, or >5.
+        if (active_count > 5 ||
             active_count < landing_peak_count ||
             !ids_unique_small(active_identifiers, active_count) ||
             !ids_contain_all(active_identifiers, active_count, landing_ids, landing_id_count)) {
@@ -387,6 +440,12 @@ static int contact_frame_callback(
     void *context = client_context;
     bool should_forward = false;
     int32_t minimum_contacts = minimum_contact_count;
+    bool hidden_landing = !forwarded_session_open && active_count < minimum_contacts;
+    if (chords_enabled && !chord_frame_info.leading_contact_moved && active_count > 0 &&
+        (hidden_landing || leading_count > 0)) {
+        track_leading_contacts(active_identifiers, active_x, active_y, active_count, hidden_landing, vertical_scale);
+    }
+    GLDTFrameInfo frame_info = chord_frame_info;
     if (active_count >= minimum_contacts) {
         // Below the gesture floor nothing is being matched, so the sparse limits
         // apply; at three or more contacts the gesture pipeline's own gating is
@@ -399,7 +458,7 @@ static int contact_frame_callback(
         bool contact_count_changed = active_count != last_forwarded_active_count;
         // ID replacement is a contact boundary for TrackPoint and discrete gestures too.
         bool contact_id_changed = false;
-        if (!started && !contact_count_changed && active_count >= 1 && active_count <= 3) {
+        if (!started && !contact_count_changed && active_count >= 1 && active_count <= 5) {
             contact_id_changed = !ids_contain_all(
                 last_forwarded_identifiers,
                 last_forwarded_active_count,
@@ -418,10 +477,13 @@ static int contact_frame_callback(
             pthread_mutex_unlock(&state_lock);
             return 0;
         }
-        float current_radius = (active_count == 2 || active_count == 3)
+        bool track_radius = !session_finished && active_count <= 5 && (pinch_count_mask & (1u << active_count));
+        float current_radius = track_radius
             ? mean_physical_radius(active_x, active_y, active_count, vertical_scale)
             : 0.0f;
         if (boundary) {
+            rotation_start_timestamp = timestamp;
+            rotation_confirmation_pending = false;
             pinch_initial_radius = current_radius;
             last_forwarded_pinch_radius = current_radius;
             last_radial_qualified = false;
@@ -479,7 +541,7 @@ static int contact_frame_callback(
         bool radial_qualifies = false;
         bool radial_entered = false;
         bool radial_confirm = false;
-        if (discrete_enabled && !session_finished && (active_count == 2 || active_count == 3) && pinch_initial_radius >= 0.015f) {
+        if (track_radius && pinch_initial_radius >= 0.015f) {
             float radial_delta = fabsf(current_radius - pinch_initial_radius);
             if (current_radius > 0.0005f) {
                 float log_scale = fabsf(logf(current_radius / pinch_initial_radius));
@@ -494,10 +556,19 @@ static int contact_frame_callback(
             }
         }
 
+        bool rotation_confirm = false;
+        if (!boundary && !session_finished && active_count <= 3 && (rotation_count_mask & (1u << active_count))) {
+            if (timestamp - rotation_start_timestamp < GLDT_ROTATION_MIN_DURATION) {
+                if (moved) rotation_confirmation_pending = true;
+            } else {
+                rotation_confirm = rotation_confirmation_pending;
+            }
+        }
         should_forward = boundary || (interval_elapsed && (
-            moved || force_changed || force_rose || force_confirm || radial_entered || radial_confirm
+            moved || force_changed || force_rose || force_confirm || radial_entered || radial_confirm || rotation_confirm
         ));
         if (should_forward) {
+            if (rotation_confirm) rotation_confirmation_pending = false;
             if (!boundary) {
                 if (moved || force_changed) {
                     force_confirm_forwarded = 0;
@@ -568,7 +639,7 @@ static int contact_frame_callback(
             points[output_index].pressure = supports_force ? sanitize_contact_pressure(touches[index].pressure) : 0.0f;
             output_index++;
         }
-        callback(points, output_index, timestamp, start_uptime, landing_interval, context);
+        callback(points, output_index, timestamp, start_uptime, landing_interval, frame_info, context);
     }
     return 0;
 }
@@ -617,7 +688,7 @@ bool GLDTIsDeviceRunning(void) {
     return current_is_running(current_device);
 }
 
-void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
+void GLDTSetMinimumContactCount(int32_t count, bool discrete, uint32_t radial_mask, uint32_t rotation_mask, bool chords) {
     if (count < 1) {
         count = 1;
     } else if (count > 32) {
@@ -626,6 +697,9 @@ void GLDTSetMinimumContactCount(int32_t count, bool discrete) {
     pthread_mutex_lock(&state_lock);
     sparse_consumers_idle = false;
     discrete_enabled = discrete;
+    pinch_count_mask = radial_mask;
+    rotation_count_mask = rotation_mask;
+    chords_enabled = chords;
     if (minimum_contact_count != count) {
         minimum_contact_count = count;
         // Refresh the sample baseline, but keep an open stream open: the
@@ -644,6 +718,7 @@ void GLDTMarkDiscreteSessionFinished(double session_start_uptime_val) {
     pthread_mutex_lock(&state_lock);
     if (session_start_uptime > 0.0 && session_start_uptime == session_start_uptime_val) {
         finished_discrete_session_uptime = session_start_uptime_val;
+        leading_count = 0;
     }
     pthread_mutex_unlock(&state_lock);
 }

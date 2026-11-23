@@ -15,12 +15,23 @@ typedef struct {
     float pressure;
 } GLDTouchPoint;
 
+// Shared stationary-chord limits, in units of trackpad width.
+#define GLDT_CHORD_MAX_DISPLACEMENT 0.02f
+#define GLDT_CHORD_MAX_PATH 0.035f
+#define GLDT_ROTATION_MIN_DURATION 0.025
+
+typedef struct {
+    uint64_t session_sequence;  // Advances on every physical landing, including below-floor sessions.
+    bool leading_contact_moved;
+} GLDTFrameInfo;
+
 typedef void (*GLDTFrameCallback)(
     const GLDTouchPoint *points,
     int32_t count,
     double timestamp,
     double session_start_uptime,
     double landing_interval, // Device seconds since first contact; negative if its ID was lost.
+    GLDTFrameInfo info,
     void *context
 );
 
@@ -52,8 +63,10 @@ void GLDTStop(void);
 /// Defaults to 3 — the floor for every gesture rule — which keeps one- and
 /// two-finger cursor work entirely out of the app. Features that need sparser
 /// contact (the corner TrackPoint reads a single finger) lower it to 1 while
-/// they are enabled. Clamped to 1...32; safe to call from any thread.
-void GLDTSetMinimumContactCount(int32_t count, bool discrete);
+/// they are enabled. Bit N of radial_mask requests stationary pinch confirmation
+/// samples for N contacts. rotation_mask requests one early-motion confirmation.
+/// chords enables motion history for contacts that land below the floor. Clamped to 1...32; safe to call from any thread.
+void GLDTSetMinimumContactCount(int32_t count, bool discrete, uint32_t radial_mask, uint32_t rotation_mask, bool chords);
 
 /// Notifies the bridge that Swift's discrete recognizer has finished (committed or
 /// rejected) the physical session anchored at `session_start_uptime`, allowing

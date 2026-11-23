@@ -70,10 +70,6 @@ enum SystemGestureManager {
         key: "TrackpadThreeFingerTapGesture",
         title: "3-Finger Tap (Look Up & Data Detectors)",
         defaultEnabled: false, dockKeys: [], appliesWithoutLogout: true)
-    // Never reported as conflicts: Glide has no pinch gestures and its
-    // processor rejects pinch-shaped input (pinchSpreadThreshold), so native
-    // pinch/spread can't collide. Kept in `all` only so copies disabled by an
-    // earlier build can still be re-enabled via disabledByGlide().
     static let launchpadPinch = NativeGesture(
         key: "TrackpadFourFingerPinchGesture",
         title: "Pinch with Thumb & 3 Fingers (Launchpad)",
@@ -119,7 +115,8 @@ enum SystemGestureManager {
     }
 
     /// Native gestures that are still on while a Glide gesture uses the same trigger.
-    static func currentConflicts(rules: [GestureRule], appSwitcher: AppSwitcherSettings) -> [Conflict] {
+    static func currentConflicts(rules: [GestureRule], appSwitcher: AppSwitcherSettings,
+                                 nativeEnabled: (NativeGesture) -> Bool = isNativeEnabled) -> [Conflict] {
         var triggers: [String: [String]] = [:]   // native key → glide gesture names
 
         func add(_ native: NativeGesture, _ label: String) {
@@ -129,7 +126,7 @@ enum SystemGestureManager {
         if appSwitcher.enabled {
             add(threeFingerHoriz, "App Switcher (3-finger swipe)")
         }
-        for rule in rules where rule.isActive {
+        for rule in rules where rule.isActive && !rule.isKeyboardBinding {
             let label = rule.displayName
             switch (rule.fingers, rule.direction) {
             case (3, .swipeLeft), (3, .swipeRight), (3, .swipeLeftRight):
@@ -140,7 +137,11 @@ enum SystemGestureManager {
                 add(fourFingerHoriz, label)
             case (4, .swipeUp), (4, .swipeDown), (4, .swipeUpDown):
                 add(fourFingerVert, label)
-            case (3, .click), (3, .forceClick), (3, .tapHold):
+            case (4, .pinch), (5, .pinch):
+                add(launchpadPinch, label)
+            case (4, .spread), (5, .spread):
+                add(showDesktopSpread, label)
+            case (3, .tap), (3, .click), (3, .forceClick), (3, .tapHold):
                 add(threeFingerTap, label)
             default:
                 break
@@ -148,7 +149,7 @@ enum SystemGestureManager {
         }
 
         return all.compactMap { native in
-            guard let labels = triggers[native.key], isNativeEnabled(native) else { return nil }
+            guard let labels = triggers[native.key], nativeEnabled(native) else { return nil }
             return Conflict(native: native, glideTriggers: labels)
         }
     }

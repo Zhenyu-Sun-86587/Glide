@@ -627,12 +627,18 @@ struct RuleEditor: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        } else if rule.fingers == 2 && rule.direction == .tapHold && store.trackPoint.enabled && store.trackPoint.activationMode == .twoFingerHold {
+                            Text(L("TrackPoint uses this hold. Choose another TrackPoint activation to use this binding.", "小红点指针已占用双指长按。更改小红点激活方式即可使用此绑定。"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else if rule.fingers == 3 && (rule.direction == .tap || rule.direction == .doubleTap) {
+                            Text(L("When Accessibility trackpad zoom is enabled, macOS reserves three-finger taps.", "启用辅助功能的触控板缩放后，三指轻点由 macOS 使用。"))
+                                .font(.caption).foregroundStyle(.secondary)
                         } else if rule.direction == .pinch || rule.direction == .spread {
                             Text(rule.fingers == 2
                                  ? L("Pinch two fingers together or spread them apart anywhere on the trackpad (one-shot trigger; observes without blocking native zoom or scroll).",
                                      "在触控板任意位置双指捏合或张开触发（单次触发；仅观察，不拦截原生缩放或滚动）。")
-                                 : L("Pinch three fingers together or spread them apart (one-shot trigger; mutually exclusive with 3-finger swipes and App Switcher).",
-                                     "三指捏合或张开触发（单次触发；与三指轻扫和应用切换器自动互斥）。"))
+                                 : L("Bring the fingers together or spread them apart to trigger once.",
+                                     "将手指捏合或张开，触发一次。"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1156,6 +1162,7 @@ extension GestureAction {
         case .openFinder:   return "folder"
         case .openDownloads: return "arrow.down.circle"
         // Other
+        case .middleClick: return "computermouse"
         case .doNothing:    return "slash.circle"
         }
     }
@@ -1167,6 +1174,11 @@ extension GestureDirection {
         case .click: return "hand.point.up.left"
         case .forceClick: return "hand.point.up.left.fill"
         case .tapHold: return "hand.tap.fill"
+        case .doubleTap: return "hand.tap"
+        case .tipTapLeft: return "hand.point.left"
+        case .tipTapRight: return "hand.point.right"
+        case .rotateLeft: return "rotate.left"
+        case .rotateRight: return "rotate.right"
         case .pinch: return "arrow.down.right.and.arrow.up.left"
         case .spread: return "arrow.up.left.and.arrow.down.right"
         case .swipeLeftRight: return "arrow.left.and.right"

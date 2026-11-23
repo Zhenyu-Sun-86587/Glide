@@ -497,8 +497,13 @@ enum TouchTracker {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard let frame = discreteFrames.last?.frame else { return false }
-        return frame.bridgeGeneration == schedule.bridgeGeneration && frame.sessionStartUptime == schedule.sessionStartUptime
-            && discreteSessionEnd == nil && frame.rawActiveCount == 1 && frame.contacts.first?.id == schedule.contactID
+        guard frame.bridgeGeneration == schedule.bridgeGeneration, frame.sessionStartUptime == schedule.sessionStartUptime,
+              discreteSessionEnd == nil else { return false }
+        if let second = schedule.secondContactID {
+            return frame.rawActiveCount == 2 && frame.contacts.contains { $0.id == schedule.contactID }
+                && frame.contacts.contains { $0.id == second }
+        }
+        return frame.rawActiveCount == 1 && frame.contacts.first?.id == schedule.contactID
     }
 
     static func currentBridgeGeneration() -> UInt64 {
@@ -672,7 +677,7 @@ enum TouchTracker {
         frameDispatchLock.unlock()
     }
 }
-let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStartUptime, landingInterval, context in
+let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStartUptime, landingInterval, info, context in
     let generation = UInt64(UInt(bitPattern: context))
     guard generation == TouchTracker.currentBridgeGeneration() else { return }
     let received = ProcessInfo.processInfo.systemUptime
@@ -682,7 +687,7 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     feedEdgeControls(points, count, timestamp, sessionStartUptime, generation)
     feedSurfaceFeel(points, count, timestamp)
     let (discreteDelivery, discreteActive) = prepareDiscreteDelivery(
-        points, count, timestamp, sessionStartUptime, landingInterval, sampleUptime, generation
+        points, count, timestamp, sessionStartUptime, landingInterval, sampleUptime, generation, info
     )
 
     var activeTouches: [GLDTouchPoint] = []
@@ -947,7 +952,7 @@ private func feedSurfaceFeel(_ points: UnsafePointer<GLDTouchPoint>?,
 private func prepareDiscreteDelivery(_ points: UnsafePointer<GLDTouchPoint>?, _ count: Int32,
                                      _ timestamp: TimeInterval, _ sessionStartUptime: TimeInterval,
                                      _ landingInterval: TimeInterval, _ sampleUptime: TimeInterval,
-                                     _ generation: UInt64) -> (delivery: DiscreteFrameDelivery?, discreteActive: Bool) {
+                                     _ generation: UInt64, _ info: GLDTFrameInfo) -> (delivery: DiscreteFrameDelivery?, discreteActive: Bool) {
     TouchTracker.stateLock.lock()
     defer { TouchTracker.stateLock.unlock() }
     let discreteActive = TouchTracker._discreteGesturesEnabled
@@ -975,6 +980,7 @@ private func prepareDiscreteDelivery(_ points: UnsafePointer<GLDTouchPoint>?, _ 
         landingInterval: landingInterval,
         rawActiveCount: Int(count),
         contacts: contacts,
+        sessionSequence: info.session_sequence, leadingContactMoved: info.leading_contact_moved,
         deviceSupportsForce: GLDTDeviceSupportsForce(),
         secondaryForceProfileSupported: GLDTDeviceSupportsCalibratedSecondaryForce()
     )

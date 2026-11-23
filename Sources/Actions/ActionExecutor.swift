@@ -15,6 +15,19 @@ final class ActionExecutor {
     var testNativeZoomHandler: ((NativeZoomCapture) -> Void)?
     var testWindowOpObserver: ((String) -> Void)?
 
+    static func middleClickEvents(at point: CGPoint) -> [CGEvent] {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        guard let down = CGEvent(mouseEventSource: source, mouseType: .otherMouseDown,
+                                 mouseCursorPosition: point, mouseButton: .center),
+              let up = CGEvent(mouseEventSource: source, mouseType: .otherMouseUp,
+                               mouseCursorPosition: point, mouseButton: .center) else { return [] }
+        for event in [down, up] {
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.setIntegerValueField(.eventSourceUserData, value: CursorDriver.syntheticMarker)
+        }
+        return [down, up]
+    }
+
     // MARK: - Action dispatch
 
     func execute(_ action: GestureAction, appPath: String? = nil, menuItemPath: [String]? = nil,
@@ -127,6 +140,10 @@ final class ActionExecutor {
         case .openFinder:    SystemActions.openFinder()
         case .openDownloads: SystemActions.openDownloads()
 
+        case .middleClick:
+            if let point = CGEvent(source: nil)?.location {
+                for event in Self.middleClickEvents(at: point) { event.post(tap: .cghidEventTap) }
+            }
         case .doNothing: break
         }
     }

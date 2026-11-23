@@ -11,6 +11,11 @@ enum GestureDirection: String, Codable, CaseIterable {
     case tapHold         = "Tap & Hold"
     case pinch           = "Pinch"
     case spread          = "Spread"
+    case doubleTap = "Double Tap"
+    case tipTapLeft = "TipTap Left"
+    case tipTapRight = "TipTap Right"
+    case rotateLeft = "Rotate Left"
+    case rotateRight = "Rotate Right"
     case swipeLeftRight  = "Left / Right"
     case swipeUpDown     = "Up / Down"
     case swipeLeft       = "Swipe Left"
@@ -22,7 +27,8 @@ enum GestureDirection: String, Codable, CaseIterable {
     /// pinch, spread) that have no swipe axis, speed tier, reciprocal or continuous mode.
     var isClickLike: Bool {
         self == .tap || self == .click || self == .forceClick || self == .tapHold
-            || self == .pinch || self == .spread
+            || self == .pinch || self == .spread || self == .doubleTap
+            || self == .tipTapLeft || self == .tipTapRight || self == .rotateLeft || self == .rotateRight
     }
 
     /// Directions with a movement axis — the only ones with speed tiers.
@@ -32,12 +38,16 @@ enum GestureDirection: String, Codable, CaseIterable {
     var supportedFingers: [Int] {
         switch self {
         case .tap:
-            return [1]
-        case .click, .tapHold:
             return [1, 3, 4, 5]
-        case .forceClick:
+        case .doubleTap:
+            return [2, 3, 4]
+        case .click:
+            return [1, 3, 4, 5]
+        case .forceClick, .tapHold:
             return [1, 2, 3, 4, 5]
         case .pinch, .spread:
+            return [2, 3, 4, 5]
+        case .tipTapLeft, .tipTapRight, .rotateLeft, .rotateRight:
             return [2, 3]
         case .swipeLeftRight, .swipeUpDown,
              .swipeLeft, .swipeRight, .swipeUp, .swipeDown:
@@ -223,6 +233,7 @@ enum WindowStateFilter: String, Codable, CaseIterable {
 }
 
 enum GestureAction: String, Codable, CaseIterable {
+    case middleClick = "Middle Click"
     case quitApp          = "Quit App Under Cursor"
     case forceQuitApp     = "Force Quit App Under Cursor"
     case quitFrontmost    = "Quit Frontmost App"
@@ -300,7 +311,7 @@ enum GestureAction: String, Codable, CaseIterable {
                     .runShortcut, .runShellCommand, .runAppleScript]),
         ("System", [.missionControl, .appExpose, .showDesktop, .launchpad, .spotlight, .notifCenter,
                     .lockScreen, .sleep, .emptyTrash, .openFinder, .openDownloads]),
-        ("Other", [.doNothing]),
+        ("Other", [.middleClick, .doNothing]),
     ]
 
     var inverseAction: GestureAction? {
@@ -341,6 +352,7 @@ enum GestureAction: String, Codable, CaseIterable {
     /// while accepting the documented `native_zoom` snake_case alias.
     static func fromYAML(_ raw: String) -> GestureAction? {
         if let exact = GestureAction(rawValue: raw) { return exact }
+        if raw == "middle_click" { return .middleClick }
         if raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "native_zoom" {
             return .nativeZoom
         }

@@ -70,7 +70,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         var testedCount = 0
         for dir in GestureDirection.allCases {
-            for fingers in [3, 4, 5] {
+            for fingers in dir.supportedFingers {
                 for zone in TrackpadZone.allCases {
                     for mod in ModifierFilter.allCases {
                         for spd in GestureSpeed.allCases {
@@ -92,34 +92,68 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         print("[TEST] Initialized and verified \(testedCount) permutations of GestureAnimationView (including all speed tiers)")
 
-        let samples: [(name: String, dir: GestureDirection, fingers: Int, zone: TrackpadZone, mod: ModifierFilter, spd: GestureSpeed, cont: Bool, act: GestureAction)] = [
+        var samples: [(name: String, dir: GestureDirection, fingers: Int, zone: TrackpadZone, mod: ModifierFilter, spd: GestureSpeed, cont: Bool, act: GestureAction)] = [
             ("preview_3finger_swipe_fast.png", .swipeRight, 3, .topLeft, .shiftHeld, .fast, false, .switchAppNext),
             ("preview_3finger_swipe_slow.png", .swipeLeft, 3, .any, .any, .slow, false, .missionControl),
             ("preview_4finger_continuous.png", .swipeLeftRight, 4, .any, .noModifiers, .normal, true, .appSwitcherNext),
             ("preview_4finger_forceclick.png", .forceClick, 4, .any, .noModifiers, .normal, false, .lockScreen)
         ]
 
-        for sample in samples {
-            let sampleView = GestureAnimationView(
-                direction: sample.dir,
-                fingerCount: sample.fingers,
-                zone: sample.zone,
-                modifierFilter: sample.mod,
-                speed: sample.spd,
-                continuous: sample.cont,
-                action: sample.act,
-                showLabel: true
-            )
-            let renderer = ImageRenderer(content: sampleView)
-            renderer.scale = 2.0
-            if let nsImage = renderer.nsImage,
-               let tiffData = nsImage.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiffData),
-               let pngData = rep.representation(using: .png, properties: [:]) {
-                let path = "/Users/vatsal/.gemini/antigravity-ide/brain/e95df4e2-f922-4fa1-affb-19fe031ca3b4/\(sample.name)"
-                try? pngData.write(to: URL(fileURLWithPath: path))
-                print("[TEST] Saved sample \(sample.name) (\(pngData.count) bytes)")
+        let newPreviews: [(GestureDirection, Int)] = [
+            (.tapHold, 2), (.tap, 3), (.doubleTap, 4), (.tipTapLeft, 2), (.tipTapRight, 3),
+            (.rotateLeft, 2), (.rotateRight, 3), (.pinch, 4), (.spread, 5)
+        ]
+        for (direction, fingers) in newPreviews {
+            samples.append(("\(direction.rawValue)-\(fingers).png", direction, fingers, .any, .any, .normal, false, .middleClick))
+        }
+
+        func saveFrame(_ image: CGImage, to url: URL) throws -> Data {
+            guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                throw CocoaError(.fileWriteUnknown)
             }
+            try png.write(to: url, options: .atomic)
+            let saved = try Data(contentsOf: url)
+            guard saved == png, let decoded = NSBitmapImageRep(data: saved),
+                  decoded.pixelsWide == image.width, decoded.pixelsHigh == image.height else {
+                throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+            }
+            return saved
+        }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            for sample in samples {
+                var view = GestureAnimationView(
+                    direction: sample.dir, fingerCount: sample.fingers, zone: sample.zone,
+                    modifierFilter: sample.mod, speed: sample.spd, continuous: sample.cont, action: sample.act
+                )
+                var firstFrame: Data?
+                for (index, progress) in [0.12, 0.42].enumerated() {
+                    view.fixedProgress = progress
+                    let renderer = ImageRenderer(content: view)
+                    renderer.scale = 2
+                    guard let image = renderer.cgImage else { throw CocoaError(.fileWriteUnknown) }
+                    let url = directory.appendingPathComponent("\(index)-\(sample.name)")
+                    let saved = try saveFrame(image, to: url)
+                    guard firstFrame != saved else {
+                        throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+                    }
+                    if index == 0 && sample.name == samples.first?.name {
+                        let missing = directory.appendingPathComponent("absent/preview.png")
+                        if (try? saveFrame(image, to: missing)) != nil {
+                            fputs("[TEST] Unexpected preview success for a missing destination directory\n", stderr)
+                            exit(1)
+                        }
+                    }
+                    firstFrame = saved
+                }
+            }
+            print("[TEST] Verified two distinct PNG animation frames for each of \(samples.count) previews.")
+        } catch {
+            fputs("[TEST] Preview verification failed: \(error)\n", stderr)
+            exit(1)
         }
 
         print("[TEST] ✅ GestureAnimationView verification PASSED.")
@@ -974,7 +1008,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             point.y = 0.05
             let hold = DiscreteHoldSchedule(sessionID: 1, bridgeGeneration: gen, sessionStartUptime: 2,
                                             contactID: point.identifier, deadlineUptime: 2.5)
-            glideMTCallback(&point, 1, 100, 2, 0, context)
+            glideMTCallback(&point, 1, 100, 2, 0, GLDTFrameInfo(), context)
             check(TouchTracker.glideActiveTouches == 0 && TouchTracker.isLiveHold(hold),
                   "A raw corner contact must survive only on the discrete path")
             check(TouchTracker.discreteFrame(at: 1.99) == nil && TouchTracker.discreteFrame(at: 2.05)?.frame.sessionStartUptime == 2,
@@ -990,7 +1024,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             for index in 1...120 {
                 let dt = Double(index) / 120
                 point.x = Float(dt) * 0.3 + 0.05
-                glideMTCallback(&point, 1, 100 + dt, 2, dt, context)
+                glideMTCallback(&point, 1, 100 + dt, 2, dt, GLDTFrameInfo(), context)
                 let delivery = TouchTracker.discreteFrame(at: 2 + dt)
                 check(delivery?.isRedundantMotion == true && delivery?.frame.contacts.first?.x == point.x,
                       "Rejected motion must bypass the main queue and retain the acquisition sample")
@@ -998,18 +1032,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(TouchTracker.discreteFrame(at: 3.01, throughLatestSampleOnly: true) == nil,
                   "A gesture ahead of the raw stream can belong to a new landing")
             point.identifier += 1
-            glideMTCallback(&point, 1, 101.01, 2, 1.01, context)
+            glideMTCallback(&point, 1, 101.01, 2, 1.01, GLDTFrameInfo(), context)
             check(TouchTracker.discreteFrame(at: 3.01)?.isRedundantMotion == false && !TouchTracker.isLiveHold(hold),
                   "ID replacement must pass the gate and invalidate the old hold")
             var second = point
             second.identifier += 1
             [point, second].withUnsafeBufferPointer { buffer in
-                glideMTCallback(buffer.baseAddress, 2, 101.02, 2, 1.02, context)
+                glideMTCallback(buffer.baseAddress, 2, 101.02, 2, 1.02, GLDTFrameInfo(), context)
             }
             check(TouchTracker.discreteFrame(at: 3.02)?.isRedundantMotion == false,
                   "The next count boundary must reach the recognizer")
             [point, second].withUnsafeBufferPointer { buffer in
-                glideMTCallback(buffer.baseAddress, 2, 101.03, 2, 1.03, context)
+                glideMTCallback(buffer.baseAddress, 2, 101.03, 2, 1.03, GLDTFrameInfo(), context)
             }
             let scrollUptime = 2.0 + 1.03
             check(TouchTracker.discreteFrame(at: scrollUptime.nextDown)?.isRedundantMotion == false &&
@@ -1017,12 +1051,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "Scrolling with a rejected pair must not schedule a discrete motion job")
             check(!TouchTracker.isLiveHold(hold), "A queued second contact must block the old Hold")
             TouchTracker.updateDiscreteGestureCache(enabled: true, since: 3)
-            glideMTCallback(&point, 1, 100.2, 2, 0, context)
+            glideMTCallback(&point, 1, 100.2, 2, 0, GLDTFrameInfo(), context)
             check(TouchTracker.discreteFrame(at: 3.1) == nil, "Rules edited mid-touch must wait for a new session")
-            glideMTCallback(nil, 0, 100.3, 2, 0, context)
-            glideMTCallback(&point, 1, 101, 4, 0, context)
+            glideMTCallback(nil, 0, 100.3, 2, 0, GLDTFrameInfo(), context)
+            glideMTCallback(&point, 1, 101, 4, 0, GLDTFrameInfo(), context)
             check(TouchTracker.discreteFrame(at: 4.1)?.frame.sessionStartUptime == 4, "New session after editing must be observed")
-            glideMTCallback(nil, 0, 101.1, 4, 0, context)
+            glideMTCallback(nil, 0, 101.1, 4, 0, GLDTFrameInfo(), context)
             TouchTracker.updateDiscreteGestureCache(enabled: false, since: 5)
             print("[TEST-DISCRETE] Raw frame bypass, live contact count and rule-edit boundary passed.")
         }
@@ -1051,7 +1085,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(Settings.normalizedRule(hold3).fingers == 3 && Settings.normalizedRule(hold3).zone == .any,
                   "Normalization must preserve legacy 3-finger Hold with .any zone")
 
-            for (count, direction) in [(2, GestureDirection.click), (1, .swipeUp), (2, .tapHold), (5, .tap), (Int.min, .forceClick)] {
+            for (count, direction) in [(2, GestureDirection.click), (1, .swipeUp), (6, .tapHold), (2, .tap), (Int.min, .forceClick)] {
                 let rule = Settings.normalizedRule(GestureRule(fingers: count, direction: direction, zone: .topRight, action: .lockScreen))
                 check(rule.fingers == count && !rule.isActive && GestureRuleResolver.minimumDiscreteRuleFingers(in: [rule]) == nil,
                       "Unsupported binding must stay inert without changing its finger count")
@@ -1933,11 +1967,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let pinch3Rule = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop)
             let spread3Rule = GestureRule(fingers: 3, direction: .spread, action: .missionControl)
             let badPinch1 = GestureRule(fingers: 1, direction: .pinch, action: .showDesktop)
-            let badSpread4 = GestureRule(fingers: 4, direction: .spread, action: .showDesktop)
+            let badSpread6 = GestureRule(fingers: 6, direction: .spread, action: .showDesktop)
             check(pinch2Rule.isActive && spread2Rule.isActive && pinch3Rule.isActive && spread3Rule.isActive,
                   "All 4 Stage 3 pinch/spread rules (2F/3F) must be active")
-            check(!badPinch1.isActive && !badSpread4.isActive,
-                  "Unsupported finger counts (1F/4F) for pinch/spread must stay inactive")
+            check(!badPinch1.isActive && !badSpread6.isActive,
+                  "Unsupported finger counts (1F/6F) for pinch/spread must stay inactive")
             check(pinch2Rule.matchSignature != spread2Rule.matchSignature && pinch3Rule.matchSignature != spread3Rule.matchSignature,
                   "Pinch and Spread must have distinct match signatures")
             check(GestureRuleResolver.minimumDiscreteRuleFingers(in: [pinch3Rule, spread3Rule]) == 3,
@@ -1977,7 +2011,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         verifyLogFile(check)
         verifyTrackPointFrames(check)
-        print("[TEST-DISCRETE] ✅ Stage 1 + Stage 2 + Stage 3 + Stage 4 discrete gesture & nativeZoom verification PASSED.")
+        print("[TEST-DISCRETE] ✅ Stages 1–4, common trackpad gestures and Native Zoom verification PASSED.")
     }
 
     private static func verifyLogFile(_ check: (Bool, String) -> Void) {
@@ -2046,7 +2080,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 var generation: UInt64 = 900
             }
             let box = CaptureBox()
-            let captureCallback: GLDTFrameCallback = { points, count, timestamp, startUptime, landingInterval, ctx in
+            let captureCallback: GLDTFrameCallback = { points, count, timestamp, startUptime, landingInterval, info, ctx in
                 guard let ctx else { return }
                 let b = Unmanaged<CaptureBox>.fromOpaque(ctx).takeUnretainedValue()
                 let list: [ContactSnapshot]
@@ -2067,6 +2101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     landingInterval: landingInterval,
                     rawActiveCount: Int(count),
                     contacts: list,
+                    sessionSequence: info.session_sequence, leadingContactMoved: info.leading_contact_moved,
                     deviceSupportsForce: GLDTDeviceSupportsForce(),
                     secondaryForceProfileSupported: GLDTDeviceSupportsCalibratedSecondaryForce()
                 ))
@@ -2079,7 +2114,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             for floor: Int32 in [1, 2, 3] {
                 box.generation += 1
                 check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x72, 142.67, 85.09), "GLDTTestAttach must succeed")
-                GLDTSetMinimumContactCount(floor, true)
+                GLDTSetMinimumContactCount(floor, true, (1 << 2) | (1 << 3), 0, false)
 
                 var cfg = DiscreteGestureConfiguration()
                 cfg.verticalScale = Float(85.09 / 142.67)
@@ -2179,7 +2214,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // H4: Stationary confirmation plateaus (2F Spread, 3F Pinch, 2F Force plateau & slow threshold crossings)
             box.generation += 1
             check(GLDTTestAttach(captureCallback, rawBox, true, true, 0x72, 150.0, 93.75), "GLDTTestAttach for H4")
-            GLDTSetMinimumContactCount(2, true)
+            GLDTSetMinimumContactCount(2, true, (1 << 2) | (1 << 3), 0, false)
             box.frames.removeAll()
             // 2F Spread baseline + 12 identical stationary spread samples 24ms apart
             inject(200.000, [pt(1, 0.45, 0.50), pt(2, 0.55, 0.50)])
@@ -2378,7 +2413,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "M6: measured built-in family 0x72 must enable calibrated secondary force")
 
             // Stationary 3F Pinch plateau at floor 3
-            GLDTSetMinimumContactCount(3, true)
+            GLDTSetMinimumContactCount(3, true, (1 << 2) | (1 << 3), 0, false)
             box.frames.removeAll()
             inject(215.000, [pt(1, 0.35, 0.35), pt(2, 0.65, 0.35), pt(3, 0.50, 0.72)])
             for step in 1...12 {
@@ -2820,6 +2855,321 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let swipeUp3 = GestureRule(fingers: 3, direction: .swipeUp, action: .maximizeWindow)
             let hold3 = GestureRule(fingers: 3, direction: .tapHold, action: .spotlight)
 
+            do {
+                // Replay the public bridge and action dispatch with a sensor clock independent of main.
+                func chordRule(_ n: Int, _ direction: GestureDirection) -> GestureRule {
+                    GestureRule(fingers: n, direction: direction, action: .middleClick)
+                }
+                func ring(_ n: Int, radius: Float = 0.14, angle: Float = 0, dx: Float = 0) -> [GLDTouchPoint] {
+                    (0..<n).map { i in
+                        let a = angle + 2 * Float.pi * Float(i) / Float(n)
+                        return pt(Int32(i + 1), 0.5 + dx + radius * cos(a), 0.5 + radius * sin(a) / 0.60)
+                    }
+                }
+                func sample(_ t: Double, _ points: [GLDTouchPoint]) {
+                    inject(t, points)
+                    drainMain()
+                }
+                func tap(_ t: Double, _ count: Int) {
+                    sample(t, ring(count))
+                    sample(t + 0.08, [])
+                }
+                var fired: [GestureDirection] { actions.map { $0.rule.direction } }
+                engine.testTrackpadZoomEnabled = false
+                defer { engine.testTrackpadZoomEnabled = nil }
+                for n in 3...5 {
+                    // A double-tap rule for a different count cannot delay this single.
+                    setupEngine(rules: [chordRule(n, .tap), chordRule(2, .doubleTap)])
+                    tap(20, n)
+                    check(fired == [.tap], "Immediate single tap at all-up for \(n) fingers")
+                    sample(21, ring(n))
+                    sample(21.04, ring(n, dx: 0.09))
+                    sample(21.08, ring(n))
+                    sample(21.12, [])
+                    check(fired == [.tap], "An out-and-back drag must reject a \(n)-finger tap")
+                }
+                for n in 2...4 {
+                    setupEngine(rules: [chordRule(n, .doubleTap)] + (n >= 3 ? [chordRule(n, .tap)] : []))
+                    tap(30, n)
+                    check(actions.isEmpty, "Matching double tap must wait for a second lift")
+                    tap(30.18, n)
+                    check(fired == [.doubleTap], "Two \(n)-finger taps must dispatch exactly one double tap")
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+                    check(fired == [.doubleTap], "Paired taps must cancel the single-tap timeout")
+                }
+                setupEngine(rules: [chordRule(3, .doubleTap), chordRule(3, .tap)])
+                tap(40, 3)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+                check(fired == [.tap], "Unpaired tap must dispatch its original single rule on expiry")
+                engine.testTrackpadZoomEnabled = true
+                tap(41, 3)
+                tap(41.16, 3)
+                check(fired == [.tap], "Accessibility zoom must own both three-finger taps")
+                engine.testTrackpadZoomEnabled = false
+
+                for n in 2...3 {
+                    let anchors = (1..<n).map { pt(Int32($0), 0.46 + Float($0 - 1) * 0.08, 0.5) }
+                    setupEngine(rules: [chordRule(n, .tipTapLeft), chordRule(n, .tipTapRight), chordRule(n, .doubleTap)])
+                    sample(50, anchors)
+                    sample(50.25, anchors + [pt(8, 0.30, 0.52)])
+                    sample(50.31, anchors)
+                    sample(50.39, anchors + [pt(9, 0.7, 0.48)])
+                    sample(50.46, anchors)
+                    sample(50.48, [])
+                    check(fired == [.tipTapLeft, .tipTapRight], "Repeated \(n)F TipTap must preserve anchors across both sides")
+                    sample(51, anchors)
+                    sample(51.04, anchors + [pt(8, 0.30, 0.52)])
+                    sample(51.10, anchors)
+                    sample(51.14, [])
+                    check(fired == [.tipTapLeft, .tipTapRight], "Fast staggered landings must not produce TipTap")
+
+                    setupEngine(rules: [chordRule(n, .rotateLeft), chordRule(n, .rotateRight),
+                                        chordRule(n, .pinch), chordRule(n, .spread)])
+                    for (i, sign) in [Float(1), -1].enumerated() {
+                        let t = 60 + Double(i)
+                        sample(t, ring(n))
+                        sample(t + 0.05, ring(n, angle: sign * 0.45))
+                        sample(t + 0.11, ring(n, angle: -sign * 0.60))
+                        sample(t + 0.16, [])
+                    }
+                    check(fired == [.rotateLeft, .rotateRight], "Rigid \(n)F rotation must fire once and ignore rebound")
+                    sample(64, ring(n))
+                    sample(64.06, ring(n, dx: 0.12))
+                    sample(64.11, [])
+                    check(actions.count == 2, "Translation alone must not fire rotate or pinch")
+                }
+                for n in 4...5 {
+                    setupEngine(rules: [.pinch, .spread, .tap, .swipeRight, .tapHold, .click].map { chordRule(n, $0) })
+                    for (i, radius) in [Float(0.09), 0.20].enumerated() {
+                        let t = 70 + Double(i)
+                        sample(t, ring(n))
+                        for j in 1...5 { sample(t + Double(j) * 0.025, ring(n, radius: radius)) }
+                        sample(t + 0.16, ring(n))
+                        sample(t + 0.18, [])
+                    }
+                    check(fired == [.pinch, .spread], "\(n)F radial plateau must commit once over tap/hold/swipe")
+                }
+                setupEngine(rules: [chordRule(2, .tapHold), chordRule(2, .forceClick)])
+                sample(80, ring(2))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.39))
+                sample(80.45, [])
+                check(fired == [.tapHold], "Stationary 2F hold must dispatch from its deadline without extra frames")
+                sample(81, ring(2))
+                sample(81.04, ring(2, dx: 0.07))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.39))
+                sample(81.45, [])
+                check(fired == [.tapHold], "Scrolling must cancel 2F hold")
+                setupEngine(rules: [chordRule(2, .tapHold)]) {
+                    $0.trackPoint.enabled = true
+                    $0.trackPoint.activationMode = "two_finger_hold"
+                    $0.trackPoint.hapticFeedback = false
+                }
+                sample(82, ring(2))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.39))
+                sample(82.46, [])
+                check(actions.isEmpty, "TrackPoint two-finger activation must reserve the hold")
+
+                setupEngine(rules: [chordRule(3, .tap), chordRule(3, .rotateRight), chordRule(3, .tipTapRight)])
+                sample(83, ring(3))
+                if let frame = TouchTracker.discreteFrame(at: .greatestFiniteMagnitude)?.frame {
+                    engine.applyDiscreteInput(.pressure(stage: 1, behavior: .primary), at: frame.hostUptime, frame: frame)
+                } else { check(false, "Missing 3F press sample") }
+                sample(83.06, ring(3, angle: -0.46))
+                sample(83.12, [])
+                sample(84, ring(3))
+                sample(84.05, Array(ring(3).prefix(2)))
+                sample(84.08, ring(3))
+                sample(84.12, [])
+                check(actions.isEmpty, "A physical press or lifted-finger rebound must disqualify the chord")
+                let anchors = [pt(1, 0.42, 0.5), pt(2, 0.52, 0.5)]
+                sample(85, [anchors[0]])
+                sample(85.25, anchors)
+                sample(85.50, anchors + [pt(3, 0.65, 0.5)])
+                sample(85.57, anchors)
+                sample(85.60, [])
+                check(fired == [.tipTapRight], "Separately settled anchors must support a 3F tip")
+                sample(86, anchors)
+                sample(86.22, anchors + [pt(3, 0.65, 0.5)])
+                sample(86.28, [anchors[0], pt(3, 0.65, 0.5)])
+                sample(86.31, [])
+                check(fired == [.tipTapRight], "Lifting an anchor instead of the tip must reject the gesture")
+
+                setupEngine(rules: [chordRule(2, .doubleTap), chordRule(4, .doubleTap)])
+                tap(87, 2)
+                tap(87.15, 4)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+                tap(88, 4)
+                sample(88.15, ring(4, dx: 0.24))
+                sample(88.21, [])
+                check(actions.isEmpty, "Mixed counts, an expired gap, and distant taps must not form a pair")
+                setupEngine(rules: [chordRule(2, .tapHold), chordRule(2, .forceClick)])
+                sample(89, ring(2))
+                if let frame = TouchTracker.discreteFrame(at: .greatestFiniteMagnitude)?.frame {
+                    engine.applyDiscreteInput(.pressure(stage: 2, behavior: .primary), at: frame.hostUptime, frame: frame)
+                }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.39))
+                sample(89.45, [])
+                check(fired == [.forceClick], "2F Force Click must cancel the pending pair hold")
+
+                // Motion before the forwarding floor, including a stroke split across the handoff.
+                for extraRules in [[], [chordRule(2, .tipTapLeft)]] {
+                    setupEngine(rules: [chordRule(3, .tap)] + extraRules)
+                    let trio = ring(3)
+                    sample(90, [pt(1, 0.23, trio[0].y)])
+                    sample(90.055, [trio[0]])
+                    sample(90.09, trio)
+                    sample(90.14, [])
+                    var end = trio
+                    end[0].x += 0.015
+                    sample(91, [pt(1, trio[0].x - 0.015, trio[0].y)])
+                    sample(91.04, trio)
+                    sample(91.08, end)
+                    sample(91.14, [])
+                    sample(91.5, [trio[0]])
+                    sample(91.53, [pt(1, trio[0].x + 0.013, trio[0].y)])
+                    sample(91.56, [trio[0]])
+                    sample(91.59, [pt(1, trio[0].x + 0.013, trio[0].y)])
+                    sample(91.62, trio)
+                    sample(91.68, [])
+                    check(actions.isEmpty, "H1: pointer strokes must reject taps at both forwarding floors")
+                    tap(92, 3)
+                    check(fired == [.tap], "H1: a fresh stationary tap must recover")
+                }
+
+                setupEngine(rules: [chordRule(2, .tipTapRight), chordRule(3, .tipTapRight)])
+                let a = pt(1, 0.42, 0.5), b = pt(2, 0.59, 0.5), c = pt(3, 0.75, 0.5)
+                sample(93, [a])
+                sample(93.25, [a, b])
+                sample(93.31, [a])
+                sample(93.40, [a, b])
+                sample(93.42, [a, b, c])
+                sample(93.48, [a, b])
+                sample(93.51, [])
+                check(fired == [.tipTapRight] && actions.first?.fingers == 2,
+                      "H2: a newly added tip cannot immediately become a second repeat anchor")
+
+                setupEngine(rules: [chordRule(2, .doubleTap)])
+                tap(94, 2)
+                tap(94.10, 1)
+                tap(94.21, 2)
+                check(actions.isEmpty, "H3: a below-floor physical session must break a double tap")
+                tap(94.32, 2)
+                check(fired == [.doubleTap], "H3: the next consecutive tap must pair with the new first tap")
+
+                var otherAppTap = chordRule(3, .tap)
+                otherAppTap.appFilter = "com.example.B"
+                for rules in [[hold3], [hold3, otherAppTap]] {
+                    setupEngine(rules: rules)
+                    engine.testBundleIDOverride = "com.example.A"
+                    sample(95, ring(3))
+                    sample(95.045, ring(3, dx: 0.022))
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.40))
+                    check(fired == [.tapHold], "M1: Hold must keep its own motion tolerance in app A")
+                    sample(95.5, [])
+                }
+
+                for zoomEnabled in [true, false] {
+                    setupEngine(rules: [chordRule(3, .rotateLeft)])
+                    engine.testTrackpadZoomEnabled = zoomEnabled
+                    tap(96, 3)
+                    sample(96.20, ring(3))
+                    sample(96.25, ring(3, angle: 0.45))
+                    sample(96.30, [])
+                    check(fired == (zoomEnabled ? [] : [.rotateLeft]),
+                          "M2: Accessibility zoom alone reserves rotation after a three-finger tap")
+                }
+
+                for n in 2...3 {
+                    setupEngine(rules: [chordRule(n, .rotateLeft)])
+                    sample(97, ring(n))
+                    sample(97.020, ring(n, angle: 0.45))
+                    check(actions.isEmpty, "M3: retain the rotation minimum duration")
+                    for tick in 1...9 { sample(97.020 + Double(tick) * 0.015, ring(n, angle: 0.45)) }
+                    sample(97.20, [])
+                    check(fired == [.rotateLeft], "M3: an early rotation held on a plateau must fire exactly once")
+                    sample(98, ring(n))
+                    sample(98.020, ring(n, angle: 0.45))
+                    sample(98.022, [])
+                    check(fired == [.rotateLeft], "M3: lifting early must discard an unconfirmed rotation")
+                }
+
+                var commandTap = chordRule(3, .tap)
+                commandTap.modifierFilter = .commandHeld
+                setupEngine(rules: [commandTap, chordRule(3, .doubleTap)])
+                engine.testModifiersOverride = CapturedModifiers(.command)
+                tap(99, 3)
+                check(actions.isEmpty, "M4: matching double tap must defer the single")
+                engine.testModifiersOverride = CapturedModifiers([])
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.40))
+                check(fired == [.tap], "M4: releasing Command after lift must preserve the captured single")
+
+                var appTap = commandTap
+                appTap.appFilter = "com.example.A"
+                setupEngine(rules: [appTap, chordRule(3, .doubleTap)])
+                engine.testBundleIDOverride = "com.example.A"
+                engine.testModifiersOverride = CapturedModifiers(.command)
+                tap(99.5, 3)
+                engine.testBundleIDOverride = "com.example.B"
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.40))
+                check(actions.isEmpty, "M4: a deferred app-specific action must respect focus changes")
+
+                setupEngine(rules: [chordRule(2, .tipTapRight)])
+                sample(100, [pt(1, 0.30, 0.50)])
+                for tick in 1...30 {
+                    sample(100 + Double(tick) * 0.015, [pt(1, 0.30 + Float(tick) * 0.01, 0.50)])
+                }
+                let lastPointerFrame = TouchTracker.discreteFrame(at: .greatestFiniteMagnitude)?.frame.timestamp
+                check(lastPointerFrame.map { $0 < 100.15 } == true, "M5: rejected TipTap anchor motion must stop at C")
+                sample(100.5, [pt(1, 0.60, 0.50), c])
+                check(TouchTracker.discreteFrame(at: .greatestFiniteMagnitude)?.frame.rawActiveCount == 2,
+                      "M5: suppression must still deliver count boundaries")
+                sample(100.6, [])
+                sample(101, [a])
+                sample(101.25, [a, b])
+                sample(101.31, [a])
+                sample(101.34, [])
+                check(fired == [.tipTapRight], "M5: a fresh anchor after all-up must still work")
+
+                var keyboardPinch = chordRule(4, .pinch)
+                keyboardPinch.isKeyboardBinding = true
+                keyboardPinch.triggerShortcut = KeyboardShortcut(keyCode: 35, command: true)
+                var config = GlideConfig()
+                config.gestures = GlideConfig.gestures(from: [keyboardPinch])
+                let hotkeys = GlideConfigParser.parse(yaml: GlideConfigSerializer.serialize(config))?.toRules() ?? []
+                var switcher = AppSwitcherSettings()
+                switcher.enabled = false
+                check(hotkeys.count == 1 && hotkeys[0].isActive && hotkeys[0].isKeyboardBinding &&
+                      hotkeys[0].direction == .pinch && hotkeys[0].fingers == 4,
+                      "M6: fixture must import a registerable keyboard-only pinch rule")
+                check(SystemGestureManager.currentConflicts(rules: hotkeys, appSwitcher: switcher,
+                                                            nativeEnabled: { _ in true }).isEmpty,
+                      "M6: keyboard-only bindings cannot disable native trackpad gestures")
+                let conflicts = SystemGestureManager.currentConflicts(rules: [chordRule(4, .pinch)], appSwitcher: switcher,
+                                                                     nativeEnabled: { _ in true })
+                check(conflicts.map(\.id) == [SystemGestureManager.launchpadPinch.key],
+                      "M6: an actual four-finger pinch must still report its conflict")
+
+                let newBindings = (2...5).flatMap { n in
+                    GestureDirection.supportedDirections(forFingers: n).filter { direction in
+                        !GestureRuleResolver.discreteGestureCapabilities(in: [chordRule(n, direction)]).chords.isEmpty
+                    }.map { chordRule(n, $0) }
+                }
+                var export = GlideConfig()
+                export.gestures = GlideConfig.gestures(from: newBindings)
+                let restored = GlideConfigParser.parse(yaml: GlideConfigSerializer.serialize(export))?.toRules() ?? []
+                check(newBindings.count == 19 && restored.count == newBindings.count && newBindings.allSatisfy { binding in
+                    restored.contains { $0.isActive && $0.matchSignature == binding.matchSignature && $0.action == .middleClick }
+                }, "All common gesture/count combinations and Middle Click must round-trip through YAML")
+                check(GestureRuleResolver.discreteGestureCapabilities(in: Settings.defaultRules).chords.isEmpty,
+                      "Common gestures must be opt-in")
+                let point = CGPoint(x: 134, y: 237)
+                let events = ActionExecutor.middleClickEvents(at: point)
+                check(events.map(\.type) == [.otherMouseDown, .otherMouseUp] && events.allSatisfy {
+                    $0.location == point && $0.getIntegerValueField(.mouseEventButtonNumber) == 2
+                }, "Middle Click must construct a matched button-2 down/up at the Quartz pointer location")
+                print("[TEST-DISCRETE] Common gesture bridge replays, arbitration, YAML and Middle Click passed.")
+            }
+
             // Observe frames on the Swift side of the production C callback, even
             // when the finished recognizer no longer enqueues its delivery on main.
             func latestFrame() -> ContactFrameSnapshot? {
@@ -3052,6 +3402,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(315.150, [])
             drainMain()
             check(actions.count == 1 && actions[0].rule.direction == .spread, "M5: symmetric 3F Spread must fire")
+            engine.testTrackpadZoomEnabled = true
             // Immediate retouch after completed symmetric 3F Spread must NOT be classified as system zoom drag!
             inject(315.180, [pt(43, 0.42, 0.50), pt(44, 0.50, 0.50), pt(45, 0.58, 0.50)])
             drainMain()
@@ -3157,6 +3508,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "M5 Sign-off #5: legacy-only floor-3 staggered 3->2->0 tap + retouch must deliver final all-up and reserve system zoom")
             inject(324.120, [])
             drainMain()
+
+            engine.testTrackpadZoomEnabled = nil
 
             // M1: App-filtered & modifier-filtered 3F Pinch in App B must NOT consume/block 3F Swipe in App A!
             let appBPinch = GestureRule(fingers: 3, direction: .pinch, action: .showDesktop,
@@ -4342,7 +4695,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let ctx = UnsafeMutableRawPointer(bitPattern: UInt(gen))
             var p = GLDTouchPoint(identifier: 1, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
             let t0 = ProcessInfo.processInfo.systemUptime
-            glideMTCallback(&p, 1, t0, t0, 0, ctx)
+            glideMTCallback(&p, 1, t0, t0, 0, GLDTFrameInfo(), ctx)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             // Earliest press onset captures snapA
             engine.recordDiscretePressZoomCapture(.captured(snapA), at: t0 + 0.005)
@@ -4356,7 +4709,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(receivedCaptures == [.captured(snapA)],
                   "Stage 4 #3a: long 1F press (>315ms) with repeated stage-1 must retain snapA, NEVER switch to snapB (got \(receivedCaptures))")
-            glideMTCallback(nil, 0, t0 + 0.40, t0, 0.40, ctx)
+            glideMTCallback(nil, 0, t0 + 0.40, t0, 0.40, GLDTFrameInfo(), ctx)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
 
             // 7a-2. Mouse-down arrives BEFORE the first raw MT frame (unkeyed snapA), then MT frame arrives
@@ -4376,7 +4729,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapB) }
             let tFrame = ProcessInfo.processInfo.systemUptime
             var pPre = GLDTouchPoint(identifier: 2, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
-            glideMTCallback(&pPre, 1, tFrame, tFrame, 0, ctxPre)
+            glideMTCallback(&pPre, 1, tFrame, tFrame, 0, GLDTFrameInfo(), ctxPre)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             // Pressure observer arrives after frame, then pressOnset & mouseUp correlate to frame.
             engine.ensureDiscretePressZoomCapture(at: tFrame + 0.002)
@@ -4388,7 +4741,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(receivedCaptures == [.captured(snapA)],
                   "Stage 4 #3a-2: mouse-down before first raw MT frame must bind snapA to correlated frame and NEVER dispatch snapB (got \(receivedCaptures))")
-            glideMTCallback(nil, 0, tFrame + 0.03, tFrame, 0.03, ctxPre)
+            glideMTCallback(nil, 0, tFrame + 0.03, tFrame, 0.03, GLDTFrameInfo(), ctxPre)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
 
             // 7a-3. Even if BOTH mouse-down AND pressure observer arrived before the first MT frame
@@ -4407,7 +4760,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             engine.ensureDiscretePressZoomCapture(at: tPre2 + 0.001) // pressure before MT frame (keeps unkeyed snapA)
             let tFrame2 = ProcessInfo.processInfo.systemUptime
             var pPre2 = GLDTouchPoint(identifier: 3, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
-            glideMTCallback(&pPre2, 1, tFrame2, tFrame2, 0, ctxPre2)
+            glideMTCallback(&pPre2, 1, tFrame2, tFrame2, 0, GLDTFrameInfo(), ctxPre2)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             let fPre2 = TouchTracker.discreteFrame(at: tFrame2)?.frame
             check(fPre2 != nil, "Stage 4 #3a-3 setup: correlated frame must exist after first MT frame")
@@ -4417,7 +4770,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(receivedCaptures == [.captured(snapA)],
                   "Stage 4 #3a-3: mouse-down + pressure before first MT frame must bind snapA on pressOnset and NEVER dispatch snapB (got \(receivedCaptures))")
-            glideMTCallback(nil, 0, tFrame2 + 0.03, tFrame2, 0.03, ctxPre2)
+            glideMTCallback(nil, 0, tFrame2 + 0.03, tFrame2, 0.03, GLDTFrameInfo(), ctxPre2)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.stopOfflineTestSession()
 
@@ -4440,7 +4793,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 GLDTouchPoint(identifier: 12, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
             ]
             let tL1 = ProcessInfo.processInfo.systemUptime
-            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL1, tL1, 0, ctxL) }
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL1, tL1, 0, GLDTFrameInfo(), ctxL) }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.processClick(fingerCount: 3, downUptime: tL1 + 0.005,
                                 sessionBridgeGeneration: genL, sessionStartUptime: tL1,
@@ -4449,18 +4802,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             engine.flushPendingClick(at: tL1 + 0.020, sessionBridgeGeneration: genL, sessionStartUptime: tL1)
             check(receivedCaptures == [.captured(snapA)],
                   "Stage 4 #3b: legacy 3F Click release must carry press-onset snapA")
-            glideMTCallback(nil, 0, tL1 + 0.03, tL1, 0.03, ctxL)
+            glideMTCallback(nil, 0, tL1 + 0.03, tL1, 0.03, GLDTFrameInfo(), ctxL)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
 
             // Closed legacy session WITH stored down capture -> delayed stage 2 inherits snapA!
             receivedCaptures.removeAll()
             let tL2 = ProcessInfo.processInfo.systemUptime + 0.05
-            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL2, tL2, 0, ctxL) }
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL2, tL2, 0, GLDTFrameInfo(), ctxL) }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.processClick(fingerCount: 3, downUptime: tL2 + 0.005,
                                 sessionBridgeGeneration: genL, sessionStartUptime: tL2,
                                 cx: 0.50, cy: 0.50, capturedZoom: .captured(snapA))
-            glideMTCallback(nil, 0, tL2 + 0.02, tL2, 0.02, ctxL)
+            glideMTCallback(nil, 0, tL2 + 0.02, tL2, 0.02, GLDTFrameInfo(), ctxL)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.processForceClick(fingerCount: 3, eventUptime: tL2 + 0.010,
                                      sessionBridgeGeneration: genL, sessionStartUptime: tL2,
@@ -4471,13 +4824,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Closed legacy session WITHOUT stored down capture -> MUST fail closed (.captureFailed), NEVER .resolveAtDispatch!
             receivedCaptures.removeAll()
             let tL3 = ProcessInfo.processInfo.systemUptime + 0.10
-            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL3, tL3, 0, ctxL) }
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL3, tL3, 0, GLDTFrameInfo(), ctxL) }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-            glideMTCallback(nil, 0, tL3 + 0.02, tL3, 0.02, ctxL)
+            glideMTCallback(nil, 0, tL3 + 0.02, tL3, 0.02, GLDTFrameInfo(), ctxL)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             // Session B now active
             let tL4 = ProcessInfo.processInfo.systemUptime + 0.15
-            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL4, tL4, 0, ctxL) }
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL4, tL4, 0, GLDTFrameInfo(), ctxL) }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.processForceClick(fingerCount: 3, eventUptime: tL3 + 0.008,
                                      sessionBridgeGeneration: genL, sessionStartUptime: tL3,
@@ -4550,7 +4903,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         func send(_ timestamp: TimeInterval, _ contacts: [GLDTouchPoint]) {
             let start = sessionStart ?? ProcessInfo.processInfo.systemUptime
             contacts.withUnsafeBufferPointer { buffer in
-                glideMTCallback(buffer.baseAddress, Int32(buffer.count), timestamp, start, 0, context)
+                glideMTCallback(buffer.baseAddress, Int32(buffer.count), timestamp, start, 0, GLDTFrameInfo(), context)
             }
             sessionStart = contacts.isEmpty ? nil : start
         }
