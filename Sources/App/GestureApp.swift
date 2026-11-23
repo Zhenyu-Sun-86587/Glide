@@ -3669,132 +3669,491 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               "Stage 4: YAML round-trip must preserve nativeZoom and keep maximizeWindow distinct")
 
         // 2. ActionExecutor dispatches .nativeZoom strictly to nativeZoom (NEVER maximize / restore / fullscreen!)
-        var nativeZoomDispatches = 0
+        var nativeZoomDispatches: [NativeZoomCapture] = []
         var otherWindowOps: [String] = []
-        ActionExecutor.shared.testNativeZoomHandler = { _ in nativeZoomDispatches += 1 }
+        ActionExecutor.shared.testNativeZoomHandler = { cap in nativeZoomDispatches.append(cap) }
         ActionExecutor.shared.testWindowOpObserver = { op in otherWindowOps.append(op) }
         ActionExecutor.shared.execute(.nativeZoom)
-        check(nativeZoomDispatches == 1 && otherWindowOps.isEmpty,
+        check(nativeZoomDispatches.count == 1 && otherWindowOps.isEmpty,
               "Stage 4: ActionExecutor.execute(.nativeZoom) must dispatch ONLY to nativeZoom (other ops: \(otherWindowOps))")
         ActionExecutor.shared.execute(.maximizeWindow)
         ActionExecutor.shared.execute(.toggleFullscreen)
-        check(nativeZoomDispatches == 1 && otherWindowOps == ["maximize", "toggleFullscreen"],
+        check(nativeZoomDispatches.count == 1 && otherWindowOps == ["maximize", "toggleFullscreen"],
               "Stage 4: maximizeWindow and toggleFullscreen must stay untouched and separate from nativeZoom")
         ActionExecutor.shared.testNativeZoomHandler = nil
         ActionExecutor.shared.testWindowOpObserver = nil
 
-        // 3. NativeZoomPlanner decision matrix & hard negatives (no fallback to fullscreen/maximize, no double-toggle)
-        func inspect(trusted: Bool = true,
-                     hasTarget: Bool = true,
-                     role: String? = kAXWindowRole as String,
-                     isFullscreen: Bool? = false,
-                     isMinimized: Bool? = false,
-                     windowActions: [String] = [],
-                     zoomButton: NativeZoomButtonInspection? = nil,
-                     hasEnabledMenu: Bool = false,
-                     confirmedFocusedForMenu: Bool = true,
-                     canAttemptMenuFocus: Bool = false) -> NativeZoomPlan {
-            NativeZoomPlanner.plan(from: NativeZoomInspection(
-                trusted: trusted,
-                hasTargetWindow: hasTarget,
+        // 3. NativeZoomPlanner strict capability reads & conservative path ordering (#6)
+        func coreSnap(role: NativeZoomStringRead = .value(kAXWindowRole as String),
+                      isFullscreen: NativeZoomBoolRead = .value(false),
+                      isMinimized: NativeZoomBoolRead = .value(false),
+                      isSizeSettable: NativeZoomBoolRead = .value(true),
+                      windowActions: [String] = [],
+                      zoomButton: NativeZoomButtonInspection? = nil) -> NativeZoomCoreInspection {
+            NativeZoomCoreInspection(
                 role: role,
                 isFullscreen: isFullscreen,
                 isMinimized: isMinimized,
+                isSizeSettable: isSizeSettable,
                 windowActions: windowActions,
-                zoomButton: zoomButton,
-                hasEnabledZoomMenuItem: hasEnabledMenu,
-                isTargetConfirmedFocusedForMenu: confirmedFocusedForMenu,
-                canAttemptMenuFocus: canAttemptMenuFocus
-            ))
+                zoomButton: zoomButton
+            )
         }
 
-        check(inspect(trusted: false) == .fail(.permissionDenied), "Stage 4: untrusted AX returns permissionDenied")
-        check(inspect(hasTarget: false) == .fail(.unsupported(.noTargetWindow)), "Stage 4: missing target returns noTargetWindow")
-        check(inspect(role: kAXSheetRole as String) == .fail(.unsupported(.notAWindow)), "Stage 4: non-window role returns notAWindow")
-        check(inspect(isFullscreen: true, hasEnabledMenu: true) == .fail(.unsupported(.fullscreenWindow)),
-              "Stage 4: fullscreen window must be rejected without exiting fullscreen")
-        check(inspect(isMinimized: true, hasEnabledMenu: true) == .fail(.unsupported(.minimizedWindow)),
-              "Stage 4: minimized window must be rejected without unminimizing")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(role: .value(kAXSheetRole as String))) == .fail(.unsupported(.notAWindow)),
+              "Stage 4: non-window role returns notAWindow")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(isFullscreen: .value(true))) == .fail(.unsupported(.fullscreenWindow)),
+              "Stage 4: fullscreen window rejected without exiting fullscreen")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(isMinimized: .value(true))) == .fail(.unsupported(.minimizedWindow)),
+              "Stage 4: minimized window rejected without unminimizing")
+        // #6: Failed capability reads must fail closed (NEVER authorize AXPress!)
+        check(NativeZoomPlanner.planDirect(from: coreSnap(isFullscreen: .failed(AXError.cannotComplete.rawValue)))
+              == .fail(.cannotComplete(nil, axError: AXError.cannotComplete.rawValue)),
+              "Stage 4 #6: failed AXFullScreen read must fail closed")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(isMinimized: .failed(AXError.cannotComplete.rawValue)))
+              == .fail(.cannotComplete(nil, axError: AXError.cannotComplete.rawValue)),
+              "Stage 4 #6: failed AXMinimized read must fail closed")
 
         let disabledZoomBtn = NativeZoomButtonInspection(
-            subrole: kAXZoomButtonSubrole as String, enabled: false, actions: [kAXPressAction as String], isSameAsFullscreenButton: false
+            subrole: kAXZoomButtonSubrole as String, enabled: .value(false),
+            actions: [kAXPressAction as String], fullscreenIdentity: .confirmedDistinct
         )
-        check(inspect(zoomButton: disabledZoomBtn, hasEnabledMenu: true) == .fail(.unsupported(.zoomButtonDisabled)),
-              "Stage 4: disabled AXZoomButton must return zoomButtonDisabled")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: disabledZoomBtn)) == .fail(.unsupported(.zoomButtonDisabled)),
+              "Stage 4: disabled AXZoomButton returns zoomButtonDisabled")
 
-        let advertisedZoomBtn = NativeZoomButtonInspection(
-            subrole: kAXFullScreenButtonSubrole as String, enabled: true,
-            actions: [kAXPressAction as String, "AXZoomWindow"], isSameAsFullscreenButton: true
+        let unreadableEnabledBtn = NativeZoomButtonInspection(
+            subrole: kAXZoomButtonSubrole as String, enabled: .absent,
+            actions: [kAXPressAction as String], fullscreenIdentity: .confirmedDistinct
         )
-        check(inspect(zoomButton: advertisedZoomBtn) == .execute(.zoomButtonAXZoomWindow),
-              "Stage 4: button advertising AXZoomWindow uses explicit AXZoomWindow (never AXPress)")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: unreadableEnabledBtn)) == .needsMenuPath,
+              "Stage 4 #6: unreadable AXZoomButton enabled state must NOT authorize AXPress")
 
-        let fsOnlyBtn = NativeZoomButtonInspection(
-            subrole: kAXFullScreenButtonSubrole as String, enabled: true,
-            actions: [kAXPressAction as String], isSameAsFullscreenButton: true
+        let unverifiedFSBtn = NativeZoomButtonInspection(
+            subrole: kAXZoomButtonSubrole as String, enabled: .value(true),
+            actions: [kAXPressAction as String], fullscreenIdentity: .unverified(AXError.cannotComplete.rawValue)
         )
-        check(inspect(zoomButton: fsOnlyBtn, hasEnabledMenu: false) == .fail(.unsupported(.noSupportedPath)),
-              "Stage 4: AXFullScreenButton without AXZoomWindow must NEVER be pressed via AXPress")
-        check(inspect(zoomButton: fsOnlyBtn, hasEnabledMenu: true, confirmedFocusedForMenu: true) == .execute(.axWindowMenu),
-              "Stage 4: AXFullScreenButton without AXZoomWindow uses verified Window > Zoom menu")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: unverifiedFSBtn)) == .needsMenuPath,
+              "Stage 4 #6: failed AXFullScreenButton comparison must NOT treat zoom button as distinct")
 
         let classicZoomBtn = NativeZoomButtonInspection(
-            subrole: kAXZoomButtonSubrole as String, enabled: true,
-            actions: [kAXPressAction as String], isSameAsFullscreenButton: false
+            subrole: kAXZoomButtonSubrole as String, enabled: .value(true),
+            actions: [kAXPressAction as String], fullscreenIdentity: .confirmedDistinct
         )
-        check(inspect(zoomButton: classicZoomBtn) == .execute(.zoomButtonAXPress),
-              "Stage 4: distinct enabled AXZoomButton with AXZoomButton subrole uses AXPress")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: classicZoomBtn)) == .execute(.zoomButtonAXPress),
+              "Stage 4: confirmed distinct enabled AXZoomButton authorizes AXPress")
 
-        let aliasedZoomBtn = NativeZoomButtonInspection(
-            subrole: kAXZoomButtonSubrole as String, enabled: true,
-            actions: [kAXPressAction as String], isSameAsFullscreenButton: true
+        let fsOnlyBtn = NativeZoomButtonInspection(
+            subrole: kAXFullScreenButtonSubrole as String, enabled: .value(true),
+            actions: [kAXPressAction as String, "AXZoomWindow"], fullscreenIdentity: .sameAsFullscreenButton
         )
-        check(inspect(zoomButton: aliasedZoomBtn, hasEnabledMenu: false) == .fail(.unsupported(.noSupportedPath)),
-              "Stage 4: zoom button identical to AXFullScreenButton must refuse AXPress")
+        // #6: Experimental AXZoomWindow is OFF in default production!
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: fsOnlyBtn), allowExperimentalAXZoomWindow: false) == .needsMenuPath,
+              "Stage 4 #6: unverified AXZoomWindow must NOT run ahead of menu in production default")
+        check(NativeZoomPlanner.planDirect(from: coreSnap(zoomButton: fsOnlyBtn), allowExperimentalAXZoomWindow: true) == .execute(.zoomButtonAXZoomWindow),
+              "Stage 4 #6: experimental AXZoomWindow runs only when explicitly opted in")
 
-        check(inspect(windowActions: ["AXZoomWindow"]) == .execute(.windowAXZoomWindow),
-              "Stage 4: window advertising AXZoomWindow uses window AXZoomWindow")
+        check(NativeZoomPlanner.planMenu(core: coreSnap(zoomButton: fsOnlyBtn), menuSelection: .enabled(index: 1),
+                                         isTargetStrictlyFocused: true, isTargetAppFrontmost: true) == .execute(.axWindowMenu),
+              "Stage 4: verified focused window with enabled Zoom command uses axWindowMenu")
+        check(NativeZoomPlanner.planMenu(core: coreSnap(zoomButton: fsOnlyBtn), menuSelection: .unreadableEnabled,
+                                         isTargetStrictlyFocused: true, isTargetAppFrontmost: true) == .fail(.unsupported(.noSupportedPath)),
+              "Stage 4 #6: unreadable menu enabled bit must NEVER be treated as enabled")
+        // #8: Non-resizable background dialog must NEVER trigger focusThenExecuteMenu!
+        check(NativeZoomPlanner.planMenu(core: coreSnap(isSizeSettable: .value(false), zoomButton: nil),
+                                         menuSelection: .disabledCommand(index: 1),
+                                         isTargetStrictlyFocused: false, isTargetAppFrontmost: false) == .fail(.unsupported(.notResizable)),
+              "Stage 4 #8: non-resizable background dialog must NOT be focused/raised")
+        check(NativeZoomPlanner.planMenu(core: coreSnap(isSizeSettable: .value(true), zoomButton: nil),
+                                         menuSelection: .disabledCommand(index: 1),
+                                         isTargetStrictlyFocused: false, isTargetAppFrontmost: false) == .focusThenExecuteMenu,
+              "Stage 4 #8: resizable background window of inactive app can focus-and-verify")
 
-        // Background cursor-targeted window must verify focus before touching Window > Zoom menu
-        check(inspect(zoomButton: fsOnlyBtn, hasEnabledMenu: false, confirmedFocusedForMenu: false, canAttemptMenuFocus: true) == .focusThenExecuteMenu,
-              "Stage 4: non-focused target with Window > Zoom menu must focus-and-verify first")
-        check(inspect(zoomButton: fsOnlyBtn, hasEnabledMenu: true, confirmedFocusedForMenu: false, canAttemptMenuFocus: false) == .fail(.unsupported(.noSupportedPath)),
-              "Stage 4: unverified non-focused target must never click another window's menu")
-
-        // AX error mapping stays single-shot (never retries or falls back)
-        check(NativeZoomPlanner.mapAXResult(.success, path: .axWindowMenu) == .performed(.axWindowMenu),
-              "Stage 4: AX success maps to performed")
+        check(NativeZoomPlanner.mapAXResult(.success, path: .axWindowMenu) == .performed(.axWindowMenu), "Stage 4: AX success maps to performed")
         check(NativeZoomPlanner.mapAXResult(.cannotComplete, path: .axWindowMenu) == .cannotComplete(.axWindowMenu, axError: AXError.cannotComplete.rawValue),
-              "Stage 4: AX cannotComplete maps directly without retry")
-        check(NativeZoomPlanner.mapAXResult(.invalidUIElement, path: .zoomButtonAXPress) == .targetChanged,
-              "Stage 4: AX invalidUIElement maps to targetChanged")
-        check(NativeZoomPlanner.mapAXResult(.apiDisabled, path: .zoomButtonAXPress) == .permissionDenied,
-              "Stage 4: AX apiDisabled maps to permissionDenied")
-        check(NativeZoomPlanner.mapAXResult(.actionUnsupported, path: .zoomButtonAXZoomWindow) == .unsupported(.noSupportedPath),
-              "Stage 4: AX actionUnsupported maps to unsupported")
+              "Stage 4: AX cannotComplete stays single-shot without retry")
+        check(NativeZoomPlanner.mapAXResult(.invalidUIElement, path: .zoomButtonAXPress) == .targetChanged, "Stage 4: invalidUIElement maps to targetChanged")
+        check(NativeZoomPlanner.mapAXResult(.apiDisabled, path: .zoomButtonAXPress) == .permissionDenied, "Stage 4: apiDisabled maps to permissionDenied")
 
-        // 4. Localized Window > Zoom menu title matcher (strict exact match; excludes Zoom All / Zoom In / Fill)
+        // 4. Localized Window > Zoom menu matcher + document-named-"Zoom" exclusion (#7)
         for winTitle in ["Window", "window", "窗口", "視窗", "ウインドウ", "Fenster", "Fenêtre", "Ventana", "윈도우"] {
             check(NativeZoomMenuMatcher.isWindowMenuTitle(winTitle), "Stage 4: Window menu title '\(winTitle)' must match")
         }
         for nonWinTitle in ["View", "File", "Edit", "显示", "视图", "Window Settings", ""] {
-            check(!NativeZoomMenuMatcher.isWindowMenuTitle(nonWinTitle), "Stage 4: non-Window menu '\(nonWinTitle)' must be rejected")
+            check(!NativeZoomMenuMatcher.isWindowMenuTitle(nonWinTitle), "Stage 4: non-Window menu '\(nonWinTitle)' rejected")
         }
         for zoomTitle in ["Zoom", " zoom ", "缩放", "縮放", "拡大/縮小", "Zoomen", "Réduire/agrandir", "확대/축소"] {
             check(NativeZoomMenuMatcher.isZoomMenuItemTitle(zoomTitle), "Stage 4: Zoom item title '\(zoomTitle)' must match")
         }
         for badItem in ["Zoom All", "Zoom In", "Zoom Out", "Actual Size", "Fill", "Enter Full Screen",
                         "缩放全部", "放大", "缩小", "实际大小", "填充", "进入全屏幕", ""] {
-            check(!NativeZoomMenuMatcher.isZoomMenuItemTitle(badItem), "Stage 4: non-Zoom item '\(badItem)' must be rejected")
+            check(!NativeZoomMenuMatcher.isZoomMenuItemTitle(badItem), "Stage 4: non-Zoom item '\(badItem)' rejected")
         }
 
-        // 5. Live call in untrusted offline test process safely returns .permissionDenied without crashing
+        // #7 Fixture: disabled command "Zoom" in section 0 + separator + enabled document titled "Zoom" in window list -> MUST NOT pick document!
+        let disabledCmdPlusDocZoom: [NativeZoomMenuItemDescriptor] = [
+            .init(index: 0, title: "Minimize", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 1, title: "Zoom", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(false), isPressable: true),
+            .init(index: 2, title: "", identifier: nil, markChar: nil, isSeparator: true, hasSubmenu: false, enabled: .absent, isPressable: false),
+            .init(index: 3, title: "Report.pdf", identifier: nil, markChar: "✓", isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 4, title: "Zoom", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+        ]
+        check(NativeZoomMenuMatcher.selectZoomCommand(from: disabledCmdPlusDocZoom) == .disabledCommand(index: 1),
+              "Stage 4 #7: disabled Zoom command followed by open document named 'Zoom' must return disabledCommand, NEVER click the document")
+
+        let noCmdOnlyDocZoom: [NativeZoomMenuItemDescriptor] = [
+            .init(index: 0, title: "Minimize", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 1, title: "", identifier: nil, markChar: nil, isSeparator: true, hasSubmenu: false, enabled: .absent, isPressable: false),
+            .init(index: 2, title: "Zoom", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+        ]
+        check(NativeZoomMenuMatcher.selectZoomCommand(from: noCmdOnlyDocZoom) == .notFound,
+              "Stage 4 #7: document titled 'Zoom' in trailing window-list section must NOT be mistaken for Window > Zoom")
+
+        let markedZoomItem: [NativeZoomMenuItemDescriptor] = [
+            .init(index: 0, title: "Zoom", identifier: nil, markChar: "✓", isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+        ]
+        check(NativeZoomMenuMatcher.selectZoomCommand(from: markedZoomItem) == .notFound,
+              "Stage 4 #7: checked/marked window-list item named 'Zoom' must be rejected")
+
+        let ambiguousCommands: [NativeZoomMenuItemDescriptor] = [
+            .init(index: 0, title: "Zoom", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 1, title: "Zoom", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 2, title: "", identifier: nil, markChar: nil, isSeparator: true, hasSubmenu: false, enabled: .absent, isPressable: false),
+            .init(index: 3, title: "Doc", identifier: nil, markChar: "✓", isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+        ]
+        check(NativeZoomMenuMatcher.selectZoomCommand(from: ambiguousCommands) == .ambiguous,
+              "Stage 4 #7: ambiguous duplicate Zoom commands must be declined")
+
+        let explicitIDCommand: [NativeZoomMenuItemDescriptor] = [
+            .init(index: 0, title: "Minimize", identifier: nil, markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 1, title: "Custom Zoom Label", identifier: "performZoom:", markChar: nil, isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+            .init(index: 2, title: "", identifier: nil, markChar: nil, isSeparator: true, hasSubmenu: false, enabled: .absent, isPressable: false),
+            .init(index: 3, title: "Zoom", identifier: nil, markChar: "✓", isSeparator: false, hasSubmenu: false, enabled: .value(true), isPressable: true),
+        ]
+        check(NativeZoomMenuMatcher.selectZoomCommand(from: explicitIDCommand) == .enabled(index: 1),
+              "Stage 4 #7: verified performZoom: AX identifier wins over window-list document titled 'Zoom'")
+
+        // 5. Vertically stacked display Quartz coordinate conversion (#5)
+        // Secondary 1440px display above 900px primary: Cocoa y=1200 -> Quartz y = 900 - 1200 = -300!
+        let stackedUpper = WindowTargeting.quartzPoint(fromCocoaPoint: CGPoint(x: 200, y: 1200), primaryScreenHeight: 900)
+        check(stackedUpper.x == 200 && stackedUpper.y == -300,
+              "Stage 4 #5: display stacked above primary must map using primary height, not desktop maxY (got \(stackedUpper))")
+        let stackedLower = WindowTargeting.quartzPoint(fromCocoaPoint: CGPoint(x: 200, y: -400), primaryScreenHeight: 900)
+        check(stackedLower.x == 200 && stackedLower.y == 1300,
+              "Stage 4 #5: display stacked below primary must map using primary height (got \(stackedLower))")
+
+        // 6. Live WindowTargeting.performNativeZoom execution replays via injectable NativeZoomBackend (#1, #2, #4, #8)
+        final class FakeNativeZoomBackend: NativeZoomBackend {
+            var deferredFocusDelay: TimeInterval = 0
+            var trusted = true
+            var liveWindows: [CGWindowID: NativeZoomResolvedWindow] = [:]
+            var focusedWindowID: CGWindowID? = 101
+            var coreByID: [CGWindowID: NativeZoomCoreInspection] = [:]
+            var menuByID: [CGWindowID: NativeZoomMenuScanResult] = [:]
+            var onMenuScan: ((CGWindowID) -> Void)?
+            var menuScanCount = 0
+            var focusCalls: [CGWindowID] = []
+            var windowActionCalls: [(NativeZoomPath, CGWindowID)] = []
+            var menuActionCalls: [CGWindowID] = []
+
+            func isTrusted() -> Bool { trusted }
+            func currentCursorQuartzPoint() -> CGPoint { .zero }
+
+            func resolveTarget(capture: NativeZoomCapture, mode: WindowTargetingMode, cursorPoint: CGPoint?, deadline: TimeInterval) -> NativeZoomTargetResolution {
+                switch capture {
+                case .captureFailed:
+                    return .failed(.unsupported(.noTargetWindow), source: "capture_failed")
+                case .captured(let snap):
+                    guard let id = snap.windowID, id > 0, let w = liveWindows[id] else {
+                        return .failed(.targetChanged, source: "captured_closed")
+                    }
+                    return .resolved(w, source: "captured")
+                case .resolveAtDispatch:
+                    if let fid = focusedWindowID, let w = liveWindows[fid] {
+                        return .resolved(w, source: "focused")
+                    }
+                    return .failed(.unsupported(.noTargetWindow), source: "none")
+                }
+            }
+
+            func verifyTargetStillExists(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> Bool {
+                guard let id = target.windowID else { return false }
+                return liveWindows[id] != nil
+            }
+
+            func inspectWindowCore(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomCoreInspection {
+                guard let id = target.windowID, let c = coreByID[id] else {
+                    return NativeZoomCoreInspection(role: .absent, isFullscreen: .absent, isMinimized: .absent,
+                                                    isSizeSettable: .absent, windowActions: [], zoomButton: nil)
+                }
+                return c
+            }
+
+            func inspectWindowZoomMenu(for target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomMenuScanResult {
+                menuScanCount += 1
+                if let id = target.windowID { onMenuScan?(id) }
+                return target.windowID.flatMap { menuByID[$0] }
+                    ?? NativeZoomMenuScanResult(selection: .notFound, itemHandle: nil, isAppFrontmost: true)
+            }
+
+            func verifyTargetStrictlyFocused(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomFocusVerification {
+                guard let id = target.windowID, id > 0, focusedWindowID == id else { return .notFocused }
+                return .confirmedFocused
+            }
+
+            func focusTargetWindow(_ target: NativeZoomResolvedWindow) {
+                if let id = target.windowID {
+                    focusCalls.append(id)
+                    focusedWindowID = id
+                }
+            }
+
+            func performWindowBoundAction(path: NativeZoomPath, on target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomResult {
+                if let id = target.windowID { windowActionCalls.append((path, id)) }
+                return .performed(path)
+            }
+
+            func performMenuZoomAction(_ itemHandle: AnyObject?, on target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomResult {
+                if let id = target.windowID { menuActionCalls.append(id) }
+                return .performed(.axWindowMenu)
+            }
+
+            func readFrame(of target: NativeZoomResolvedWindow, deadline: TimeInterval) -> CGRect? { nil }
+            func readFullscreenState(of target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomBoolRead { .value(false) }
+        }
+
+        do {
+            let fake = FakeNativeZoomBackend()
+            let winA = NativeZoomResolvedWindow(pid: 500, windowID: 101, logToken: "0065", element: nil, opaqueHandle: nil)
+            let winB = NativeZoomResolvedWindow(pid: 500, windowID: 202, logToken: "00ca", element: nil, opaqueHandle: nil)
+            fake.liveWindows = [101: winA, 202: winB]
+            fake.coreByID[101] = coreSnap(zoomButton: fsOnlyBtn)
+            fake.coreByID[202] = coreSnap(zoomButton: fsOnlyBtn)
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)
+            fake.menuByID[202] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)
+            WindowTargeting.shared.testNativeZoomBackend = fake
+            defer { WindowTargeting.shared.testNativeZoomBackend = nil }
+
+            // #1: Captured A closes before release while sibling B is focused -> MUST return .targetChanged, NEVER zoom B!
+            fake.liveWindows.removeValue(forKey: 101)
+            fake.focusedWindowID = 202
+            let closedRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(closedRes == .targetChanged && fake.menuActionCalls.isEmpty && fake.focusCalls.isEmpty,
+                  "Stage 4 #1: closing captured window A must return targetChanged and NEVER zoom sibling B (got \(closedRes), menuCalls=\(fake.menuActionCalls))")
+
+            // #1b: captureFailed at press onset must NEVER fall back to current focus B!
+            let capFailRes = WindowTargeting.shared.performNativeZoom(capture: .captureFailed)
+            check(capFailRes == .unsupported(.noTargetWindow) && fake.menuActionCalls.isEmpty,
+                  "Stage 4 #1b: captureFailed must return noTargetWindow without touching B")
+
+            // #2: Focus switches from A to sibling B DURING the Window menu scan -> pre-press check MUST abort with .targetChanged!
+            fake.liveWindows[101] = winA
+            fake.focusedWindowID = 101
+            fake.onMenuScan = { _ in fake.focusedWindowID = 202 }
+            let midScanRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(midScanRes == .targetChanged && fake.menuActionCalls.isEmpty,
+                  "Stage 4 #2: focus switch A->B during menu scan must abort with targetChanged and 0 menu presses (got \(midScanRes))")
+            fake.onMenuScan = nil
+
+            // #4: Direct classic AXZoomButton executes with ZERO menu scans!
+            fake.menuScanCount = 0
+            fake.coreByID[101] = coreSnap(zoomButton: classicZoomBtn)
+            let directRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(directRes == .performed(.zoomButtonAXPress) && fake.menuScanCount == 0 && fake.windowActionCalls.count == 1,
+                  "Stage 4 #4: direct AXZoomButton must skip menu walk completely (menuScanCount=\(fake.menuScanCount))")
+
+            // #8: Non-resizable background dialog must NEVER call focusTargetWindow!
+            fake.coreByID[101] = coreSnap(isSizeSettable: .value(false), zoomButton: nil)
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .disabledCommand(index: 1), itemHandle: NSObject(), isAppFrontmost: false)
+            fake.focusedWindowID = 202
+            fake.focusCalls.removeAll()
+            let dialogRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(dialogRes == .unsupported(.notResizable) && fake.focusCalls.isEmpty,
+                  "Stage 4 #8: non-resizable background dialog must return notResizable with 0 focus calls (got \(dialogRes), focus=\(fake.focusCalls))")
+
+            // #8b: Deferred focus cancelled on cancelPendingNativeZoom() delivers .cancelled once & never presses menu!
+            fake.deferredFocusDelay = 0.25
+            fake.coreByID[101] = coreSnap(zoomButton: fsOnlyBtn)
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: false)
+            fake.focusedWindowID = 202
+            var cancelledOutcomes: [NativeZoomResult] = []
+            let deferRes = WindowTargeting.shared.performNativeZoom(
+                capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil))
+            ) { cancelledOutcomes.append($0) }
+            check(deferRes == .deferredFocusVerification, "Stage 4 #8b: background resizable target returns deferredFocusVerification")
+            WindowTargeting.shared.cancelPendingNativeZoom()
+            check(cancelledOutcomes == [.cancelled],
+                  "Stage 4 #8b: cancelPendingNativeZoom must deliver .cancelled exactly once (got \(cancelledOutcomes))")
+            fake.deferredFocusDelay = 0
+        }
+
+        // 7. Press-onset capture carried end-to-end across A-down -> B-focus -> A-release/stage2 in BOTH discrete & legacy routes (#3)
+        do {
+            let engine = GestureEngine.shared
+            var receivedCaptures: [NativeZoomCapture] = []
+            ActionExecutor.shared.testNativeZoomHandler = { cap in receivedCaptures.append(cap) }
+            defer {
+                ActionExecutor.shared.testNativeZoomHandler = nil
+                WindowTargeting.shared.testNativeZoomCaptureOverride = nil
+                engine.stopOfflineTestSession()
+            }
+
+            let snapA = NativeZoomTargetSnapshot(pid: 700, windowID: 1111, expectedRect: nil)
+            let snapB = NativeZoomTargetSnapshot(pid: 700, windowID: 2222, expectedRect: nil)
+
+            // 7a. Discrete 1F corner Click (.nativeZoom) WITH an unrelated .toggleFullscreen rule active:
+            // A-down captures snapA -> focus moves to snapB -> A-release dispatches snapA (NOT snapB!)
+            var cfg = GlideConfig()
+            cfg.gestures = GlideConfig.gestures(from: [
+                GestureRule(fingers: 1, direction: .click, zone: .topLeft, action: .nativeZoom),
+                GestureRule(fingers: 1, direction: .forceClick, zone: .bottomRight, action: .toggleFullscreen),
+            ])
+            cfg.edgeControls.enabled = false
+            cfg.trackPoint.enabled = false
+            Settings.shared.apply(cfg)
+            engine.startOfflineTestSession()
+            let gen = TouchTracker.currentBridgeGeneration()
+            let ctx = UnsafeMutableRawPointer(bitPattern: UInt(gen))
+            var p = GLDTouchPoint(identifier: 1, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
+            let t0 = ProcessInfo.processInfo.systemUptime
+            glideMTCallback(&p, 1, t0, t0, 0, ctx)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            // Earliest press onset records snapA before focus shifts to snapB!
+            engine.recordDiscretePressZoomCapture(.captured(snapA), at: t0 + 0.005)
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapB) }
+            if let f = TouchTracker.discreteFrame(at: t0 + 0.005)?.frame {
+                engine.applyDiscreteInput(.pressure(stage: 1, behavior: .primary), at: t0 + 0.006, frame: f)
+                engine.applyDiscreteInput(.mouseUp(secondary: false), at: t0 + 0.020, frame: f)
+            }
+            check(receivedCaptures == [.captured(snapA)],
+                  "Stage 4 #3a: discrete 1F corner Click must carry press-onset snapA after focus moves to snapB (got \(receivedCaptures))")
+            glideMTCallback(nil, 0, t0 + 0.03, t0, 0.03, ctx)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            engine.stopOfflineTestSession()
+
+            // 7b. Legacy 3F Click + Force Click (.nativeZoom): A-down captures snapA -> focus moves to snapB -> A release AND delayed stage 2 carry snapA!
+            receivedCaptures.removeAll()
+            var cfgLegacy = GlideConfig()
+            cfgLegacy.gestures = GlideConfig.gestures(from: [
+                GestureRule(fingers: 3, direction: .click, action: .nativeZoom),
+                GestureRule(fingers: 3, direction: .forceClick, zone: .any, action: .nativeZoom),
+            ])
+            cfgLegacy.edgeControls.enabled = false
+            cfgLegacy.trackPoint.enabled = false
+            Settings.shared.apply(cfgLegacy)
+            engine.startOfflineTestSession()
+            let genL = TouchTracker.currentBridgeGeneration()
+            let ctxL = UnsafeMutableRawPointer(bitPattern: UInt(genL))
+            let pts3 = [
+                GLDTouchPoint(identifier: 10, state: 4, x: 0.42, y: 0.50, vx: 0, vy: 0, size: 1),
+                GLDTouchPoint(identifier: 11, state: 4, x: 0.50, y: 0.50, vx: 0, vy: 0, size: 1),
+                GLDTouchPoint(identifier: 12, state: 4, x: 0.58, y: 0.50, vx: 0, vy: 0, size: 1),
+            ]
+            let tL1 = ProcessInfo.processInfo.systemUptime
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL1, tL1, 0, ctxL) }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            engine.processClick(fingerCount: 3, downUptime: tL1 + 0.005,
+                                sessionBridgeGeneration: genL, sessionStartUptime: tL1,
+                                cx: 0.50, cy: 0.50, capturedZoom: .captured(snapA))
+            // Focus shifts to B before A releases!
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapB) }
+            engine.flushPendingClick(at: tL1 + 0.020, sessionBridgeGeneration: genL, sessionStartUptime: tL1)
+            check(receivedCaptures == [.captured(snapA)],
+                  "Stage 4 #3b: legacy 3F Click release must carry press-onset snapA (got \(receivedCaptures))")
+            glideMTCallback(nil, 0, tL1 + 0.03, tL1, 0.03, ctxL)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+
+            // Second session: delayed stage 2 after press-onset snapA + focus shift to snapB!
+            receivedCaptures.removeAll()
+            let tL2 = ProcessInfo.processInfo.systemUptime + 0.05
+            pts3.withUnsafeBufferPointer { buf in glideMTCallback(buf.baseAddress, 3, tL2, tL2, 0, ctxL) }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            engine.processClick(fingerCount: 3, downUptime: tL2 + 0.005,
+                                sessionBridgeGeneration: genL, sessionStartUptime: tL2,
+                                cx: 0.50, cy: 0.50, capturedZoom: .captured(snapA))
+            glideMTCallback(nil, 0, tL2 + 0.02, tL2, 0.02, ctxL)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            engine.processForceClick(fingerCount: 3, eventUptime: tL2 + 0.010,
+                                     sessionBridgeGeneration: genL, sessionStartUptime: tL2,
+                                     cx: 0.50, cy: 0.50, capturedZoom: .resolveAtDispatch)
+            check(receivedCaptures == [.captured(snapA)],
+                  "Stage 4 #3c: legacy 3F delayed Force Click must inherit press-onset snapA from originating cycle (got \(receivedCaptures))")
+            engine.stopOfflineTestSession()
+        }
+
+        // 8. Literal manual-acceptance YAML sample validation (#9):
+        // Verifies zone: any, standalone comments (no inline scalar corruption), and cursor-first toggle!
+        let acceptanceSampleYAML = """
+        touchpad:
+          preferences:
+            # 验收时请分别测试 "Focused Window First" 与 "Window Under Cursor First"
+            window_targeting: "Focused Window First"
+            haptic_feedback: true
+            # 排查阈值或 Zoom 路径时临时改为 true
+            debug_logging: false
+          gestures:
+            - type: tap
+              fingers: 1
+              zone: top_left
+              enabled: true
+              action: "Mission Control"
+            - type: hold
+              fingers: 1
+              zone: bottom_left
+              enabled: true
+              action: "Show Desktop"
+            - type: click
+              fingers: 1
+              zone: top_right
+              enabled: true
+              action: "Native Zoom"
+            - type: force_click
+              fingers: 1
+              zone: top_right
+              enabled: true
+              action: "Toggle Fullscreen"
+            - type: force_click
+              fingers: 2
+              zone: any
+              enabled: true
+              action: "Spotlight"
+            - type: pinch
+              fingers: 2
+              enabled: true
+              action: "Minimize Window"
+            - type: spread
+              fingers: 2
+              enabled: true
+              action: "Native Zoom"
+            - type: pinch
+              fingers: 3
+              enabled: true
+              action: "Show Desktop"
+            - type: spread
+              fingers: 3
+              enabled: true
+              action: "Launchpad"
+        """
+        guard let sampleParsed = GlideConfigParser.parse(yaml: acceptanceSampleYAML) else {
+            check(false, "Stage 4 #9: manual acceptance sample YAML failed to parse")
+            return
+        }
+        check(WindowTargetingMode(rawValue: sampleParsed.preferences.windowTargeting) == .focusedThenCursor,
+              "Stage 4 #9: sample window_targeting must parse cleanly to .focusedThenCursor (got '\(sampleParsed.preferences.windowTargeting)')")
+        let cursorVariantYAML = acceptanceSampleYAML.replacingOccurrences(of: "\"Focused Window First\"", with: "\"Window Under Cursor First\"")
+        let cursorParsed = GlideConfigParser.parse(yaml: cursorVariantYAML)
+        check(cursorParsed.flatMap { WindowTargetingMode(rawValue: $0.preferences.windowTargeting) } == .cursorThenFocused,
+              "Stage 4 #9: switching sample window_targeting to cursor-first must parse to .cursorThenFocused")
+        let sampleRules = sampleParsed.toRules().map(Settings.normalizedRule)
+        check(sampleRules.count == 9 && sampleRules.allSatisfy(\.isEnabled) && sampleRules.allSatisfy(\.isActive),
+              "Stage 4 #9: all 9 manual acceptance sample rules (including 2F Force Click zone: any) must be enabled & active")
+
+        // 9. Live call in untrusted offline test process safely returns .permissionDenied without crashing
         if !AXIsProcessTrusted() {
             check(WindowTargeting.shared.performNativeZoom() == .permissionDenied,
                   "Stage 4: live performNativeZoom without AX trust must safely return permissionDenied")
         }
 
-        print("[TEST-DISCRETE] Stage 4 nativeZoom model, YAML, dispatch, planner & menu matcher passed.")
+        print("[TEST-DISCRETE] Stage 4 nativeZoom model, YAML, dispatch, backend replays (#1-#10) & acceptance sample passed.")
     }
 
     @MainActor

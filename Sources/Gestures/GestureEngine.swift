@@ -63,6 +63,7 @@ final class GestureEngine {
         let cx: Float
         let cy: Float
         let modifiers: CapturedModifiers
+        let capturedZoom: NativeZoomCapture
         var timeout: DispatchWorkItem?
     }
 
@@ -123,6 +124,10 @@ final class GestureEngine {
     /// Snapshot of the intended fullscreen target captured at press onset before
     /// a forwarded native click can alter window focus.
     private var capturedFullscreenTarget: AXUIElement?
+    /// Earliest-press-onset Native Zoom captures keyed by physical session / cycle
+    /// so a forwarded native click shifting focus to sibling B never retargets Zoom (#1, #3).
+    private var discretePressZoomCaptures: [(uptime: TimeInterval, sessionStart: TimeInterval?, capture: NativeZoomCapture)] = []
+    private var legacySessionZoomCaptures: [(key: PhysicalSessionKey, capture: NativeZoomCapture)] = []
     /// Physical-session latch set once a 3-finger discrete pinch/spread commits,
     /// released ONLY on matching raw all-up or generation reset — never on filtered edge excursions (H2).
     private var discreteClaimedThreeFingerSession: PhysicalSessionKey?
@@ -188,6 +193,9 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
+        legacySessionZoomCaptures.removeAll(keepingCapacity: true)
+        WindowTargeting.shared.cancelPendingNativeZoom()
         inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
@@ -261,6 +269,9 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
+        legacySessionZoomCaptures.removeAll(keepingCapacity: true)
+        WindowTargeting.shared.cancelPendingNativeZoom()
         inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
@@ -307,6 +318,9 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
+        legacySessionZoomCaptures.removeAll(keepingCapacity: true)
+        WindowTargeting.shared.cancelPendingNativeZoom()
         inputManager?.resetLegacyForceDedup()
         loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
@@ -336,6 +350,9 @@ final class GestureEngine {
         legacySessionHistory.removeAll(keepingCapacity: true)
         completedLegacyClickSessions.removeAll(keepingCapacity: true)
         completedLegacyPresses.removeAll(keepingCapacity: true)
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
+        legacySessionZoomCaptures.removeAll(keepingCapacity: true)
+        WindowTargeting.shared.cancelPendingNativeZoom()
         inputManager?.resetLegacyForceDedup()
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
@@ -921,16 +938,74 @@ final class GestureEngine {
 
     func cancelDiscreteCandidate() {
         capturedFullscreenTarget = nil
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
         let result = discreteRecognizer.cancelCandidate()
         if result.cancelHold { cancelDiscreteHoldTimer() }
         if result.cancelPressTimeout { cancelDiscretePressTimeout() }
     }
 
+    /// Records a lightweight press-onset Native Zoom target capture at the earliest observed
+    /// mouse-down / stage-1 event (ahead of the 17ms pressure correlation queue) (#3).
+    func recordDiscretePressZoomCapture(_ capture: NativeZoomCapture, at uptime: TimeInterval) {
+        let sessionStart = TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
+            ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
+        // Keep the earliest capture for an already-open press cycle within the same session
+        // (upgrading sessionStart if mouse-down arrived ahead of the first MT frame).
+        if let lastIdx = discretePressZoomCaptures.indices.last {
+            let last = discretePressZoomCaptures[lastIdx]
+            let sameCycle = abs(uptime - last.uptime) <= 0.30
+                && (last.sessionStart == nil || sessionStart == nil || last.sessionStart == sessionStart)
+            if sameCycle {
+                if last.sessionStart == nil, let sessionStart {
+                    discretePressZoomCaptures[lastIdx].sessionStart = sessionStart
+                }
+                return
+            }
+        }
+        if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
+        discretePressZoomCaptures.append((uptime: uptime, sessionStart: sessionStart, capture: capture))
+    }
+
+    private func consumeDiscretePressZoomCapture(for frame: ContactFrameSnapshot?) -> NativeZoomCapture {
+        guard hasActiveDiscretePressNativeZoomRule() else { return .resolveAtDispatch }
+        if let start = frame?.sessionStartUptime {
+            if let idx = discretePressZoomCaptures.lastIndex(where: { $0.sessionStart == start }) {
+                let cap = discretePressZoomCaptures[idx].capture
+                discretePressZoomCaptures.removeSubrange(0...idx)
+                return cap
+            }
+            if let idx = discretePressZoomCaptures.lastIndex(where: { $0.sessionStart == nil && $0.uptime >= start - 0.05 }) {
+                let cap = discretePressZoomCaptures[idx].capture
+                discretePressZoomCaptures.removeSubrange(0...idx)
+                return cap
+            }
+        }
+        if let last = discretePressZoomCaptures.popLast() {
+            return last.capture
+        }
+        return .resolveAtDispatch
+    }
+
     private func applyDiscreteResult(_ result: DiscreteRecognitionResult,
                                      frame: ContactFrameSnapshot? = nil,
                                      precommittedRule: GestureRule? = nil) {
-        if result.pressOnset, hasActiveCapturedWindowRule() {
-            capturedFullscreenTarget = WindowTargeting.shared.captureWindowTarget(preferFullscreenSupport: hasActiveFullscreenRule())
+        if result.pressOnset {
+            if hasActiveFullscreenRule() {
+                capturedFullscreenTarget = WindowTargeting.shared.captureFullscreenTarget()
+            }
+            if hasActiveDiscretePressNativeZoomRule() {
+                let start = frame?.sessionStartUptime
+                let alreadyCaptured = start.map { s in
+                    discretePressZoomCaptures.contains(where: { $0.sessionStart == s })
+                } ?? !discretePressZoomCaptures.isEmpty
+                if !alreadyCaptured {
+                    let cap = WindowTargeting.shared.captureNativeZoomTargetAtPress()
+                    if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
+                    discretePressZoomCaptures.append((uptime: frame?.hostUptime ?? ProcessInfo.processInfo.systemUptime,
+                                                      sessionStart: start,
+                                                      capture: cap))
+                }
+            }
         }
         if result.cancelHold {
             cancelDiscreteHoldTimer()
@@ -949,6 +1024,9 @@ final class GestureEngine {
             capturedFullscreenTarget = nil
         } else if result.cancelPressTimeout {
             capturedFullscreenTarget = nil
+            if let start = frame?.sessionStartUptime {
+                discretePressZoomCaptures.removeAll { $0.sessionStart == start }
+            }
         }
     }
 
@@ -962,14 +1040,18 @@ final class GestureEngine {
         }
     }
 
-    private func hasActiveCapturedWindowRule() -> Bool {
+    func hasActiveDiscretePressNativeZoomRule() -> Bool {
         Settings.shared.rules.contains { rule in
-            rule.isActive && !rule.isKeyboardBinding && (
-                rule.action == .toggleFullscreen ||
-                rule.action == .enterFullscreen ||
-                rule.action == .exitFullscreen ||
-                rule.action == .nativeZoom
-            )
+            rule.isActive && !rule.isKeyboardBinding && rule.action == .nativeZoom
+                && ((rule.fingers == 1 && (rule.direction == .click || rule.direction == .forceClick))
+                    || (rule.fingers == 2 && rule.direction == .forceClick))
+        }
+    }
+
+    func hasActiveLegacyPressNativeZoomRule() -> Bool {
+        Settings.shared.rules.contains { rule in
+            rule.isActive && !rule.isKeyboardBinding && rule.action == .nativeZoom
+                && rule.fingers >= 3 && (rule.direction == .click || rule.direction == .forceClick)
         }
     }
 
@@ -1058,12 +1140,15 @@ final class GestureEngine {
             if testActionObserver == nil { Haptic.forRule(rule) }
             executeClickLikeRule(rule, label: "Hold (\(zone.rawValue))", fingerCount: fingers, capturedWindow: nil)
         case .click(let fingers, let zone):
+            let capturedZoom = consumeDiscretePressZoomCapture(for: frame)
             guard let rule = GestureRuleResolver.discreteCornerRule(
                 fingers: fingers, direction: .click, zone: zone, modifiers: captureModifiers()
             ) else { AppLogger.diagnostic("[Discrete] action skipped: no matching rule"); return }
             if testActionObserver == nil { Haptic.forRule(rule) }
-            executeClickLikeRule(rule, label: "Click (\(zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
+            executeClickLikeRule(rule, label: "Click (\(zone.rawValue))", fingerCount: fingers,
+                                 capturedWindow: capturedWindow, capturedZoom: capturedZoom)
         case .forceClick(let fingers, let zone, let cx, let cy):
+            let capturedZoom = consumeDiscretePressZoomCapture(for: frame)
             let modifiers = captureModifiers()
             let rule: GestureRule?
             if fingers == 1 {
@@ -1087,7 +1172,8 @@ final class GestureEngine {
                     Haptic.forRule(matchedRule)
                 }
             }
-            executeClickLikeRule(matchedRule, label: "Force Click (\(matchedRule.zone.rawValue))", fingerCount: fingers, capturedWindow: capturedWindow)
+            executeClickLikeRule(matchedRule, label: "Force Click (\(matchedRule.zone.rawValue))", fingerCount: fingers,
+                                 capturedWindow: capturedWindow, capturedZoom: capturedZoom)
         case .pinch(let fingers):
             guard let rule = precommittedRule ?? GestureRuleResolver.discretePinchRule(
                 fingers: fingers, direction: .pinch, modifiers: captureModifiers(), bundleIDOverride: testBundleIDOverride
@@ -1116,7 +1202,11 @@ final class GestureEngine {
     }
 
     /// Dispatches the action; each recognizer owns its own one-shot state.
-    private func executeClickLikeRule(_ rule: GestureRule, label: String, fingerCount n: Int, capturedWindow: AXUIElement? = nil) {
+    private func executeClickLikeRule(_ rule: GestureRule,
+                                      label: String,
+                                      fingerCount n: Int,
+                                      capturedWindow: AXUIElement? = nil,
+                                      capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         AppLogger.diagnostic("[Engine] \(label) — \(n) finger(s) → \(rule.action.rawValue)")
         clearReciprocalToken()
         if let observer = testActionObserver {
@@ -1133,7 +1223,8 @@ final class GestureEngine {
                                           customShortcut: rule.customShortcut,
                                           advancedKeyboard: rule.advancedKeyboard,
                                           shortcutName: rule.shortcutName, script: rule.script,
-                                          capturedWindow: capturedWindow)
+                                          capturedWindow: capturedWindow,
+                                          capturedZoom: capturedZoom)
         }
         updateObservableState()
     }
@@ -1178,7 +1269,8 @@ final class GestureEngine {
                       sessionBridgeGeneration: UInt64? = nil,
                       sessionStartUptime: TimeInterval? = nil,
                       cx: Float? = nil,
-                      cy: Float? = nil) {
+                      cy: Float? = nil,
+                      capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         if case .switchingApps = phase { return }
         let resolvedKey: PhysicalSessionKey?
         if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
@@ -1187,6 +1279,14 @@ final class GestureEngine {
             resolvedKey = nil
         } else {
             resolvedKey = currentActiveSessionKey
+        }
+        if let key = resolvedKey, capturedZoom != .resolveAtDispatch {
+            if let idx = legacySessionZoomCaptures.lastIndex(where: { $0.key == key }) {
+                legacySessionZoomCaptures[idx].capture = capturedZoom
+            } else {
+                if legacySessionZoomCaptures.count >= 8 { legacySessionZoomCaptures.removeFirst() }
+                legacySessionZoomCaptures.append((key: key, capture: capturedZoom))
+            }
         }
         if let key = resolvedKey {
             guard discreteClaimedThreeFingerSession != key,
@@ -1248,12 +1348,14 @@ final class GestureEngine {
                 cx: capturedCX,
                 cy: capturedCY,
                 modifiers: modifiers,
+                capturedZoom: capturedZoom,
                 timeout: nil
             )
             pendingClicks.append(entry)
             armPendingClickSafetyTimeout(forCycleID: cycleID)
         } else {
-            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey, eventUptime: downUptime)
+            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey,
+                          eventUptime: downUptime, capturedZoom: capturedZoom)
         }
     }
 
@@ -1311,7 +1413,8 @@ final class GestureEngine {
            discreteClaimedThreeFingerSession == key || completedLegacyClickSessions.contains(key) { return }
         if pc.sessionKey == nil, discreteClaimedThreeFingerSession != nil { return }
         recordCompletedLegacyPress(key: pc.sessionKey, downUptime: pc.downUptime, endUptime: upUptime ?? pc.downUptime)
-        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey, eventUptime: pc.downUptime)
+        fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey,
+                      eventUptime: pc.downUptime, capturedZoom: pc.capturedZoom)
     }
 
     func processForceClick(fingerCount n: Int,
@@ -1320,7 +1423,8 @@ final class GestureEngine {
                            sessionStartUptime: TimeInterval? = nil,
                            cx: Float? = nil,
                            cy: Float? = nil,
-                           eventModifiers: CapturedModifiers? = nil) {
+                           eventModifiers: CapturedModifiers? = nil,
+                           capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         if case .switchingApps = phase { return }
         // Resolve the originating session key for this stage-2 event so a delayed
         // stage 2 from Session A uses Session A's own corner/modifiers, supersedes ONLY
@@ -1405,6 +1509,18 @@ final class GestureEngine {
                 fingers: n, cx: resolvedCX, cy: resolvedCY,
                 margin: Settings.shared.tuning.forceClickMargin, modifiers: modifiers) else { return }
 
+        let resolvedZoomCapture: NativeZoomCapture = {
+            if let pendingCap = matchedPending?.capturedZoom, pendingCap != .resolveAtDispatch {
+                return pendingCap
+            }
+            if let key = resolvedKey,
+               let recorded = legacySessionZoomCaptures.last(where: { $0.key == key })?.capture,
+               recorded != .resolveAtDispatch {
+                return recorded
+            }
+            return capturedZoom
+        }()
+
         // Matched — supersede only the pending click belonging to the originating cycle/session.
         if let idx = matchedPendingIndex {
             let superseded = pendingClicks.remove(at: idx)
@@ -1418,14 +1534,16 @@ final class GestureEngine {
         }
 
         if testActionObserver == nil { Haptic.forRule(rule) }   // at the deep press itself
-        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: resolvedKey, eventUptime: eventUptime)
+        fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: resolvedKey,
+                      eventUptime: eventUptime, capturedZoom: resolvedZoomCapture)
     }
 
     private func fireClickRule(_ rule: GestureRule,
                                label: String,
                                fingerCount n: Int,
                                sessionKey: PhysicalSessionKey? = nil,
-                               eventUptime: TimeInterval? = nil) {
+                               eventUptime: TimeInterval? = nil,
+                               capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         recordCompletedLegacySession(sessionKey)
         let belongsToCurrentSession: Bool
         if let sessionKey {
@@ -1446,7 +1564,7 @@ final class GestureEngine {
                 discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger \(label.lowercased()) fired")
             }
         }
-        executeClickLikeRule(rule, label: label, fingerCount: n)
+        executeClickLikeRule(rule, label: label, fingerCount: n, capturedZoom: capturedZoom)
     }
 
     func handleExternalInteraction() {

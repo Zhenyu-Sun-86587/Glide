@@ -334,6 +334,9 @@ final class GestureInputManager {
                     let sessionStart = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
                     let clickCX = ctx?.cx
                     let clickCY = ctx?.cy
+                    let capturedZoom: NativeZoomCapture = GestureEngine.shared.hasActiveLegacyPressNativeZoomRule()
+                        ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
+                        : .resolveAtDispatch
                     DispatchQueue.main.async {
                         let engine = GestureEngine.shared
                         if engine.allowsLegacyPress(for: sample) {
@@ -343,7 +346,8 @@ final class GestureInputManager {
                                 sessionBridgeGeneration: sessionGen,
                                 sessionStartUptime: sessionStart,
                                 cx: clickCX,
-                                cy: clickCY
+                                cy: clickCY,
+                                capturedZoom: capturedZoom
                             )
                         }
                     }
@@ -381,9 +385,18 @@ final class GestureInputManager {
             AppLogger.diagnostic("[Input] HID \(label) t=\(uptimeText) mousePressure=\(event.getDoubleValueField(.mouseEventPressure)) associatedPressure=\(associatedPressure)")
             guard observesDiscretePointer, let uptime else { return }
             switch type {
+            case .leftMouseDown:
+                if engine?.hasActiveDiscretePressNativeZoomRule() == true {
+                    let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
+                    engine?.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+                }
             case .leftMouseUp:
                 engine?.observeDiscreteInput(.mouseUp(secondary: false), uptime: uptime)
             case .rightMouseDown:
+                if associatedPressure, engine?.hasActiveDiscretePressNativeZoomRule() == true {
+                    let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
+                    engine?.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+                }
                 engine?.observeDiscreteInput(.secondaryDown(associatedPressure: associatedPressure), uptime: uptime)
             case .rightMouseUp:
                 engine?.observeDiscreteInput(.mouseUp(secondary: true), uptime: uptime)
@@ -581,10 +594,15 @@ final class GestureInputManager {
             AppLogger.diagnostic("[Input] \(source) stage=\(event.stage) pressure=\(event.pressure) t=\(uptime) rawNS=\(event.timestamp) lagMs=\(String(format: "%.1f", (now - uptime) * 1000)) behavior=\(event.pressureBehavior.rawValue)")
         }
         if observesDiscretePressure {
+            if event.stage >= 1, engine.hasActiveDiscretePressNativeZoomRule() {
+                let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.cgEvent?.location)
+                engine.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+            }
             engine.observeDiscreteInput(.pressure(stage: event.stage, behavior: behavior), uptime: uptime, diagnose: transition)
         }
         guard event.stage >= 2 else { return }
-        dispatchLegacyStage2(uptime: uptime, receipt: now, modifiers: CapturedModifiers(event.modifierFlags))
+        dispatchLegacyStage2(uptime: uptime, receipt: now, modifiers: CapturedModifiers(event.modifierFlags),
+                             cursorQuartzPoint: event.cgEvent?.location)
     }
 
     /// Routes a stage-2+ pressure event to legacy 3+ finger Force Click dispatch.
@@ -593,7 +611,8 @@ final class GestureInputManager {
     /// session B arriving within 400ms (#2).
     func dispatchLegacyStage2(uptime: TimeInterval,
                               receipt: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                              modifiers: CapturedModifiers = CapturedModifiers([])) {
+                              modifiers: CapturedModifiers = CapturedModifiers([]),
+                              cursorQuartzPoint: CGPoint? = nil) {
         guard let engine, engine.isRunning else { return }
         let sample = TouchTracker.discreteFrame(at: uptime)?.frame
         guard engine.allowsLegacyPress(for: sample) else { return }
@@ -631,6 +650,9 @@ final class GestureInputManager {
         }()
         let forceCX = ctx?.cx ?? sampleCentroid?.0
         let forceCY = ctx?.cy ?? sampleCentroid?.1
+        let capturedZoom: NativeZoomCapture = (engine.hasActiveLegacyPressNativeZoomRule() && !(ctx?.isClosed ?? false))
+            ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: cursorQuartzPoint)
+            : .resolveAtDispatch
         DispatchQueue.main.async {
             if engine.allowsLegacyPress(for: sample) {
                 engine.processForceClick(
@@ -640,7 +662,8 @@ final class GestureInputManager {
                     sessionStartUptime: sessionStart,
                     cx: forceCX,
                     cy: forceCY,
-                    eventModifiers: modifiers
+                    eventModifiers: modifiers,
+                    capturedZoom: capturedZoom
                 )
             }
         }

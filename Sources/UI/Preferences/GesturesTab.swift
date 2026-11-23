@@ -766,8 +766,8 @@ struct RuleEditor: View {
         }
 
         if rule.action == .nativeZoom {
-            Text(L("Invokes macOS native Window Zoom (equivalent to Window › Zoom, not fullscreen or manual maximize). Unsupported, minimized, or fullscreen windows safely do nothing.",
-                   "调用 macOS 原生窗口缩放（对应“窗口 › 缩放”，不会进入全屏，也不会手动改写窗口尺寸）。不支持缩放、已最小化或已全屏的窗口将安全保持原状。"))
+            Text(L("Attempts macOS native Window Zoom (via Window › Zoom or an explicit Zoom button; never enters fullscreen or manually writes window frames). Behavior varies by app; unsupported, minimized, or fullscreen windows safely do nothing.",
+                   "尝试触发 macOS 原生窗口缩放（通过“窗口 › 缩放”菜单或专用缩放按钮，绝不切入全屏或手动改写窗口尺寸）。具体行为因应用而异，不支持、已最小化或已全屏的窗口将安全保持原状。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

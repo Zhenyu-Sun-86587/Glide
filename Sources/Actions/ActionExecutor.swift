@@ -12,7 +12,7 @@ final class ActionExecutor {
     private init() {}
 
     /// Offline self-test hook (`--test-discrete-gestures` only; nil in production).
-    var testNativeZoomHandler: ((AXUIElement?) -> Void)?
+    var testNativeZoomHandler: ((NativeZoomCapture) -> Void)?
     var testWindowOpObserver: ((String) -> Void)?
 
     // MARK: - Action dispatch
@@ -21,7 +21,8 @@ final class ActionExecutor {
                  menuTargetBundleID: String? = nil, customShortcut: KeyboardShortcut? = nil,
                  advancedKeyboard: [KeyboardInputStep] = [],
                  shortcutName: String? = nil, script: String? = nil,
-                 capturedWindow: AXUIElement? = nil) {
+                 capturedWindow: AXUIElement? = nil,
+                 capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         AppLogger.debug("[Action] \(action.rawValue)")
         switch action {
 
@@ -49,9 +50,9 @@ final class ActionExecutor {
             if let obs = testWindowOpObserver { obs("restore") } else { WindowTargeting.shared.restore() }
         case .nativeZoom:
             if let handler = testNativeZoomHandler {
-                handler(capturedWindow)
+                handler(capturedZoom)
             } else {
-                _ = WindowTargeting.shared.performNativeZoom(capturedTarget: capturedWindow)
+                _ = WindowTargeting.shared.performNativeZoom(capture: capturedZoom)
             }
         case .closeWindow:           WindowTargeting.shared.closeWindow()
         case .enterFullscreen:
