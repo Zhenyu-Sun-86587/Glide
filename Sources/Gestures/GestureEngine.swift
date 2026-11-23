@@ -60,13 +60,36 @@ final class GestureEngine {
         let fingers: Int
         let sessionKey: PhysicalSessionKey?
         let downUptime: TimeInterval
+        let cx: Float
+        let cy: Float
+        let modifiers: CapturedModifiers
         var timeout: DispatchWorkItem?
+    }
+
+    private struct LegacySessionSnapshot {
+        let key: PhysicalSessionKey
+        var cx: Float
+        var cy: Float
+        var simultaneous: Bool
+    }
+
+    private struct CompletedLegacyPress {
+        let key: PhysicalSessionKey?
+        let downUptime: TimeInterval
+        let endUptime: TimeInterval
     }
 
     /// Deferred normal clicks keyed by originating session & press-cycle identity so
     /// an async release from session A can never overwrite, flush, or claim session B.
     private var pendingClicks: [PendingLegacyClick] = []
     private var nextLegacyClickCycleID: UInt64 = 0
+    /// Bounded recent 3+ finger session snapshots (centroid & simultaneity) so a delayed
+    /// Force Click from session A ALWAYS resolves session A's corner, never session B's (#2).
+    private var legacySessionHistory: [LegacySessionSnapshot] = []
+    /// Physical sessions and press intervals whose legacy Click/Force Click has already
+    /// dispatched, guaranteeing one-shot mutual exclusion regardless of release vs stage-2 order (#2).
+    private var completedLegacyClickSessions: [PhysicalSessionKey] = []
+    private var completedLegacyPresses: [CompletedLegacyPress] = []
     /// Upper bound before a deferred click is force-flushed as a normal click.
     private let pendingClickSafetyTimeout: TimeInterval = 0.7
 
@@ -162,6 +185,9 @@ final class GestureEngine {
         removeEscapeMonitors()
         lastFiredSwipe = nil
         clearAllPendingClicks()
+        legacySessionHistory.removeAll(keepingCapacity: true)
+        completedLegacyClickSessions.removeAll(keepingCapacity: true)
+        completedLegacyPresses.removeAll(keepingCapacity: true)
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -231,6 +257,9 @@ final class GestureEngine {
         reciprocalToken = nil
         lastFiredSwipe = nil
         clearAllPendingClicks()
+        legacySessionHistory.removeAll(keepingCapacity: true)
+        completedLegacyClickSessions.removeAll(keepingCapacity: true)
+        completedLegacyPresses.removeAll(keepingCapacity: true)
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -273,6 +302,9 @@ final class GestureEngine {
         isSystemZoomSession = false
         holdDisqualifiedSession = nil
         holdDisqualifiedFallback = false
+        legacySessionHistory.removeAll(keepingCapacity: true)
+        completedLegacyClickSessions.removeAll(keepingCapacity: true)
+        completedLegacyPresses.removeAll(keepingCapacity: true)
         loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         testActionObserver = nil
@@ -298,6 +330,9 @@ final class GestureEngine {
         removeEscapeMonitors()
         lastStepTime = 0
         clearAllPendingClicks()
+        legacySessionHistory.removeAll(keepingCapacity: true)
+        completedLegacyClickSessions.removeAll(keepingCapacity: true)
+        completedLegacyPresses.removeAll(keepingCapacity: true)
         cancelHoldTimer()
         cancelDiscreteHoldTimer()
         cancelDiscretePressTimeout()
@@ -523,6 +558,19 @@ final class GestureEngine {
 
         currentCentroidX = frame.cx
         currentCentroidY = frame.cy
+        if let frameKey {
+            let simultaneous = TouchTracker.areClickTouchesSimultaneous()
+            if let idx = legacySessionHistory.lastIndex(where: { $0.key == frameKey }) {
+                legacySessionHistory[idx].cx = frame.cx
+                legacySessionHistory[idx].cy = frame.cy
+                legacySessionHistory[idx].simultaneous = simultaneous
+            } else {
+                if legacySessionHistory.count >= 16 { legacySessionHistory.removeFirst() }
+                legacySessionHistory.append(LegacySessionSnapshot(
+                    key: frameKey, cx: frame.cx, cy: frame.cy, simultaneous: simultaneous
+                ))
+            }
+        }
 
         if claimedByDiscrete {
             cancelHoldTimer()
@@ -1095,10 +1143,27 @@ final class GestureEngine {
         pendingClicks.removeAll()
     }
 
+    private func recordCompletedLegacySession(_ key: PhysicalSessionKey?) {
+        guard let key else { return }
+        if !completedLegacyClickSessions.contains(key) {
+            if completedLegacyClickSessions.count >= 16 { completedLegacyClickSessions.removeFirst() }
+            completedLegacyClickSessions.append(key)
+        }
+    }
+
+    private func recordCompletedLegacyPress(key: PhysicalSessionKey?, downUptime: TimeInterval, endUptime: TimeInterval) {
+        if completedLegacyPresses.count >= 16 { completedLegacyPresses.removeFirst() }
+        completedLegacyPresses.append(CompletedLegacyPress(
+            key: key, downUptime: downUptime, endUptime: max(downUptime, endUptime)
+        ))
+    }
+
     func processClick(fingerCount n: Int,
                       downUptime: TimeInterval? = nil,
                       sessionBridgeGeneration: UInt64? = nil,
-                      sessionStartUptime: TimeInterval? = nil) {
+                      sessionStartUptime: TimeInterval? = nil,
+                      cx: Float? = nil,
+                      cy: Float? = nil) {
         if case .switchingApps = phase { return }
         let resolvedKey: PhysicalSessionKey?
         if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
@@ -1110,15 +1175,28 @@ final class GestureEngine {
         }
         if let key = resolvedKey {
             guard discreteClaimedThreeFingerSession != key,
-                  legacyClaimedThreeFingerSession != key else { return }
+                  legacyClaimedThreeFingerSession != key,
+                  !completedLegacyClickSessions.contains(key) else { return }
         } else {
             guard discreteClaimedThreeFingerSession == nil,
                   legacyClaimedThreeFingerSession == nil else { return }
         }
-        guard TouchTracker.areClickTouchesSimultaneous() else { return }
+        let belongsToCurrent: Bool = {
+            if let key = resolvedKey { return key == currentActiveSessionKey }
+            if let downUptime, let active = currentActiveSessionKey { return downUptime >= active.sessionStartUptime }
+            return true
+        }()
+        let sessionRecord = resolvedKey.flatMap { key in legacySessionHistory.last(where: { $0.key == key }) }
+        let simultaneous = belongsToCurrent
+            ? TouchTracker.areClickTouchesSimultaneous()
+            : (sessionRecord?.simultaneous ?? true)
+        guard simultaneous else { return }
 
         let modifiers = captureModifiers()
         guard let rule = GestureRuleResolver.bestRule(fingers: n, direction: .click, modifiers: modifiers) else { return }
+
+        let capturedCX = cx ?? sessionRecord?.cx ?? currentCentroidX
+        let capturedCY = cy ?? sessionRecord?.cy ?? currentCentroidY
 
         // A Force Touch trackpad emits this normal click (stage 1) *before* the deep
         // press (stage 2). If a force-click rule is also configured for this finger
@@ -1127,7 +1205,7 @@ final class GestureEngine {
         // can never overwrite, flush, or claim a newer session B (Defect #2).
         let hasForceRule = GestureRuleResolver.bestRule(fingers: n, direction: .forceClick, modifiers: modifiers) != nil
         if testActionObserver == nil { Haptic.forRule(rule) }
-        if n >= 3 && (resolvedKey == nil || resolvedKey == currentActiveSessionKey) {
+        if n >= 3 && belongsToCurrent {
             touchSessionHadDiscreteAction = true
         }
         if hasForceRule {
@@ -1152,6 +1230,9 @@ final class GestureEngine {
                 fingers: n,
                 sessionKey: resolvedKey,
                 downUptime: pressTime,
+                cx: capturedCX,
+                cy: capturedCY,
+                modifiers: modifiers,
                 timeout: nil
             )
             pendingClicks.append(entry)
@@ -1209,21 +1290,27 @@ final class GestureEngine {
         guard let idx = matchedIndex else { return }
         let pc = pendingClicks.remove(at: idx)
         pc.timeout?.cancel()
-        // Never allow a discrete claim from the SAME session to also fire Click,
+        // Never allow a discrete claim or completed Force Click from the SAME session to also fire Click,
         // and never let a late flush from session A claim or cancel a newer session B.
-        if let key = pc.sessionKey, discreteClaimedThreeFingerSession == key { return }
+        if let key = pc.sessionKey,
+           discreteClaimedThreeFingerSession == key || completedLegacyClickSessions.contains(key) { return }
         if pc.sessionKey == nil, discreteClaimedThreeFingerSession != nil { return }
+        recordCompletedLegacyPress(key: pc.sessionKey, downUptime: pc.downUptime, endUptime: upUptime ?? pc.downUptime)
         fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey, eventUptime: pc.downUptime)
     }
 
     func processForceClick(fingerCount n: Int,
                            eventUptime: TimeInterval? = nil,
                            sessionBridgeGeneration: UInt64? = nil,
-                           sessionStartUptime: TimeInterval? = nil) {
+                           sessionStartUptime: TimeInterval? = nil,
+                           cx: Float? = nil,
+                           cy: Float? = nil,
+                           eventModifiers: CapturedModifiers? = nil) {
         if case .switchingApps = phase { return }
         // Resolve the originating session key for this stage-2 event so a delayed
-        // stage 2 from Session A supersedes ONLY Session A's pending click and NEVER
-        // claims or cancels a newer Session B (#2).
+        // stage 2 from Session A uses Session A's own corner/modifiers, supersedes ONLY
+        // Session A's pending click, respects one-shot completion if A's release already
+        // flushed, and NEVER claims or reads Session B's centroid (#2).
         let explicitKey: PhysicalSessionKey? = {
             if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
                 return PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
@@ -1255,28 +1342,61 @@ final class GestureEngine {
             resolvedKey = currentActiveSessionKey
         }
 
+        // Enforce one-shot mutual exclusion across the entire originating physical session/cycle:
+        // if Session A already flushed Click (or fired Force Click / discrete pinch), NEVER fire a second action (#2).
         if let key = resolvedKey {
             guard discreteClaimedThreeFingerSession != key,
-                  legacyClaimedThreeFingerSession != key else { return }
+                  legacyClaimedThreeFingerSession != key,
+                  !completedLegacyClickSessions.contains(key) else { return }
         } else if eventUptime == nil || currentActiveSessionKey == nil || eventUptime! >= currentActiveSessionKey!.sessionStartUptime {
             guard discreteClaimedThreeFingerSession == nil,
                   legacyClaimedThreeFingerSession == nil else { return }
         }
-        guard TouchTracker.areClickTouchesSimultaneous() else { return }
+        if let eventUptime,
+           completedLegacyPresses.contains(where: {
+               ($0.key == nil || resolvedKey == nil || $0.key == resolvedKey) &&
+               eventUptime >= $0.downUptime && eventUptime <= $0.endUptime
+           }) {
+            return
+        }
 
-        // Resolve against the corner the fingers rest in (centroid is fresh — the
-        // fingers are still down at the deep press). No match (e.g. a center press
-        // when only corner rules exist) → leave any pending normal click alone so
-        // the mouse-up flushes it as an ordinary click.
-        let modifiers = captureModifiers()
+        let belongsToCurrentSession: Bool
+        if let key = resolvedKey {
+            belongsToCurrentSession = (key == currentActiveSessionKey)
+        } else if let eventUptime, let active = currentActiveSessionKey {
+            belongsToCurrentSession = (eventUptime >= active.sessionStartUptime)
+        } else {
+            belongsToCurrentSession = true
+        }
+
+        let matchedPending = matchedPendingIndex.map { pendingClicks[$0] }
+        let sessionRecord = resolvedKey.flatMap { key in legacySessionHistory.last(where: { $0.key == key }) }
+
+        let simultaneous = matchedPending != nil
+            || (belongsToCurrentSession ? TouchTracker.areClickTouchesSimultaneous() : (sessionRecord?.simultaneous ?? true))
+        guard simultaneous else { return }
+
+        // Resolve centroid strictly from the originating press/session — NEVER borrow a newer session's centroid (#2).
+        guard let resolvedCX = cx ?? matchedPending?.cx ?? sessionRecord?.cx ?? (belongsToCurrentSession ? currentCentroidX : nil),
+              let resolvedCY = cy ?? matchedPending?.cy ?? sessionRecord?.cy ?? (belongsToCurrentSession ? currentCentroidY : nil) else {
+            return
+        }
+
+        // Resolve against the corner the originating press rested in. No match (e.g. a center
+        // press when only corner rules exist) → leave any pending normal click alone so the
+        // mouse-up flushes it as an ordinary click.
+        let modifiers = testModifiersOverride ?? eventModifiers ?? matchedPending?.modifiers ?? captureModifiers()
         guard let rule = GestureRuleResolver.forceClickRule(
-                fingers: n, cx: currentCentroidX, cy: currentCentroidY,
+                fingers: n, cx: resolvedCX, cy: resolvedCY,
                 margin: Settings.shared.tuning.forceClickMargin, modifiers: modifiers) else { return }
 
         // Matched — supersede only the pending click belonging to the originating cycle/session.
         if let idx = matchedPendingIndex {
-            pendingClicks[idx].timeout?.cancel()
-            pendingClicks.remove(at: idx)
+            let superseded = pendingClicks.remove(at: idx)
+            superseded.timeout?.cancel()
+            recordCompletedLegacyPress(key: superseded.sessionKey ?? resolvedKey,
+                                       downUptime: superseded.downUptime,
+                                       endUptime: eventUptime ?? superseded.downUptime)
         } else if let key = resolvedKey {
             for item in pendingClicks where item.sessionKey == key { item.timeout?.cancel() }
             pendingClicks.removeAll { $0.sessionKey == key }
@@ -1291,6 +1411,7 @@ final class GestureEngine {
                                fingerCount n: Int,
                                sessionKey: PhysicalSessionKey? = nil,
                                eventUptime: TimeInterval? = nil) {
+        recordCompletedLegacySession(sessionKey)
         let belongsToCurrentSession: Bool
         if let sessionKey {
             belongsToCurrentSession = (sessionKey == currentActiveSessionKey)
@@ -1305,6 +1426,7 @@ final class GestureEngine {
                 touchSessionHadDiscreteAction = true
                 if let key = sessionKey ?? currentActiveSessionKey {
                     legacyClaimedThreeFingerSession = key
+                    recordCompletedLegacySession(key)
                 }
                 discreteRecognizer.cancelThreeFingerPinch(reason: "legacy 3-finger \(label.lowercased()) fired")
             }

@@ -345,10 +345,19 @@ enum TouchTracker {
 
     fileprivate static var _bridgeGeneration: UInt64 = 1
     fileprivate static var _discreteGesturesEnabled: Bool = false
-    // Compact recent physical-session intervals tracked across BOTH discrete and
+    // Compact recent physical-session snapshots tracked across BOTH discrete and
     // legacy-only modes so async mouseDown / mouseUp / stage-2 events always carry
-    // their exact originating session identity (#2).
-    fileprivate static var physicalSessions: [(gen: UInt64, start: TimeInterval, end: TimeInterval?)] = []
+    // their exact originating session identity and centroid (#2).
+    fileprivate struct PhysicalSessionRecord {
+        let gen: UInt64
+        let start: TimeInterval
+        var end: TimeInterval?
+        var cx: Float
+        var cy: Float
+        var hasCentroid: Bool
+        var hasFilteredCentroid: Bool
+    }
+    fileprivate static var physicalSessions: [PhysicalSessionRecord] = []
     // A delayed pressure event must use the midpoint from its own sample.
     // Keep a bounded history for the current physical session only.
     fileprivate static var discreteFrames: [DiscreteFrameDelivery] = []
@@ -360,7 +369,10 @@ enum TouchTracker {
     static func recordPhysicalSession(generation: UInt64,
                                       start: TimeInterval,
                                       sampleUptime: TimeInterval,
-                                      activeCount: Int32) {
+                                      activeCount: Int32,
+                                      cx: Float? = nil,
+                                      cy: Float? = nil,
+                                      isFilteredCentroid: Bool = false) {
         guard generation != 0, start > 0 else { return }
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -368,9 +380,23 @@ enum TouchTracker {
         if activeCount > 0 {
             if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
                 physicalSessions[idx].end = nil
+                if let cx, let cy, (isFilteredCentroid || !physicalSessions[idx].hasFilteredCentroid) {
+                    physicalSessions[idx].cx = cx
+                    physicalSessions[idx].cy = cy
+                    physicalSessions[idx].hasCentroid = true
+                    if isFilteredCentroid { physicalSessions[idx].hasFilteredCentroid = true }
+                }
             } else {
                 if physicalSessions.count >= 8 { physicalSessions.removeFirst() }
-                physicalSessions.append((gen: generation, start: start, end: nil))
+                physicalSessions.append(PhysicalSessionRecord(
+                    gen: generation,
+                    start: start,
+                    end: nil,
+                    cx: cx ?? 0.5,
+                    cy: cy ?? 0.5,
+                    hasCentroid: (cx != nil && cy != nil),
+                    hasFilteredCentroid: (cx != nil && cy != nil && isFilteredCentroid)
+                ))
             }
         } else if let idx = physicalSessions.lastIndex(where: { $0.gen == generation && $0.start == start }) {
             physicalSessions[idx].end = sampleUptime
@@ -378,11 +404,17 @@ enum TouchTracker {
     }
 
     static func physicalSessionKey(at uptime: TimeInterval) -> (bridgeGeneration: UInt64, sessionStartUptime: TimeInterval)? {
+        guard let ctx = physicalSessionContext(at: uptime) else { return nil }
+        return (ctx.bridgeGeneration, ctx.sessionStartUptime)
+    }
+
+    static func physicalSessionContext(at uptime: TimeInterval)
+        -> (bridgeGeneration: UInt64, sessionStartUptime: TimeInterval, cx: Float?, cy: Float?)? {
         guard uptime.isFinite else { return nil }
         stateLock.lock()
         defer { stateLock.unlock() }
         if let match = physicalSessions.last(where: { uptime >= $0.start && uptime <= ($0.end ?? .infinity) }) {
-            return (match.gen, match.start)
+            return (match.gen, match.start, match.hasCentroid ? match.cx : nil, match.hasCentroid ? match.cy : nil)
         }
         return nil
     }
@@ -612,12 +644,6 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     let received = ProcessInfo.processInfo.systemUptime
     let sampleUptime = landingInterval.isFinite && landingInterval >= 0
         ? min(received, sessionStartUptime + landingInterval) : received
-    TouchTracker.recordPhysicalSession(
-        generation: generation,
-        start: sessionStartUptime,
-        sampleUptime: sampleUptime,
-        activeCount: count
-    )
     feedTrackPoint(points, count, timestamp, sessionStartUptime, sampleUptime, generation)
     feedEdgeControls(points, count, timestamp, sessionStartUptime, generation)
     feedSurfaceFeel(points, count, timestamp)
@@ -626,6 +652,9 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     )
 
     var activeTouches: [GLDTouchPoint] = []
+    var rawSumX: Float = 0
+    var rawSumY: Float = 0
+    var rawCentroidCount: Int = 0
     if let points = points, count > 0 {
         let n = Int(count)
         activeTouches.reserveCapacity(n)
@@ -637,12 +666,38 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
         for i in 0..<n {
             let t = points[i]
             guard t.state >= 3 && t.state <= 4 else { continue }
+            rawSumX += t.x
+            rawSumY += t.y
+            rawCentroidCount += 1
             if edge {
                 if t.x < m.left || t.x > 1.0 - m.right || t.y < m.bottom || t.y > 1.0 - m.top { continue }
             }
             activeTouches.append(t)
         }
     }
+
+    var sessionCX: Float? = nil
+    var sessionCY: Float? = nil
+    var isFilteredCentroid = false
+    if activeTouches.count >= 3 {
+        var sx: Float = 0, sy: Float = 0
+        for t in activeTouches { sx += t.x; sy += t.y }
+        sessionCX = sx / Float(activeTouches.count)
+        sessionCY = sy / Float(activeTouches.count)
+        isFilteredCentroid = true
+    } else if rawCentroidCount > 0 {
+        sessionCX = rawSumX / Float(rawCentroidCount)
+        sessionCY = rawSumY / Float(rawCentroidCount)
+    }
+    TouchTracker.recordPhysicalSession(
+        generation: generation,
+        start: sessionStartUptime,
+        sampleUptime: sampleUptime,
+        activeCount: count,
+        cx: sessionCX,
+        cy: sessionCY,
+        isFilteredCentroid: isFilteredCentroid
+    )
 
     // Since the C-bridge abstracts devices and only opens the default one,
     // we use a dummy pointer to track its finger count.

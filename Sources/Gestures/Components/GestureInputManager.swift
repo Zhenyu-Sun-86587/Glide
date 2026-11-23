@@ -319,16 +319,21 @@ final class GestureInputManager {
                     // down/up feedback — adding one reads as a triple "crunch".
                     let sample = eventUptime.flatMap { TouchTracker.discreteFrame(at: $0)?.frame }
                     let downTime = eventUptime ?? receipt
-                    let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
-                        ?? TouchTracker.physicalSessionKey(at: downTime)
+                    let ctx = TouchTracker.physicalSessionContext(at: downTime)
+                    let sessionGen = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
+                    let sessionStart = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
+                    let clickCX = ctx?.cx
+                    let clickCY = ctx?.cy
                     DispatchQueue.main.async {
                         let engine = GestureEngine.shared
                         if engine.allowsLegacyPress(for: sample) {
                             engine.processClick(
                                 fingerCount: count,
                                 downUptime: downTime,
-                                sessionBridgeGeneration: session?.0,
-                                sessionStartUptime: session?.1
+                                sessionBridgeGeneration: sessionGen,
+                                sessionStartUptime: sessionStart,
+                                cx: clickCX,
+                                cy: clickCY
                             )
                         }
                     }
@@ -577,15 +582,28 @@ final class GestureInputManager {
         guard now - lastForceClickTime > forceCooldown else { return }
         lastForceClickTime = now
         let forceUptime = uptime
-        let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
-            ?? TouchTracker.physicalSessionKey(at: forceUptime)
+        let ctx = TouchTracker.physicalSessionContext(at: forceUptime)
+        let sessionGen = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
+        let sessionStart = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
+        let sampleCentroid: (Float, Float)? = {
+            guard let contacts = sample?.contacts, !contacts.isEmpty else { return nil }
+            let sx = contacts.reduce(Float(0)) { $0 + $1.x }
+            let sy = contacts.reduce(Float(0)) { $0 + $1.y }
+            return (sx / Float(contacts.count), sy / Float(contacts.count))
+        }()
+        let forceCX = ctx?.cx ?? sampleCentroid?.0
+        let forceCY = ctx?.cy ?? sampleCentroid?.1
+        let forceModifiers = CapturedModifiers(event.modifierFlags)
         DispatchQueue.main.async {
             if engine.allowsLegacyPress(for: sample) {
                 engine.processForceClick(
                     fingerCount: count,
                     eventUptime: forceUptime,
-                    sessionBridgeGeneration: session?.0,
-                    sessionStartUptime: session?.1
+                    sessionBridgeGeneration: sessionGen,
+                    sessionStartUptime: sessionStart,
+                    cx: forceCX,
+                    cy: forceCY,
+                    eventModifiers: forceModifiers
                 )
             }
         }

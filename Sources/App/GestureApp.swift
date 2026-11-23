@@ -3221,21 +3221,160 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             inject(347.200, [])
             drainMain()
 
-            // Sign-off #2d: Force-only legacy rule (no pending Click) — unkeyed delayed A stage 2 (eventUptime < B.start) must NOT claim B!
+            // Sign-off #2d: Force-only legacy rule (no pending Click) — delayed A stage 2 with A's key/context fires A without claiming B!
             setupEngine(rules: [force3, spread3], edgeMarginEnabled: false)
             inject(348.000, [pt(108, 0.42, 0.50), pt(109, 0.50, 0.50), pt(110, 0.58, 0.50)])
             drainMain()
             let earlyStage2Uptime = ProcessInfo.processInfo.systemUptime
+            let earlyCtxA = TouchTracker.physicalSessionContext(at: earlyStage2Uptime)
             inject(348.030, [])
             drainMain()
             Thread.sleep(forTimeInterval: 0.015)
             inject(348.100, [pt(111, 0.42, 0.50), pt(112, 0.50, 0.50), pt(113, 0.58, 0.50)])
             drainMain()
-            engine.processForceClick(fingerCount: 3, eventUptime: earlyStage2Uptime)
+            engine.processForceClick(fingerCount: 3, eventUptime: earlyStage2Uptime,
+                                     sessionBridgeGeneration: earlyCtxA?.bridgeGeneration,
+                                     sessionStartUptime: earlyCtxA?.sessionStartUptime,
+                                     cx: earlyCtxA?.cx, cy: earlyCtxA?.cy)
             check(actions.count == 1 && actions[0].rule.direction == .forceClick, "Sign-off #2d: delayed stage 2 fires A")
             check(!engine.testHasLegacyThreeFingerClaim,
                   "Sign-off #2d: delayed stage 2 older than Session B start must NEVER claim Session B")
             inject(348.200, [])
+            drainMain()
+
+            // Sign-off #2e (Different corner bindings — Bottom-Left A vs Top-Right B, A's delayed stage 2 BEFORE A's release):
+            // Legacy-only mode: A in Bottom-Left, B in Top-Right -> A's delayed stage 2 MUST fire Bottom-Left (NOT Top-Right!),
+            // A's late release fires NOTHING, and B's stage 2 still fires Top-Right!
+            let force3BL = GestureRule(fingers: 3, direction: .forceClick, zone: .bottomLeft, action: .lockScreen)
+            let force3TR = GestureRule(fingers: 3, direction: .forceClick, zone: .topRight, action: .missionControl)
+            setupEngine(rules: [click3, force3BL, force3TR], edgeMarginEnabled: false)
+            inject(348.400, [pt(114, 0.05, 0.05), pt(115, 0.07, 0.06), pt(116, 0.09, 0.07)]) // Bottom-Left centroid ~(0.07, 0.06)
+            drainMain()
+            let tA_bl = ProcessInfo.processInfo.systemUptime
+            let ctxA_bl = TouchTracker.physicalSessionContext(at: tA_bl)
+            check(ctxA_bl?.cx != nil && (ctxA_bl?.cx ?? 0.5) < 0.15 && (ctxA_bl?.cy ?? 0.5) < 0.15,
+                  "Sign-off #2e: TouchTracker must capture Session A Bottom-Left centroid")
+            engine.processClick(fingerCount: 3, downUptime: tA_bl,
+                                sessionBridgeGeneration: ctxA_bl?.bridgeGeneration,
+                                sessionStartUptime: ctxA_bl?.sessionStartUptime,
+                                cx: ctxA_bl?.cx, cy: ctxA_bl?.cy)
+            inject(348.440, [])
+            drainMain()
+            Thread.sleep(forTimeInterval: 0.015)
+            inject(348.500, [pt(117, 0.91, 0.91), pt(118, 0.93, 0.93), pt(119, 0.95, 0.95)]) // Top-Right centroid ~(0.93, 0.93)
+            drainMain()
+            let tB_tr = ProcessInfo.processInfo.systemUptime
+            let ctxB_tr = TouchTracker.physicalSessionContext(at: tB_tr)
+            engine.processClick(fingerCount: 3, downUptime: tB_tr,
+                                sessionBridgeGeneration: ctxB_tr?.bridgeGeneration,
+                                sessionStartUptime: ctxB_tr?.sessionStartUptime,
+                                cx: ctxB_tr?.cx, cy: ctxB_tr?.cy)
+            // Delayed stage 2 from A (even WITHOUT passing cx/cy explicitly — must still resolve A's BL centroid, NEVER B's TR!)
+            engine.processForceClick(fingerCount: 3, eventUptime: tA_bl + 0.004,
+                                     sessionBridgeGeneration: ctxA_bl?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_bl?.sessionStartUptime)
+            check(actions.count == 1 && actions[0].rule.zone == .bottomLeft && actions[0].rule.action == .lockScreen,
+                  "Sign-off #2e: A's delayed stage 2 must execute Bottom-Left binding, NEVER B's Top-Right (got \(actions.map { "\($0.rule.zone.rawValue):\($0.rule.action.rawValue)" }))")
+            check(!engine.testHasLegacyThreeFingerClaim, "Sign-off #2e: A's delayed stage 2 must leave B unclaimed")
+            // A's late release must NOT also fire Click
+            engine.flushPendingClick(at: tA_bl + 0.008,
+                                     sessionBridgeGeneration: ctxA_bl?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_bl?.sessionStartUptime)
+            check(actions.count == 1, "Sign-off #2e: A's late release after Force Click must emit 0 additional actions")
+            // B's stage 2 fires Top-Right!
+            engine.processForceClick(fingerCount: 3, eventUptime: tB_tr + 0.004,
+                                     sessionBridgeGeneration: ctxB_tr?.bridgeGeneration,
+                                     sessionStartUptime: ctxB_tr?.sessionStartUptime,
+                                     cx: ctxB_tr?.cx, cy: ctxB_tr?.cy)
+            check(actions.count == 2 && actions[1].rule.zone == .topRight && actions[1].rule.action == .missionControl,
+                  "Sign-off #2e: B's stage 2 must still execute Top-Right binding")
+            inject(348.600, [])
+            drainMain()
+
+            // Sign-off #2f (Reverse order — A's release processed FIRST, then A's delayed stage 2 arrives):
+            // Must dispatch ONLY ONE action for A (Click), NEVER Click + Force Click, while B still fires Top-Right Force Click!
+            setupEngine(rules: [click3, force3BL, force3TR], edgeMarginEnabled: false)
+            inject(348.700, [pt(120, 0.05, 0.05), pt(121, 0.07, 0.06), pt(122, 0.09, 0.07)]) // Bottom-Left A
+            drainMain()
+            let tA_rev = ProcessInfo.processInfo.systemUptime
+            let ctxA_rev = TouchTracker.physicalSessionContext(at: tA_rev)
+            engine.processClick(fingerCount: 3, downUptime: tA_rev,
+                                sessionBridgeGeneration: ctxA_rev?.bridgeGeneration,
+                                sessionStartUptime: ctxA_rev?.sessionStartUptime,
+                                cx: ctxA_rev?.cx, cy: ctxA_rev?.cy)
+            inject(348.740, [])
+            drainMain()
+            Thread.sleep(forTimeInterval: 0.015)
+            inject(348.800, [pt(123, 0.91, 0.91), pt(124, 0.93, 0.93), pt(125, 0.95, 0.95)]) // Top-Right B
+            drainMain()
+            let tB_rev = ProcessInfo.processInfo.systemUptime
+            let ctxB_rev = TouchTracker.physicalSessionContext(at: tB_rev)
+            engine.processClick(fingerCount: 3, downUptime: tB_rev,
+                                sessionBridgeGeneration: ctxB_rev?.bridgeGeneration,
+                                sessionStartUptime: ctxB_rev?.sessionStartUptime,
+                                cx: ctxB_rev?.cx, cy: ctxB_rev?.cy)
+            // A's release flushes FIRST
+            engine.flushPendingClick(at: tA_rev + 0.008,
+                                     sessionBridgeGeneration: ctxA_rev?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_rev?.sessionStartUptime)
+            check(actions.count == 1 && actions[0].rule.direction == .click,
+                  "Sign-off #2f: A's release first must fire A's Click")
+            // Now A's delayed stage 2 arrives AFTER A's release -> MUST be rejected (zero second action)!
+            engine.processForceClick(fingerCount: 3, eventUptime: tA_rev + 0.004,
+                                     sessionBridgeGeneration: ctxA_rev?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_rev?.sessionStartUptime,
+                                     cx: ctxA_rev?.cx, cy: ctxA_rev?.cy)
+            check(actions.count == 1,
+                  "Sign-off #2f: A's delayed stage 2 after A's release must NEVER dispatch a second action (got \(actions.map { "\($0.rule.direction.rawValue):\($0.rule.zone.rawValue)" }))")
+            check(!engine.testHasLegacyThreeFingerClaim, "Sign-off #2f: A's completed cycle must leave B unclaimed")
+            // Session B's stage 2 still fires Top-Right cleanly!
+            engine.processForceClick(fingerCount: 3, eventUptime: tB_rev + 0.004,
+                                     sessionBridgeGeneration: ctxB_rev?.bridgeGeneration,
+                                     sessionStartUptime: ctxB_rev?.sessionStartUptime,
+                                     cx: ctxB_rev?.cx, cy: ctxB_rev?.cy)
+            check(actions.count == 2 && actions[1].rule.zone == .topRight && actions[1].rule.action == .missionControl,
+                  "Sign-off #2f: B's stage 2 must still fire Top-Right cleanly")
+            inject(348.900, [])
+            drainMain()
+
+            // Sign-off #2g (Center A with NO Force Click match vs Bottom-Left B):
+            // A in Center (no corner Force Click rule), B in Bottom-Left (has force3BL): A's delayed stage 2 must NOT match B's corner!
+            setupEngine(rules: [click3, force3BL], edgeMarginEnabled: false)
+            inject(349.000, [pt(126, 0.42, 0.50), pt(127, 0.50, 0.50), pt(128, 0.58, 0.50)]) // Center A
+            drainMain()
+            let tA_ctr = ProcessInfo.processInfo.systemUptime
+            let ctxA_ctr = TouchTracker.physicalSessionContext(at: tA_ctr)
+            engine.processClick(fingerCount: 3, downUptime: tA_ctr,
+                                sessionBridgeGeneration: ctxA_ctr?.bridgeGeneration,
+                                sessionStartUptime: ctxA_ctr?.sessionStartUptime,
+                                cx: ctxA_ctr?.cx, cy: ctxA_ctr?.cy)
+            inject(349.040, [])
+            drainMain()
+            Thread.sleep(forTimeInterval: 0.015)
+            inject(349.100, [pt(129, 0.05, 0.05), pt(130, 0.07, 0.06), pt(131, 0.09, 0.07)]) // Bottom-Left B
+            drainMain()
+            let tB_bl = ProcessInfo.processInfo.systemUptime
+            let ctxB_bl = TouchTracker.physicalSessionContext(at: tB_bl)
+            engine.processClick(fingerCount: 3, downUptime: tB_bl,
+                                sessionBridgeGeneration: ctxB_bl?.bridgeGeneration,
+                                sessionStartUptime: ctxB_bl?.sessionStartUptime,
+                                cx: ctxB_bl?.cx, cy: ctxB_bl?.cy)
+            // Center A's delayed stage 2 must match NO Force Click rule (must NOT borrow B's Bottom-Left centroid!)
+            engine.processForceClick(fingerCount: 3, eventUptime: tA_ctr + 0.004,
+                                     sessionBridgeGeneration: ctxA_ctr?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_ctr?.sessionStartUptime)
+            check(actions.isEmpty, "Sign-off #2g: Center A delayed stage 2 must NOT fire B's Bottom-Left Force Click")
+            engine.flushPendingClick(at: tA_ctr + 0.008,
+                                     sessionBridgeGeneration: ctxA_ctr?.bridgeGeneration,
+                                     sessionStartUptime: ctxA_ctr?.sessionStartUptime)
+            check(actions.count == 1 && actions[0].rule.direction == .click,
+                  "Sign-off #2g: Center A late release must still flush A's normal Click")
+            engine.processForceClick(fingerCount: 3, eventUptime: tB_bl + 0.004,
+                                     sessionBridgeGeneration: ctxB_bl?.bridgeGeneration,
+                                     sessionStartUptime: ctxB_bl?.sessionStartUptime)
+            check(actions.count == 2 && actions[1].rule.zone == .bottomLeft,
+                  "Sign-off #2g: Bottom-Left B stage 2 must still fire Bottom-Left Force Click")
+            inject(349.200, [])
             drainMain()
 
             // Defect #6 (H3 Queue Overflow > 512 packets): preserve disqualifying 3->4->3 boundary AND reject truncated 2F excursion AND never strand continuous swipe!
