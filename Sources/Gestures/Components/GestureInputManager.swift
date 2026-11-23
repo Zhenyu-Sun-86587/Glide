@@ -594,7 +594,8 @@ final class GestureInputManager {
             AppLogger.diagnostic("[Input] \(source) stage=\(event.stage) pressure=\(event.pressure) t=\(uptime) rawNS=\(event.timestamp) lagMs=\(String(format: "%.1f", (now - uptime) * 1000)) behavior=\(event.pressureBehavior.rawValue)")
         }
         if observesDiscretePressure {
-            if event.stage >= 1, engine.hasActiveDiscretePressNativeZoomRule() {
+            if event.stage >= 1, engine.hasActiveDiscretePressNativeZoomRule(),
+               !engine.hasOpenDiscretePressZoomCapture(at: uptime) {
                 let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.cgEvent?.location)
                 engine.recordDiscretePressZoomCapture(zoomCap, at: uptime)
             }
@@ -650,9 +651,15 @@ final class GestureInputManager {
         }()
         let forceCX = ctx?.cx ?? sampleCentroid?.0
         let forceCY = ctx?.cy ?? sampleCentroid?.1
-        let capturedZoom: NativeZoomCapture = (engine.hasActiveLegacyPressNativeZoomRule() && !(ctx?.isClosed ?? false))
-            ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: cursorQuartzPoint)
-            : .resolveAtDispatch
+        let capturedZoom: NativeZoomCapture = {
+            guard engine.hasActiveLegacyPressNativeZoomRule() else { return .resolveAtDispatch }
+            if ctx?.isClosed == true {
+                // Closed session without a stored press-onset capture must fail closed rather
+                // than resolving against a newer focused window at dispatch (#3).
+                return .captureFailed
+            }
+            return WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: cursorQuartzPoint)
+        }()
         DispatchQueue.main.async {
             if engine.allowsLegacyPress(for: sample) {
                 engine.processForceClick(

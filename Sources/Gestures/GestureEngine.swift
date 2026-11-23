@@ -934,6 +934,18 @@ final class GestureEngine {
             TrackPointController.shared.yieldToPhysicalPress(sessionStart: frame.sessionStartUptime)
         }
         applyDiscreteResult(result, frame: frame)
+        // When a press cycle releases without firing (or cancels), retire its open Zoom capture
+        // so a subsequent press without lifting fingers captures freshly (#3).
+        if result.trigger == nil {
+            switch input {
+            case .mouseUp, .cancel:
+                clearDiscretePressZoomCapture(for: frame.sessionStartUptime)
+            case .pressure(let stage, _) where stage == 0:
+                clearDiscretePressZoomCapture(for: frame.sessionStartUptime)
+            default:
+                break
+            }
+        }
     }
 
     func cancelDiscreteCandidate() {
@@ -944,46 +956,66 @@ final class GestureEngine {
         if result.cancelPressTimeout { cancelDiscretePressTimeout() }
     }
 
-    /// Records a lightweight press-onset Native Zoom target capture at the earliest observed
-    /// mouse-down / stage-1 event (ahead of the 17ms pressure correlation queue) (#3).
+    /// True if an open press cycle at `uptime` already recorded its earliest onset capture (#3).
+    func hasOpenDiscretePressZoomCapture(at uptime: TimeInterval) -> Bool {
+        let sessionStart = TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
+            ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
+        if let sessionStart {
+            if discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart }) {
+                return true
+            }
+            return discretePressZoomCaptures.contains(where: { $0.sessionStart == nil })
+        }
+        return !discretePressZoomCaptures.isEmpty
+    }
+
+    /// Records the FIRST lightweight press-onset Native Zoom target capture for an open
+    /// press cycle (ahead of the 17ms pressure correlation queue) and refuses to overwrite
+    /// it on repeated stage-1/stage-2 samples regardless of press hold duration (#3).
     func recordDiscretePressZoomCapture(_ capture: NativeZoomCapture, at uptime: TimeInterval) {
         let sessionStart = TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
             ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
-        // Keep the earliest capture for an already-open press cycle within the same session
-        // (upgrading sessionStart if mouse-down arrived ahead of the first MT frame).
-        if let lastIdx = discretePressZoomCaptures.indices.last {
-            let last = discretePressZoomCaptures[lastIdx]
-            let sameCycle = abs(uptime - last.uptime) <= 0.30
-                && (last.sessionStart == nil || sessionStart == nil || last.sessionStart == sessionStart)
-            if sameCycle {
-                if last.sessionStart == nil, let sessionStart {
-                    discretePressZoomCaptures[lastIdx].sessionStart = sessionStart
-                }
+        if let sessionStart {
+            // Already captured for this open press cycle in this session — keep the FIRST capture!
+            if discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart }) {
                 return
             }
+            // Upgrade an earlier unkeyed mouse-down capture (which arrived ahead of MT frame)
+            // instead of replacing it with a post-click capture.
+            if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == nil }) {
+                discretePressZoomCaptures[idx].sessionStart = sessionStart
+                return
+            }
+        } else if !discretePressZoomCaptures.isEmpty {
+            return
         }
         if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
         discretePressZoomCaptures.append((uptime: uptime, sessionStart: sessionStart, capture: capture))
     }
 
+    private func clearDiscretePressZoomCapture(for sessionStart: TimeInterval) {
+        discretePressZoomCaptures.removeAll { $0.sessionStart == sessionStart || $0.sessionStart == nil }
+    }
+
     private func consumeDiscretePressZoomCapture(for frame: ContactFrameSnapshot?) -> NativeZoomCapture {
         guard hasActiveDiscretePressNativeZoomRule() else { return .resolveAtDispatch }
         if let start = frame?.sessionStartUptime {
-            if let idx = discretePressZoomCaptures.lastIndex(where: { $0.sessionStart == start }) {
+            // Always take the EARLIEST (first) capture for this press cycle (#3).
+            if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == start }) {
                 let cap = discretePressZoomCaptures[idx].capture
-                discretePressZoomCaptures.removeSubrange(0...idx)
+                discretePressZoomCaptures.removeAll { $0.sessionStart == start || $0.sessionStart == nil }
                 return cap
             }
-            if let idx = discretePressZoomCaptures.lastIndex(where: { $0.sessionStart == nil && $0.uptime >= start - 0.05 }) {
+            if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == nil }) {
                 let cap = discretePressZoomCaptures[idx].capture
-                discretePressZoomCaptures.removeSubrange(0...idx)
+                discretePressZoomCaptures.remove(at: idx)
                 return cap
             }
+        } else if !discretePressZoomCaptures.isEmpty {
+            return discretePressZoomCaptures.removeFirst().capture
         }
-        if let last = discretePressZoomCaptures.popLast() {
-            return last.capture
-        }
-        return .resolveAtDispatch
+        // Fail closed if press-onset capture was required for this press cycle but missing (#3).
+        return .captureFailed
     }
 
     private func applyDiscreteResult(_ result: DiscreteRecognitionResult,
@@ -1517,6 +1549,11 @@ final class GestureEngine {
                let recorded = legacySessionZoomCaptures.last(where: { $0.key == key })?.capture,
                recorded != .resolveAtDispatch {
                 return recorded
+            }
+            if rule.action == .nativeZoom, !belongsToCurrentSession, capturedZoom == .resolveAtDispatch {
+                // Delayed stage 2 for an already-closed session with no stored press-onset capture
+                // must fail closed rather than resolving against the newer focused window (#3).
+                return .captureFailed
             }
             return capturedZoom
         }()
