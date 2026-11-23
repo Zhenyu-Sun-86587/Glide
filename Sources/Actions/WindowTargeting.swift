@@ -67,6 +67,7 @@ final class WindowTargeting {
     /// Offline self-test seams (`--test-discrete-gestures` only; nil in production).
     var testNativeZoomBackend: NativeZoomBackend?
     var testNativeZoomCaptureOverride: (() -> NativeZoomCapture)?
+    var testNativeZoomLogObserver: ((String) -> Void)?
     var testAllowExperimentalAXZoomWindow: Bool = false
 
     // MARK: - App under cursor
@@ -550,27 +551,61 @@ final class WindowTargeting {
         handler?(result)
     }
 
+    /// Single atomic ordering point between cancellation/superseding and committing to dispatch (#8).
+    /// Either cancellation wins (delivering `.cancelled` once with 0 action presses) or dispatch
+    /// wins (claiming completion ownership before executing the action, so `.cancelled` is never
+    /// delivered alongside a press). Also enforces the single submission deadline (#4).
+    private enum NativeZoomDispatchGate {
+        case proceed(((NativeZoomResult) -> Void)?)
+        case cancelled
+        case timedOut
+    }
+
+    private func claimNativeZoomDispatch(reqID: UInt64, deadline: TimeInterval) -> NativeZoomDispatchGate {
+        nativeZoomLock.lock()
+        defer { nativeZoomLock.unlock() }
+        guard nativeZoomRequestCounter == reqID else {
+            return .cancelled
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            return .timedOut
+        }
+        let handler: ((NativeZoomResult) -> Void)?
+        if let active = activeNativeZoomCompletion, active.reqID == reqID {
+            handler = active.handler
+            activeNativeZoomCompletion = nil
+        } else {
+            handler = nil
+        }
+        if pendingNativeZoomWorkItem != nil {
+            pendingNativeZoomWorkItem = nil
+        }
+        return .proceed(handler)
+    }
+
     /// Invokes macOS native Window Zoom on the resolved or press-captured target window.
     ///
     /// Hard invariants:
     /// - Supplied press-onset captures are strictly binding: if the captured window closed or
     ///   changed, returns `.targetChanged` and NEVER retargets another window (#1).
-    /// - Single overall submission deadline carried through every AX IPC; expiry always fails
-    ///   explicitly with `.cannotComplete` and never reports `.performed` without acting (#4).
+    /// - Single overall 350 ms submission deadline carried through every wait, focus, AX IPC,
+    ///   and final dispatch; expiry always fails explicitly with `.cannotComplete` and never
+    ///   reports `.performed` without acting (#4).
     /// - Re-verifies exact focused window (positive matching ID, no `AXMainWindow` fallback)
-    ///   as the VERY LAST AX read immediately before pressing `Window > Zoom` (#2).
+    ///   as the VERY LAST blocking AX read immediately before pressing `Window > Zoom`,
+    ///   preserving AX read errors separately from verified identity mismatches (#2, #10).
     /// - Validates and retains the exact `AXZoomButton` handle across inspection and press,
     ///   rejecting replacement buttons and failing closed on unreadable AX capabilities (#6).
-    /// - Cancellation stays live through deferred focus & menu rescan, delivering `.cancelled`
-    ///   at most once and preventing any post-cancel focus or press (#8).
+    /// - Cancellation and the decision to dispatch share a single atomic ordering point after
+    ///   the final blocking read, delivering `.cancelled` at most once with 0 post-cancel presses (#8).
     @discardableResult
     func performNativeZoom(capture: NativeZoomCapture = .resolveAtDispatch,
                            completion: ((NativeZoomResult) -> Void)? = nil) -> NativeZoomResult {
         let submissionNow = ProcessInfo.processInfo.systemUptime
         let backend = testNativeZoomBackend ?? LiveNativeZoomAXBackend(targeting: self)
-        // Single submission deadline covering all AX IPC (plus deferred focus wait when applicable) (#4).
-        let baseDeadline = submissionNow + 0.35
-        let deferredDeadline = submissionNow + backend.deferredFocusDelay + 0.35
+        // Single 350 ms overall submission deadline covering all AX IPC, deferred wait, focus,
+        // rescan, and final dispatch (#4).
+        let deadline = submissionNow + 0.35
 
         nativeZoomLock.lock()
         nativeZoomRequestCounter &+= 1
@@ -622,8 +657,7 @@ final class WindowTargeting {
                 mode: mode,
                 cursorPoint: cursorPoint,
                 backend: backend,
-                deadline: baseDeadline,
-                deferredDeadline: deferredDeadline,
+                deadline: deadline,
                 allowExperimental: allowExperimental,
                 debugEnabled: debugEnabled
             )
@@ -636,8 +670,7 @@ final class WindowTargeting {
                     mode: mode,
                     cursorPoint: cursorPoint,
                     backend: backend,
-                    deadline: baseDeadline,
-                    deferredDeadline: deferredDeadline,
+                    deadline: deadline,
                     allowExperimental: allowExperimental,
                     debugEnabled: debugEnabled
                 )
@@ -658,7 +691,6 @@ final class WindowTargeting {
                                      cursorPoint: CGPoint?,
                                      backend: NativeZoomBackend,
                                      deadline: TimeInterval,
-                                     deferredDeadline: TimeInterval,
                                      allowExperimental: Bool,
                                      debugEnabled: Bool) -> NativeZoomResult {
         guard isCurrentNativeZoomRequest(reqID) else {
@@ -695,23 +727,32 @@ final class WindowTargeting {
             return result
 
         case .execute(let path):
-            guard isCurrentNativeZoomRequest(reqID) else {
+            switch claimNativeZoomDispatch(reqID: reqID, deadline: deadline) {
+            case .cancelled:
                 deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
                 return .cancelled
+            case .timedOut:
+                let err = AXError.cannotComplete.rawValue
+                let r: NativeZoomResult = .cannotComplete(path, axError: err)
+                logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
+                              inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+                deliverNativeZoomCompletion(reqID: reqID, result: r)
+                return r
+            case .proceed(let claimedHandler):
+                let outcome = backend.performWindowBoundAction(
+                    path: path,
+                    validatedButtonHandle: coreCtx.zoomButtonHandle,
+                    on: target,
+                    deadline: deadline
+                )
+                logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
+                              inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
+                if debugEnabled, case .performed = outcome.result {
+                    schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
+                }
+                claimedHandler?(outcome.result)
+                return outcome.result
             }
-            let outcome = backend.performWindowBoundAction(
-                path: path,
-                validatedButtonHandle: coreCtx.zoomButtonHandle,
-                on: target,
-                deadline: deadline
-            )
-            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
-                          inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
-            if debugEnabled, case .performed = outcome.result {
-                schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
-            }
-            deliverNativeZoomCompletion(reqID: reqID, result: outcome.result)
-            return outcome.result
 
         case .needsMenuPath:
             break
@@ -719,21 +760,60 @@ final class WindowTargeting {
 
         // Step 2: Menu path — distinguish an already-focused target losing focus mid-scan
         // (abort with .targetChanged, never steal focus back!) from an intentional background
-        // cursor target, and ALWAYS verify exact focus as the VERY LAST AX read before pressing (#2, #7).
-        let wasAlreadyFocused = (backend.verifyTargetStrictlyFocused(target, deadline: deadline) == .confirmedFocused)
+        // cursor target, and ALWAYS run strict focus verification as the VERY LAST blocking read
+        // immediately before the atomic dispatch gate (#2, #7, #8, #10).
+        let preScanFocus = backend.verifyTargetStrictlyFocused(target, deadline: deadline)
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        if case .failed(let axErr) = preScanFocus {
+            let r = NativeZoomPlanner.mapFocusReadError(axErr, path: .axWindowMenu)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: axErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        }
+        let wasAlreadyFocused = (preScanFocus == .confirmedFocused)
+
         let menuScan = backend.inspectWindowZoomMenu(for: target, deadline: deadline)
         guard isCurrentNativeZoomRequest(reqID) else {
             deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
             return .cancelled
         }
-        let stillFocusedAfterScan = (backend.verifyTargetStrictlyFocused(target, deadline: deadline) == .confirmedFocused)
-        if wasAlreadyFocused && !stillFocusedAfterScan {
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            let err = AXError.cannotComplete.rawValue
+            let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        }
+
+        // Final blocking read before planning & atomic dispatch commit (#2, #8, #10).
+        let postScanFocus = backend.verifyTargetStrictlyFocused(target, deadline: deadline)
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        switch postScanFocus {
+        case .failed(let axErr):
+            let r = NativeZoomPlanner.mapFocusReadError(axErr, path: .axWindowMenu)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: axErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        case .notFocused where wasAlreadyFocused:
             let r: NativeZoomResult = .targetChanged
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
                           inspection: core, result: r, rawAXError: nil, beforeFrame: beforeFrame)
             deliverNativeZoomCompletion(reqID: reqID, result: r)
             return r
+        case .confirmedFocused, .notFocused:
+            break
         }
+
+        let stillFocusedAfterScan = (postScanFocus == .confirmedFocused)
         let menuPlan = NativeZoomPlanner.planMenu(
             core: core,
             menuSelection: menuScan.selection,
@@ -749,48 +829,59 @@ final class WindowTargeting {
             return result
 
         case .execute(let path):
-            guard isCurrentNativeZoomRequest(reqID) else {
+            // Single atomic ordering point immediately after the final blocking read (`postScanFocus`)
+            // with zero blocking reads in between (#2, #4, #8).
+            switch claimNativeZoomDispatch(reqID: reqID, deadline: deadline) {
+            case .cancelled:
                 deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
                 return .cancelled
-            }
-            // `stillFocusedAfterScan` was already verified right after `inspectWindowZoomMenu`;
-            // re-verify once more right before pressing if any time elapsed, with focused-window as final read (#2).
-            guard backend.verifyTargetStrictlyFocused(target, deadline: deadline) == .confirmedFocused else {
-                let r: NativeZoomResult = .targetChanged
+            case .timedOut:
+                let err = AXError.cannotComplete.rawValue
+                let r: NativeZoomResult = .cannotComplete(path, axError: err)
                 logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
-                              inspection: core, result: r, rawAXError: nil, beforeFrame: beforeFrame)
+                              inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
                 deliverNativeZoomCompletion(reqID: reqID, result: r)
                 return r
+            case .proceed(let claimedHandler):
+                let outcome = backend.performMenuZoomAction(menuScan.itemHandle, on: target, deadline: deadline)
+                logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
+                              inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
+                if debugEnabled, case .performed = outcome.result {
+                    schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
+                }
+                claimedHandler?(outcome.result)
+                return outcome.result
             }
-            let outcome = backend.performMenuZoomAction(menuScan.itemHandle, on: target, deadline: deadline)
-            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: path,
-                          inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
-            if debugEnabled, case .performed = outcome.result {
-                schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
-            }
-            deliverNativeZoomCompletion(reqID: reqID, result: outcome.result)
-            return outcome.result
 
         case .focusThenExecuteMenu:
             guard isCurrentNativeZoomRequest(reqID) else {
                 deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
                 return .cancelled
             }
+            let delay = max(0, backend.deferredFocusDelay)
+            // Enforce the SAME original 350 ms submission deadline across focus wait + rescan + dispatch (#4).
+            guard ProcessInfo.processInfo.systemUptime + delay < deadline else {
+                let err = AXError.cannotComplete.rawValue
+                let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+                logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                              inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+                deliverNativeZoomCompletion(reqID: reqID, result: r)
+                return r
+            }
             backend.focusTargetWindow(target, shouldContinue: { [weak self] in
                 self?.isCurrentNativeZoomRequest(reqID) == true
             })
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isCurrentNativeZoomRequest(reqID) else { return }
-                let outcome = self.completeDeferredMenuZoom(
+                _ = self.completeDeferredMenuZoom(
                     target: target,
                     source: "\(source)+focused",
                     reqID: reqID,
                     backend: backend,
-                    deadline: deferredDeadline,
+                    deadline: deadline,
                     beforeFrame: beforeFrame,
                     debugEnabled: debugEnabled
                 )
-                self.deliverNativeZoomCompletion(reqID: reqID, result: outcome)
             }
             nativeZoomLock.lock()
             guard nativeZoomRequestCounter == reqID else {
@@ -801,7 +892,6 @@ final class WindowTargeting {
             pendingNativeZoomWorkItem = work
             nativeZoomLock.unlock()
 
-            let delay: TimeInterval = backend.deferredFocusDelay
             if delay <= 0 {
                 work.perform()
             } else {
@@ -818,30 +908,69 @@ final class WindowTargeting {
                                           deadline: TimeInterval,
                                           beforeFrame: CGRect?,
                                           debugEnabled: Bool) -> NativeZoomResult {
-        guard isCurrentNativeZoomRequest(reqID) else { return .cancelled }
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            let err = AXError.cannotComplete.rawValue
+            let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: nil, result: r, rawAXError: err, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        }
         guard backend.isTrusted() else {
             let r: NativeZoomResult = .permissionDenied
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
                           inspection: nil, result: r, rawAXError: nil, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
             return r
         }
         guard backend.verifyTargetStillExists(target, deadline: deadline) else {
-            let r: NativeZoomResult = .targetChanged
+            let timedOut = ProcessInfo.processInfo.systemUptime >= deadline
+            let rawErr: Int32? = timedOut ? AXError.cannotComplete.rawValue : nil
+            let r: NativeZoomResult = timedOut ? .cannotComplete(.axWindowMenu, axError: AXError.cannotComplete.rawValue) : .targetChanged
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
-                          inspection: nil, result: r, rawAXError: nil, beforeFrame: beforeFrame)
+                          inspection: nil, result: r, rawAXError: rawErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
             return r
         }
         let core = backend.inspectWindowCore(target, deadline: deadline).inspection
         if case .fail(let failResult, let rawErr) = NativeZoomPlanner.validateCoreState(core) {
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
                           inspection: core, result: failResult, rawAXError: rawErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: failResult)
             return failResult
         }
-        guard isCurrentNativeZoomRequest(reqID) else { return .cancelled }
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            let err = AXError.cannotComplete.rawValue
+            let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        }
 
-        // Scan menu FIRST, check cancellation again, then verify exact target focus IMMEDIATELY BEFORE pressing (#2, #8).
+        // Scan menu FIRST, check cancellation & deadline, then run strict focus verification
+        // as the final blocking read before the single atomic dispatch gate (#2, #4, #8, #10).
         let menuScan = backend.inspectWindowZoomMenu(for: target, deadline: deadline)
-        guard isCurrentNativeZoomRequest(reqID) else { return .cancelled }
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            let err = AXError.cannotComplete.rawValue
+            let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        }
         guard case .enabled = menuScan.selection else {
             let (r, rawErr): (NativeZoomResult, Int32?) = {
                 switch menuScan.selection {
@@ -852,23 +981,53 @@ final class WindowTargeting {
             }()
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
                           inspection: core, result: r, rawAXError: rawErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
             return r
         }
-        guard backend.verifyTargetStrictlyFocused(target, deadline: deadline) == .confirmedFocused else {
+
+        let focusCheck = backend.verifyTargetStrictlyFocused(target, deadline: deadline)
+        guard isCurrentNativeZoomRequest(reqID) else {
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        }
+        switch focusCheck {
+        case .confirmedFocused:
+            break
+        case .notFocused:
             let r: NativeZoomResult = .targetChanged
             logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
                           inspection: core, result: r, rawAXError: nil, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        case .failed(let axErr):
+            let r = NativeZoomPlanner.mapFocusReadError(axErr, path: .axWindowMenu)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: axErr, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
             return r
         }
-        guard isCurrentNativeZoomRequest(reqID) else { return .cancelled }
 
-        let outcome = backend.performMenuZoomAction(menuScan.itemHandle, on: target, deadline: deadline)
-        logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
-                      inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
-        if debugEnabled, case .performed = outcome.result {
-            schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
+        switch claimNativeZoomDispatch(reqID: reqID, deadline: deadline) {
+        case .cancelled:
+            deliverNativeZoomCompletion(reqID: reqID, result: .cancelled)
+            return .cancelled
+        case .timedOut:
+            let err = AXError.cannotComplete.rawValue
+            let r: NativeZoomResult = .cannotComplete(.axWindowMenu, axError: err)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: r, rawAXError: err, beforeFrame: beforeFrame)
+            deliverNativeZoomCompletion(reqID: reqID, result: r)
+            return r
+        case .proceed(let claimedHandler):
+            let outcome = backend.performMenuZoomAction(menuScan.itemHandle, on: target, deadline: deadline)
+            logNativeZoom(reqID: reqID, token: target.logToken, source: source, path: .axWindowMenu,
+                          inspection: core, result: outcome.result, rawAXError: outcome.rawAXError, beforeFrame: beforeFrame)
+            if debugEnabled, case .performed = outcome.result {
+                schedulePostZoomObservation(reqID: reqID, target: target, backend: backend)
+            }
+            claimedHandler?(outcome.result)
+            return outcome.result
         }
-        return outcome.result
     }
 
     private func schedulePostZoomObservation(reqID: UInt64,
@@ -894,7 +1053,9 @@ final class WindowTargeting {
                                result: NativeZoomResult,
                                rawAXError: Int32?,
                                beforeFrame: CGRect?) {
-        guard Settings.shared.debugLoggingEnabled else { return }
+        let debugEnabled = Settings.shared.debugLoggingEnabled
+        let observer = testNativeZoomLogObserver
+        guard debugEnabled || observer != nil else { return }
         let pathDesc = path?.rawValue ?? "none"
         let axErrDesc: String = {
             if let rawAXError { return "\(rawAXError)" }
@@ -913,7 +1074,11 @@ final class WindowTargeting {
         let frameDesc = beforeFrame.map {
             String(format: "%.0f,%.0f %.0fx%.0f", $0.minX, $0.minY, $0.width, $0.height)
         } ?? "n/a"
-        AppLogger.diagnostic("[Window] nativeZoom req=#\(reqID) win=\(token) src=\(source) path=\(pathDesc) result=\(result) axErr=\(axErrDesc) zb=[\(zbDesc)] before=[\(frameDesc)] fs=\(fsDesc)")
+        let line = "[Window] nativeZoom req=#\(reqID) win=\(token) src=\(source) path=\(pathDesc) result=\(result) axErr=\(axErrDesc) zb=[\(zbDesc)] before=[\(frameDesc)] fs=\(fsDesc)"
+        if debugEnabled {
+            AppLogger.diagnostic(line)
+        }
+        observer?(line)
     }
 
     func closeWindow() {
@@ -2001,6 +2166,17 @@ enum NativeZoomPlanner {
         }
     }
 
+    static func mapFocusReadError(_ rawError: Int32, path: NativeZoomPath) -> NativeZoomResult {
+        switch AXError(rawValue: rawError) {
+        case .apiDisabled:
+            return .permissionDenied
+        case .invalidUIElement, .noValue:
+            return .targetChanged
+        default:
+            return .cannotComplete(path, axError: rawError)
+        }
+    }
+
     /// Maps an `AXUIElementPerformAction` outcome into a single terminal result
     /// with no retry and no fallback chain.
     static func mapAXResult(_ error: AXError, path: NativeZoomPath) -> NativeZoomResult {
@@ -2091,6 +2267,7 @@ enum NativeZoomTargetResolution {
 enum NativeZoomFocusVerification: Equatable {
     case confirmedFocused
     case notFocused
+    case failed(Int32)
 }
 
 struct NativeZoomMenuScanResult {
@@ -2502,35 +2679,57 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
             return .notFocused
         }
 
-        // First verify target state (rejecting fullscreen, minimized, AND failed reads #6).
+        // First verify target state (rejecting fullscreen, minimized, AND preserving read errors #6, #10).
         switch readBool(targetEl, "AXFullScreen" as CFString, deadline: deadline) {
         case .value(false), .absent: break
-        case .value(true), .failed: return .notFocused
+        case .value(true): return .notFocused
+        case .failed(let err): return .failed(err)
         }
         switch readBool(targetEl, kAXMinimizedAttribute as CFString, deadline: deadline) {
         case .value(false), .absent: break
-        case .value(true), .failed: return .notFocused
+        case .value(true): return .notFocused
+        case .failed(let err): return .failed(err)
         }
 
         let axApp = AXUIElementCreateApplication(target.pid)
-        guard applyTimeout(axApp, deadline: deadline) else { return .notFocused }
+        guard applyTimeout(axApp, deadline: deadline) else {
+            return .failed(AXError.cannotComplete.rawValue)
+        }
 
         // If AXMainWindow is present, it must agree with targetEl (rejects sheet/inspector ambiguity).
         var mainRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-           let appMain = axElement(mainRef),
-           applyTimeout(appMain, deadline: deadline),
-           !sameWindowStrict(appMain, targetEl, expectedID: target.windowID) {
-            return .notFocused
+        let mainErr = AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainRef)
+        if mainErr == .success {
+            guard let appMain = axElement(mainRef) else { return .notFocused }
+            guard applyTimeout(appMain, deadline: deadline) else {
+                return .failed(AXError.cannotComplete.rawValue)
+            }
+            if !sameWindowStrict(appMain, targetEl, expectedID: target.windowID) {
+                return .notFocused
+            }
+        } else if mainErr != .attributeUnsupported && mainErr != .noValue {
+            return .failed(mainErr.rawValue)
         }
 
-        // Make AXFocusedWindow verification the VERY LAST AX read before pressing (#2).
-        guard applyTimeout(axApp, deadline: deadline) else { return .notFocused }
+        // Make AXFocusedWindow verification the VERY LAST AX read before pressing (#2, #10).
+        guard applyTimeout(axApp, deadline: deadline) else {
+            return .failed(AXError.cannotComplete.rawValue)
+        }
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-              let appFocused = axElement(focusedRef),
-              applyTimeout(appFocused, deadline: deadline),
-              sameWindowStrict(appFocused, targetEl, expectedID: target.windowID) else {
+        let focusedErr = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef)
+        guard focusedErr == .success else {
+            if focusedErr == .attributeUnsupported || focusedErr == .noValue {
+                return .notFocused
+            }
+            return .failed(focusedErr.rawValue)
+        }
+        guard let appFocused = axElement(focusedRef) else {
+            return .notFocused
+        }
+        guard applyTimeout(appFocused, deadline: deadline) else {
+            return .failed(AXError.cannotComplete.rawValue)
+        }
+        guard sameWindowStrict(appFocused, targetEl, expectedID: target.windowID) else {
             return .notFocused
         }
 

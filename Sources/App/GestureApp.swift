@@ -3868,8 +3868,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             var buttonHandleByID: [CGWindowID: NSObject] = [:]
             var activeButtonHandleByID: [CGWindowID: NSObject] = [:]
             var menuByID: [CGWindowID: NativeZoomMenuScanResult] = [:]
-            var onMenuScan: ((CGWindowID) -> Void)?
+            var onMenuScan: ((CGWindowID, TimeInterval) -> Void)?
+            var onVerifyFocus: ((CGWindowID, Int) -> NativeZoomFocusVerification?)?
             var menuScanCount = 0
+            var verifyFocusCount = 0
+            var lastObservedDeadline: TimeInterval?
             var focusCalls: [CGWindowID] = []
             var windowActionCalls: [(NativeZoomPath, CGWindowID)] = []
             var menuActionCalls: [CGWindowID] = []
@@ -3878,6 +3881,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             func currentCursorQuartzPoint() -> CGPoint { .zero }
 
             func resolveTarget(capture: NativeZoomCapture, mode: WindowTargetingMode, cursorPoint: CGPoint?, deadline: TimeInterval) -> NativeZoomTargetResolution {
+                lastObservedDeadline = deadline
                 switch capture {
                 case .captureFailed:
                     return .failed(.unsupported(.noTargetWindow), rawAXError: nil, source: "capture_failed")
@@ -3895,11 +3899,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             func verifyTargetStillExists(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> Bool {
+                lastObservedDeadline = deadline
                 guard let id = target.windowID else { return false }
                 return liveWindows[id] != nil
             }
 
             func inspectWindowCore(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomCoreContext {
+                lastObservedDeadline = deadline
                 guard let id = target.windowID, let c = coreByID[id] else {
                     return NativeZoomCoreContext(
                         inspection: NativeZoomCoreInspection(role: .absent, isFullscreen: .absent, isMinimized: .absent,
@@ -3911,13 +3917,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             func inspectWindowZoomMenu(for target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomMenuScanResult {
+                lastObservedDeadline = deadline
                 menuScanCount += 1
-                if let id = target.windowID { onMenuScan?(id) }
+                if let id = target.windowID { onMenuScan?(id, deadline) }
                 return target.windowID.flatMap { menuByID[$0] }
                     ?? NativeZoomMenuScanResult(selection: .notFound, itemHandle: nil, isAppFrontmost: true)
             }
 
             func verifyTargetStrictlyFocused(_ target: NativeZoomResolvedWindow, deadline: TimeInterval) -> NativeZoomFocusVerification {
+                lastObservedDeadline = deadline
+                verifyFocusCount += 1
+                if let id = target.windowID, let override = onVerifyFocus?(id, verifyFocusCount) {
+                    return override
+                }
                 guard let id = target.windowID, id > 0, focusedWindowID == id else { return .notFocused }
                 return .confirmedFocused
             }
@@ -3983,7 +3995,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // #2: Focus switches from A to sibling B DURING the Window menu scan -> aborts with .targetChanged, 0 focus/press!
             fake.liveWindows[101] = winA
             fake.focusedWindowID = 101
-            fake.onMenuScan = { _ in fake.focusedWindowID = 202 }
+            fake.onMenuScan = { _, _ in fake.focusedWindowID = 202 }
             let midScanRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
             check(midScanRes == .targetChanged && fake.menuActionCalls.isEmpty && fake.focusCalls.isEmpty,
                   "Stage 4 #2: focus switch A->B during menu scan must abort with targetChanged and 0 presses")
@@ -4017,7 +4029,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             fake.focusedWindowID = 202
             fake.menuActionCalls.removeAll()
             var scanPass = 0
-            fake.onMenuScan = { _ in
+            fake.onMenuScan = { _, _ in
                 scanPass += 1
                 if scanPass == 2 { // deferred rescan after focus!
                     WindowTargeting.shared.cancelPendingNativeZoom()
@@ -4030,6 +4042,99 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(deferredOutcomes == [.cancelled] && fake.menuActionCalls.isEmpty,
                   "Stage 4 #8b: cancellation during deferred menu rescan must deliver [.cancelled] once with 0 menu presses (got \(deferredOutcomes), presses=\(fake.menuActionCalls))")
             fake.onMenuScan = nil
+
+            // #8c: Cancellation DURING final focus check of the IMMEDIATE menu path delivers [.cancelled] once with 0 presses!
+            fake.focusedWindowID = 101
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)
+            fake.menuActionCalls.removeAll()
+            fake.verifyFocusCount = 0
+            fake.onVerifyFocus = { _, callNum in
+                if callNum == 2 { // final blocking focus read after menu scan!
+                    WindowTargeting.shared.cancelPendingNativeZoom()
+                    return .confirmedFocused
+                }
+                return .confirmedFocused
+            }
+            var immediateCancelOutcomes: [NativeZoomResult] = []
+            _ = WindowTargeting.shared.performNativeZoom(
+                capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil))
+            ) { immediateCancelOutcomes.append($0) }
+            check(immediateCancelOutcomes == [.cancelled] && fake.menuActionCalls.isEmpty,
+                  "Stage 4 #8c: cancellation during final focus check of immediate menu path must deliver [.cancelled] with 0 presses (got \(immediateCancelOutcomes), presses=\(fake.menuActionCalls))")
+            fake.onVerifyFocus = nil
+
+            // #4b: Single 350 ms overall deadline covers deferred focus delay + rescan + dispatch (never extended to 470 ms)!
+            fake.deferredFocusDelay = 0.12
+            fake.focusedWindowID = 202
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: false)
+            fake.menuActionCalls.removeAll()
+            var deferredScanCount = 0
+            var deferredObservedDeadline: TimeInterval = 0
+            let deadlineSubmitStart = ProcessInfo.processInfo.systemUptime
+            fake.onMenuScan = { _, dl in
+                deferredScanCount += 1
+                if deferredScanCount == 2 {
+                    deferredObservedDeadline = dl
+                    // Sleep 260ms on top of 120ms focus wait (~385ms total > 350ms limit, < old 470ms bug!)
+                    Thread.sleep(forTimeInterval: 0.26)
+                }
+            }
+            let deadlineSema = DispatchSemaphore(value: 0)
+            var deadlineOutcomes: [NativeZoomResult] = []
+            _ = WindowTargeting.shared.performNativeZoom(
+                capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil))
+            ) { res in
+                deadlineOutcomes.append(res)
+                deadlineSema.signal()
+            }
+            let waited = deadlineSema.wait(timeout: .now() + 2.0)
+            check(waited == .success, "Stage 4 #4b: deferred deadline test must complete promptly")
+            check(deferredObservedDeadline - deadlineSubmitStart <= 0.37,
+                  "Stage 4 #4b: deferred worker must receive original 350ms submission deadline, not +120ms (budget=\(deferredObservedDeadline - deadlineSubmitStart))")
+            check(deadlineOutcomes == [.cannotComplete(.axWindowMenu, axError: AXError.cannotComplete.rawValue)] && fake.menuActionCalls.isEmpty,
+                  "Stage 4 #4b: deferred menu crossing 350ms submission limit must return cannotComplete(-25204) with 0 presses (got \(deadlineOutcomes), presses=\(fake.menuActionCalls))")
+            fake.onMenuScan = nil
+            fake.deferredFocusDelay = 0
+
+            // #10b: Failed final AXFocusedWindow read preserves raw AXError separately from verified mismatch!
+            var loggedLines: [String] = []
+            WindowTargeting.shared.testNativeZoomLogObserver = { loggedLines.append($0) }
+            defer { WindowTargeting.shared.testNativeZoomLogObserver = nil }
+
+            fake.focusedWindowID = 101
+            fake.menuByID[101] = NativeZoomMenuScanResult(selection: .enabled(index: 1), itemHandle: NSObject(), isAppFrontmost: true)
+            fake.menuActionCalls.removeAll()
+
+            // Case A: AXError.cannotComplete (-25204) on final focus read
+            fake.verifyFocusCount = 0
+            fake.onVerifyFocus = { _, n in n == 2 ? .failed(AXError.cannotComplete.rawValue) : .confirmedFocused }
+            loggedLines.removeAll()
+            let focusTimeoutRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(focusTimeoutRes == .cannotComplete(.axWindowMenu, axError: AXError.cannotComplete.rawValue)
+                  && fake.menuActionCalls.isEmpty
+                  && loggedLines.contains(where: { $0.contains("axErr=-25204") }),
+                  "Stage 4 #10b-A: failed final AXFocusedWindow (-25204) must return cannotComplete(-25204) and log axErr=-25204 (got \(focusTimeoutRes), logs=\(loggedLines))")
+
+            // Case B: AXError.invalidUIElement (-25202) on final focus read
+            fake.verifyFocusCount = 0
+            fake.onVerifyFocus = { _, n in n == 2 ? .failed(AXError.invalidUIElement.rawValue) : .confirmedFocused }
+            loggedLines.removeAll()
+            let focusInvalidRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(focusInvalidRes == .targetChanged
+                  && fake.menuActionCalls.isEmpty
+                  && loggedLines.contains(where: { $0.contains("axErr=-25202") }),
+                  "Stage 4 #10b-B: invalidUIElement (-25202) on final AXFocusedWindow must log raw axErr=-25202 (got \(focusInvalidRes), logs=\(loggedLines))")
+
+            // Case C: Verified identity mismatch (.notFocused) still logs target_changed axErr=n/a
+            fake.verifyFocusCount = 0
+            fake.onVerifyFocus = { _, n in n == 2 ? .notFocused : .confirmedFocused }
+            loggedLines.removeAll()
+            let focusMismatchRes = WindowTargeting.shared.performNativeZoom(capture: .captured(NativeZoomTargetSnapshot(pid: 500, windowID: 101, expectedRect: nil)))
+            check(focusMismatchRes == .targetChanged
+                  && fake.menuActionCalls.isEmpty
+                  && loggedLines.contains(where: { $0.contains("result=target_changed axErr=n/a") }),
+                  "Stage 4 #10b-C: verified identity mismatch must log target_changed axErr=n/a (got \(focusMismatchRes), logs=\(loggedLines))")
+            fake.onVerifyFocus = nil
         }
 
         // 7. Press-onset capture carried end-to-end across long >315ms 1F press & legacy routes (#3)
@@ -4076,6 +4181,67 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             check(receivedCaptures == [.captured(snapA)],
                   "Stage 4 #3a: long 1F press (>315ms) with repeated stage-1 must retain snapA, NEVER switch to snapB (got \(receivedCaptures))")
             glideMTCallback(nil, 0, t0 + 0.40, t0, 0.40, ctx)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+
+            // 7a-2. Mouse-down arrives BEFORE the first raw MT frame (unkeyed snapA), then MT frame arrives
+            // + focus shifts to snapB + pressure/pressOnset run -> MUST bind & dispatch snapA (1111), NEVER snapB (2222)!
+            engine.stopOfflineTestSession()
+            engine.startOfflineTestSession()
+            let genPre = TouchTracker.currentBridgeGeneration()
+            let ctxPre = UnsafeMutableRawPointer(bitPattern: UInt(genPre))
+            receivedCaptures.removeAll()
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapA) }
+            let tPre = ProcessInfo.processInfo.systemUptime - 0.005
+            check(TouchTracker.discreteFrame(at: tPre) == nil && TouchTracker.physicalSessionKey(at: tPre) == nil,
+                  "Stage 4 #3a-2 setup: mouse-down must precede the first raw MT frame")
+            // Mouse-down happens before ANY raw MT frame exists for the new session (stores unkeyed snapA).
+            engine.ensureDiscretePressZoomCapture(at: tPre)
+            // Focus shifts to snapB before the first raw MT frame lands.
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapB) }
+            let tFrame = ProcessInfo.processInfo.systemUptime
+            var pPre = GLDTouchPoint(identifier: 2, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
+            glideMTCallback(&pPre, 1, tFrame, tFrame, 0, ctxPre)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            // Pressure observer arrives after frame, then pressOnset & mouseUp correlate to frame.
+            engine.ensureDiscretePressZoomCapture(at: tFrame + 0.002)
+            let fPre = TouchTracker.discreteFrame(at: tFrame + 0.002)?.frame
+            check(fPre != nil, "Stage 4 #3a-2 setup: correlated frame must exist after first MT frame")
+            if let fPre {
+                engine.applyDiscreteInput(.pressure(stage: 1, behavior: .primary), at: tFrame + 0.002, frame: fPre)
+                engine.applyDiscreteInput(.mouseUp(secondary: false), at: tFrame + 0.020, frame: fPre)
+            }
+            check(receivedCaptures == [.captured(snapA)],
+                  "Stage 4 #3a-2: mouse-down before first raw MT frame must bind snapA to correlated frame and NEVER dispatch snapB (got \(receivedCaptures))")
+            glideMTCallback(nil, 0, tFrame + 0.03, tFrame, 0.03, ctxPre)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+
+            // 7a-3. Even if BOTH mouse-down AND pressure observer arrived before the first MT frame
+            // (after a prior session closed), pressOnset correlation must bind unkeyed snapA instead of sampling snapB!
+            engine.stopOfflineTestSession()
+            engine.startOfflineTestSession()
+            let genPre2 = TouchTracker.currentBridgeGeneration()
+            let ctxPre2 = UnsafeMutableRawPointer(bitPattern: UInt(genPre2))
+            receivedCaptures.removeAll()
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapA) }
+            let tPre2 = ProcessInfo.processInfo.systemUptime - 0.005
+            check(TouchTracker.discreteFrame(at: tPre2) == nil && TouchTracker.physicalSessionKey(at: tPre2) == nil,
+                  "Stage 4 #3a-3 setup: mouse-down + pressure must precede first raw MT frame")
+            engine.ensureDiscretePressZoomCapture(at: tPre2) // mouse-down (unkeyed snapA)
+            WindowTargeting.shared.testNativeZoomCaptureOverride = { .captured(snapB) }
+            engine.ensureDiscretePressZoomCapture(at: tPre2 + 0.001) // pressure before MT frame (keeps unkeyed snapA)
+            let tFrame2 = ProcessInfo.processInfo.systemUptime
+            var pPre2 = GLDTouchPoint(identifier: 3, state: 4, x: 0.05, y: 0.95, vx: 0, vy: 0, size: 1, pressure: 50)
+            glideMTCallback(&pPre2, 1, tFrame2, tFrame2, 0, ctxPre2)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            let fPre2 = TouchTracker.discreteFrame(at: tFrame2)?.frame
+            check(fPre2 != nil, "Stage 4 #3a-3 setup: correlated frame must exist after first MT frame")
+            if let fPre2 {
+                engine.applyDiscreteInput(.pressure(stage: 1, behavior: .primary), at: tFrame2 + 0.001, frame: fPre2)
+                engine.applyDiscreteInput(.mouseUp(secondary: false), at: tFrame2 + 0.020, frame: fPre2)
+            }
+            check(receivedCaptures == [.captured(snapA)],
+                  "Stage 4 #3a-3: mouse-down + pressure before first MT frame must bind snapA on pressOnset and NEVER dispatch snapB (got \(receivedCaptures))")
+            glideMTCallback(nil, 0, tFrame2 + 0.03, tFrame2, 0.03, ctxPre2)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
             engine.stopOfflineTestSession()
 

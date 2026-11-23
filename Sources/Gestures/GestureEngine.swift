@@ -848,6 +848,7 @@ final class GestureEngine {
     private func resetDiscreteInput() {
         discretePressSession = nil
         capturedFullscreenTarget = nil
+        discretePressZoomCaptures.removeAll(keepingCapacity: true)
         discreteClaimedThreeFingerSession = nil
         legacyClaimedThreeFingerSession = nil
         holdDisqualifiedSession = nil
@@ -891,8 +892,15 @@ final class GestureEngine {
             if diagnose {
                 AppLogger.diagnostic("[Discrete] miss \(input) t=\(uptime) \(TouchTracker.correlationDiagnostic(at: uptime))")
             }
-            if case .pressure(let stage, _) = input, stage >= 1 {
+            switch input {
+            case .pressure(let stage, _) where stage >= 1:
                 discreteRecognizer.noteUnassociatedPress(at: uptime)
+            case .pressure(let stage, _) where stage == 0:
+                discretePressZoomCaptures.removeAll { $0.sessionStart == nil }
+            case .mouseUp, .cancel:
+                discretePressZoomCaptures.removeAll { $0.sessionStart == nil }
+            default:
+                break
             }
             return
         }
@@ -904,6 +912,14 @@ final class GestureEngine {
 
     func applyDiscreteInput(_ input: DiscreteInput, at uptime: TimeInterval, frame: ContactFrameSnapshot) {
         guard isRunning, frame.sessionStartUptime >= discreteSettingsUptime else { return }
+        switch input {
+        case .pressure(let stage, _) where stage >= 1:
+            bindPendingDiscretePressZoomCapture(to: frame.sessionStartUptime)
+        case .secondaryDown:
+            bindPendingDiscretePressZoomCapture(to: frame.sessionStartUptime)
+        default:
+            break
+        }
         let owner = isExternalDiscreteOwnerActive
         let result: DiscreteRecognitionResult
         switch input {
@@ -956,17 +972,47 @@ final class GestureEngine {
         if result.cancelPressTimeout { cancelDiscretePressTimeout() }
     }
 
+    /// Binds an earlier unkeyed press-onset capture (recorded when mouse-down arrived ahead
+    /// of the first raw MT frame) to its correlated physical session so subsequent press
+    /// events or `pressOnset` never take a fresh post-click lookup (#3).
+    private func bindPendingDiscretePressZoomCapture(to sessionStart: TimeInterval) {
+        guard !discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart }) else { return }
+        if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == nil }) {
+            discretePressZoomCaptures[idx].sessionStart = sessionStart
+        }
+    }
+
     /// True if an open press cycle at `uptime` already recorded its earliest onset capture (#3).
     func hasOpenDiscretePressZoomCapture(at uptime: TimeInterval) -> Bool {
         let sessionStart = TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
             ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
         if let sessionStart {
-            if discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart }) {
-                return true
-            }
-            return discretePressZoomCaptures.contains(where: { $0.sessionStart == nil })
+            bindPendingDiscretePressZoomCapture(to: sessionStart)
+            return discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart })
         }
-        return !discretePressZoomCaptures.isEmpty
+        return discretePressZoomCaptures.contains(where: { $0.sessionStart == nil })
+    }
+
+    /// Ensures the earliest press-onset Native Zoom capture is recorded (or binds an earlier
+    /// unkeyed mouse-down capture to its correlated session) without ever overwriting an open
+    /// press cycle's onset target with a later post-click lookup (#3).
+    func ensureDiscretePressZoomCapture(at uptime: TimeInterval,
+                                        sessionStart: TimeInterval? = nil,
+                                        cursorQuartzPoint: CGPoint? = nil) {
+        let resolvedStart = sessionStart
+            ?? TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
+            ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
+        if let resolvedStart {
+            bindPendingDiscretePressZoomCapture(to: resolvedStart)
+            if discretePressZoomCaptures.contains(where: { $0.sessionStart == resolvedStart }) {
+                return
+            }
+        } else if discretePressZoomCaptures.contains(where: { $0.sessionStart == nil }) {
+            return
+        }
+        let cap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: cursorQuartzPoint)
+        if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
+        discretePressZoomCaptures.append((uptime: uptime, sessionStart: resolvedStart, capture: cap))
     }
 
     /// Records the FIRST lightweight press-onset Native Zoom target capture for an open
@@ -976,17 +1022,12 @@ final class GestureEngine {
         let sessionStart = TouchTracker.discreteFrame(at: uptime)?.frame.sessionStartUptime
             ?? TouchTracker.physicalSessionKey(at: uptime)?.sessionStartUptime
         if let sessionStart {
+            bindPendingDiscretePressZoomCapture(to: sessionStart)
             // Already captured for this open press cycle in this session — keep the FIRST capture!
             if discretePressZoomCaptures.contains(where: { $0.sessionStart == sessionStart }) {
                 return
             }
-            // Upgrade an earlier unkeyed mouse-down capture (which arrived ahead of MT frame)
-            // instead of replacing it with a post-click capture.
-            if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == nil }) {
-                discretePressZoomCaptures[idx].sessionStart = sessionStart
-                return
-            }
-        } else if !discretePressZoomCaptures.isEmpty {
+        } else if discretePressZoomCaptures.contains(where: { $0.sessionStart == nil }) {
             return
         }
         if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
@@ -1000,15 +1041,11 @@ final class GestureEngine {
     private func consumeDiscretePressZoomCapture(for frame: ContactFrameSnapshot?) -> NativeZoomCapture {
         guard hasActiveDiscretePressNativeZoomRule() else { return .resolveAtDispatch }
         if let start = frame?.sessionStartUptime {
+            bindPendingDiscretePressZoomCapture(to: start)
             // Always take the EARLIEST (first) capture for this press cycle (#3).
             if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == start }) {
                 let cap = discretePressZoomCaptures[idx].capture
                 discretePressZoomCaptures.removeAll { $0.sessionStart == start || $0.sessionStart == nil }
-                return cap
-            }
-            if let idx = discretePressZoomCaptures.firstIndex(where: { $0.sessionStart == nil }) {
-                let cap = discretePressZoomCaptures[idx].capture
-                discretePressZoomCaptures.remove(at: idx)
                 return cap
             }
         } else if !discretePressZoomCaptures.isEmpty {
@@ -1026,17 +1063,10 @@ final class GestureEngine {
                 capturedFullscreenTarget = WindowTargeting.shared.captureFullscreenTarget()
             }
             if hasActiveDiscretePressNativeZoomRule() {
-                let start = frame?.sessionStartUptime
-                let alreadyCaptured = start.map { s in
-                    discretePressZoomCaptures.contains(where: { $0.sessionStart == s })
-                } ?? !discretePressZoomCaptures.isEmpty
-                if !alreadyCaptured {
-                    let cap = WindowTargeting.shared.captureNativeZoomTargetAtPress()
-                    if discretePressZoomCaptures.count >= 8 { discretePressZoomCaptures.removeFirst() }
-                    discretePressZoomCaptures.append((uptime: frame?.hostUptime ?? ProcessInfo.processInfo.systemUptime,
-                                                      sessionStart: start,
-                                                      capture: cap))
-                }
+                ensureDiscretePressZoomCapture(
+                    at: frame?.hostUptime ?? ProcessInfo.processInfo.systemUptime,
+                    sessionStart: frame?.sessionStartUptime
+                )
             }
         }
         if result.cancelHold {
@@ -1057,7 +1087,7 @@ final class GestureEngine {
         } else if result.cancelPressTimeout {
             capturedFullscreenTarget = nil
             if let start = frame?.sessionStartUptime {
-                discretePressZoomCaptures.removeAll { $0.sessionStart == start }
+                clearDiscretePressZoomCapture(for: start)
             }
         }
     }

@@ -387,15 +387,13 @@ final class GestureInputManager {
             switch type {
             case .leftMouseDown:
                 if engine?.hasActiveDiscretePressNativeZoomRule() == true {
-                    let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
-                    engine?.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+                    engine?.ensureDiscretePressZoomCapture(at: uptime, cursorQuartzPoint: event.location)
                 }
             case .leftMouseUp:
                 engine?.observeDiscreteInput(.mouseUp(secondary: false), uptime: uptime)
             case .rightMouseDown:
                 if associatedPressure, engine?.hasActiveDiscretePressNativeZoomRule() == true {
-                    let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
-                    engine?.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+                    engine?.ensureDiscretePressZoomCapture(at: uptime, cursorQuartzPoint: event.location)
                 }
                 engine?.observeDiscreteInput(.secondaryDown(associatedPressure: associatedPressure), uptime: uptime)
             case .rightMouseUp:
@@ -594,10 +592,8 @@ final class GestureInputManager {
             AppLogger.diagnostic("[Input] \(source) stage=\(event.stage) pressure=\(event.pressure) t=\(uptime) rawNS=\(event.timestamp) lagMs=\(String(format: "%.1f", (now - uptime) * 1000)) behavior=\(event.pressureBehavior.rawValue)")
         }
         if observesDiscretePressure {
-            if event.stage >= 1, engine.hasActiveDiscretePressNativeZoomRule(),
-               !engine.hasOpenDiscretePressZoomCapture(at: uptime) {
-                let zoomCap = WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.cgEvent?.location)
-                engine.recordDiscretePressZoomCapture(zoomCap, at: uptime)
+            if event.stage >= 1, engine.hasActiveDiscretePressNativeZoomRule() {
+                engine.ensureDiscretePressZoomCapture(at: uptime, cursorQuartzPoint: event.cgEvent?.location)
             }
             engine.observeDiscreteInput(.pressure(stage: event.stage, behavior: behavior), uptime: uptime, diagnose: transition)
         }
