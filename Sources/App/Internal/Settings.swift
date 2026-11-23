@@ -238,6 +238,7 @@ enum GestureAction: String, Codable, CaseIterable {
     case restoreMinimizedApps = "Restore Minimized Apps"
     case maximizeWindow   = "Maximize Window"
     case restoreWindow    = "Restore/Un-maximize Window"
+    case nativeZoom       = "Native Zoom"
     case closeWindow      = "Close Window"
     case enterFullscreen  = "Enter Fullscreen"
     case exitFullscreen   = "Exit Fullscreen"
@@ -288,7 +289,7 @@ enum GestureAction: String, Codable, CaseIterable {
         ("Apps", [.quitApp, .forceQuitApp, .quitFrontmost, .hideApp, .hideOthers, .openApp,
                   .switchAppNext, .switchAppPrev]),
         ("Windows", [.minimizeWindow, .minimizeAllApps, .restoreMinimizedApps, .maximizeWindow,
-                     .restoreWindow, .closeWindow, .enterFullscreen, .exitFullscreen, .toggleFullscreen,
+                     .restoreWindow, .nativeZoom, .closeWindow, .enterFullscreen, .exitFullscreen, .toggleFullscreen,
                      .cycleWindows, .snapLeft, .snapRight, .snapTopLeft, .snapTopRight,
                      .snapBottomLeft, .snapBottomRight, .centerWindow, .moveNextDisplay]),
         ("Screenshots", [.screenshotArea, .screenshotFull, .screenshotAreaClipboard,
@@ -314,6 +315,7 @@ enum GestureAction: String, Codable, CaseIterable {
         case .exitFullscreen:        return .enterFullscreen
         case .maximizeWindow:        return .restoreWindow
         case .restoreWindow:         return .maximizeWindow
+        case .nativeZoom:            return .nativeZoom
         case .minimizeWindow:        return .restoreWindow
         case .minimizeAllApps:       return .restoreMinimizedApps
         case .restoreMinimizedApps:  return .minimizeAllApps
@@ -334,6 +336,16 @@ enum GestureAction: String, Codable, CaseIterable {
     }
 
     var supportsReciprocal: Bool { inverseAction != nil }
+
+    /// Parses a persisted YAML action string, preserving every canonical `rawValue`
+    /// while accepting the documented `native_zoom` snake_case alias.
+    static func fromYAML(_ raw: String) -> GestureAction? {
+        if let exact = GestureAction(rawValue: raw) { return exact }
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "native_zoom" {
+            return .nativeZoom
+        }
+        return nil
+    }
 }
 
 // ─────────────────────────────────────────────

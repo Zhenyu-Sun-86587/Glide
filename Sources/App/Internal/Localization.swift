@@ -198,6 +198,7 @@ extension GestureAction {
         case .restoreMinimizedApps:    return L("Restore Minimized Apps", "恢复已最小化应用")
         case .maximizeWindow:          return L("Maximize Window", "最大化窗口")
         case .restoreWindow:           return L("Restore/Un-maximize Window", "还原/取消最大化窗口")
+        case .nativeZoom:              return L("Native Zoom", "原生缩放窗口")
         case .closeWindow:             return L("Close Window", "关闭窗口")
         case .enterFullscreen:         return L("Enter Fullscreen", "进入全屏")
         case .exitFullscreen:          return L("Exit Fullscreen", "退出全屏")

@@ -929,8 +929,8 @@ final class GestureEngine {
     private func applyDiscreteResult(_ result: DiscreteRecognitionResult,
                                      frame: ContactFrameSnapshot? = nil,
                                      precommittedRule: GestureRule? = nil) {
-        if result.pressOnset, hasActiveFullscreenRule() {
-            capturedFullscreenTarget = WindowTargeting.shared.captureFullscreenTarget()
+        if result.pressOnset, hasActiveCapturedWindowRule() {
+            capturedFullscreenTarget = WindowTargeting.shared.captureWindowTarget(preferFullscreenSupport: hasActiveFullscreenRule())
         }
         if result.cancelHold {
             cancelDiscreteHoldTimer()
@@ -958,6 +958,17 @@ final class GestureEngine {
                 rule.action == .toggleFullscreen ||
                 rule.action == .enterFullscreen ||
                 rule.action == .exitFullscreen
+            )
+        }
+    }
+
+    private func hasActiveCapturedWindowRule() -> Bool {
+        Settings.shared.rules.contains { rule in
+            rule.isActive && !rule.isKeyboardBinding && (
+                rule.action == .toggleFullscreen ||
+                rule.action == .enterFullscreen ||
+                rule.action == .exitFullscreen ||
+                rule.action == .nativeZoom
             )
         }
     }

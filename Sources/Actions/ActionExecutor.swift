@@ -11,6 +11,10 @@ final class ActionExecutor {
     static let shared = ActionExecutor()
     private init() {}
 
+    /// Offline self-test hook (`--test-discrete-gestures` only; nil in production).
+    var testNativeZoomHandler: ((AXUIElement?) -> Void)?
+    var testWindowOpObserver: ((String) -> Void)?
+
     // MARK: - Action dispatch
 
     func execute(_ action: GestureAction, appPath: String? = nil, menuItemPath: [String]? = nil,
@@ -39,12 +43,23 @@ final class ActionExecutor {
         case .minimizeWindow:        WindowTargeting.shared.minimizeFocused()
         case .minimizeAllApps:       WindowTargeting.shared.minimizeAllApps()
         case .restoreMinimizedApps:  WindowTargeting.shared.restoreMinimizedApps()
-        case .maximizeWindow:        WindowTargeting.shared.maximize()
-        case .restoreWindow:         WindowTargeting.shared.restore()
+        case .maximizeWindow:
+            if let obs = testWindowOpObserver { obs("maximize") } else { WindowTargeting.shared.maximize() }
+        case .restoreWindow:
+            if let obs = testWindowOpObserver { obs("restore") } else { WindowTargeting.shared.restore() }
+        case .nativeZoom:
+            if let handler = testNativeZoomHandler {
+                handler(capturedWindow)
+            } else {
+                _ = WindowTargeting.shared.performNativeZoom(capturedTarget: capturedWindow)
+            }
         case .closeWindow:           WindowTargeting.shared.closeWindow()
-        case .enterFullscreen:       WindowTargeting.shared.setFullscreen(true, capturedTarget: capturedWindow)
-        case .exitFullscreen:        WindowTargeting.shared.setFullscreen(false, capturedTarget: capturedWindow)
-        case .toggleFullscreen:      WindowTargeting.shared.setFullscreen(nil, capturedTarget: capturedWindow)
+        case .enterFullscreen:
+            if let obs = testWindowOpObserver { obs("enterFullscreen") } else { WindowTargeting.shared.setFullscreen(true, capturedTarget: capturedWindow) }
+        case .exitFullscreen:
+            if let obs = testWindowOpObserver { obs("exitFullscreen") } else { WindowTargeting.shared.setFullscreen(false, capturedTarget: capturedWindow) }
+        case .toggleFullscreen:
+            if let obs = testWindowOpObserver { obs("toggleFullscreen") } else { WindowTargeting.shared.setFullscreen(nil, capturedTarget: capturedWindow) }
         case .cycleWindows:          KeyboardEmulator.shared.sendKey(0x32, .maskCommand)
 
         // Window snapping

@@ -446,7 +446,7 @@ extension GlideConfig {
 
     func toRules() -> [GestureRule] {
         gestures.compactMap { g in
-            guard !g.action.isEmpty, let action = GestureAction(rawValue: g.action) else { return nil }
+            guard !g.action.isEmpty, let action = GestureAction.fromYAML(g.action) else { return nil }
 
             let direction: GestureDirection
             if g.type == "tap" {
@@ -485,11 +485,11 @@ extension GlideConfig {
                 windowStateFilter: WindowStateFilter(yamlValue: g.windowState) ?? .any,
                 modifierFilter:    ModifierFilter(yamlValue: g.modifierFilter) ?? .any,
                 reciprocalEnabled: g.reciprocal,
-                reciprocalAction:  g.reciprocalAction.flatMap(GestureAction.init(rawValue:)),
+                reciprocalAction:  g.reciprocalAction.flatMap(GestureAction.fromYAML),
                 continuous:        g.continuous,
-                continuousNegativeAction: g.continuousNegativeAction.flatMap(GestureAction.init(rawValue:)) ?? .doNothing,
-                continuousPositiveAction: g.continuousPositiveAction.flatMap(GestureAction.init(rawValue:)) ?? .doNothing,
-                continuousEndAction:      g.continuousEndAction.flatMap(GestureAction.init(rawValue:)) ?? .doNothing,
+                continuousNegativeAction: g.continuousNegativeAction.flatMap(GestureAction.fromYAML) ?? .doNothing,
+                continuousPositiveAction: g.continuousPositiveAction.flatMap(GestureAction.fromYAML) ?? .doNothing,
+                continuousEndAction:      g.continuousEndAction.flatMap(GestureAction.fromYAML) ?? .doNothing,
                 advancedKeyboard:          (g.advancedKeyboard ?? []).compactMap(KeyboardInputStep.init(token:)),
                 continuousNegativeShortcut: KeyboardShortcut(yamlKeyCode: g.continuousNegativeShortcutKeyCode,
                                                              modifiers: g.continuousNegativeShortcutModifiers),

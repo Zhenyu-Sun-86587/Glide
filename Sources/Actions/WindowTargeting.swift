@@ -59,6 +59,8 @@ final class WindowTargeting {
     }
     private var fullscreenTransitions: [WindowKey: FullscreenTransition] = [:]
     private var fullscreenRequestCounter: UInt64 = 0
+    private var nativeZoomRequestCounter: UInt64 = 0
+    private var pendingNativeZoomWorkItem: DispatchWorkItem?
 
     // MARK: - App under cursor
 
@@ -152,6 +154,32 @@ final class WindowTargeting {
     /// when a valid target exists via the secondary lookup.
     func captureFullscreenTarget() -> AXUIElement? {
         resolveFullscreenTarget().window
+    }
+
+    /// Captures the intended target window at press onset for fullscreen or native zoom actions.
+    func captureWindowTarget(preferFullscreenSupport: Bool) -> AXUIElement? {
+        if preferFullscreenSupport {
+            return resolveFullscreenTarget().window
+        }
+        return resolveNativeZoomTarget().window
+    }
+
+    private func resolveNativeZoomTarget(capturedTarget: AXUIElement? = nil) -> (window: AXUIElement?, source: String) {
+        if let capturedTarget, isLiveAXWindow(capturedTarget) {
+            return (capturedTarget, "captured")
+        }
+        let focused = focusedWindow()
+        let underCursor = windowAtCursor()
+        switch Settings.shared.windowTargetingMode {
+        case .focusedThenCursor:
+            if let focused, isLiveAXWindow(focused) { return (focused, "focused") }
+            if let underCursor, isLiveAXWindow(underCursor) { return (underCursor, "cursor_fallback") }
+            return (focused ?? underCursor, focused != nil ? "focused_unverified" : (underCursor != nil ? "cursor_unverified" : "none"))
+        case .cursorThenFocused:
+            if let underCursor, isLiveAXWindow(underCursor) { return (underCursor, "cursor") }
+            if let focused, isLiveAXWindow(focused) { return (focused, "focused_fallback") }
+            return (underCursor ?? focused, underCursor != nil ? "cursor_unverified" : (focused != nil ? "focused_unverified" : "none"))
+        }
     }
 
     private func resolveFullscreenTarget(capturedTarget: AXUIElement? = nil) -> (window: AXUIElement?, source: String) {
@@ -421,6 +449,331 @@ final class WindowTargeting {
         } else {
             minimize(window: w)
         }
+    }
+
+    // MARK: - Native Window Zoom (Stage 4)
+
+    /// Invokes macOS native Window Zoom on the resolved target window (honoring
+    /// `windowTargetingMode`). Executes at most ONE verified native zoom path per
+    /// invocation, never falls back to fullscreen (`AXFullScreenButton` / `AXFullScreen`)
+    /// or manual frame writes (`AXPosition` / `AXSize`), and returns an explicit
+    /// diagnostic outcome on unsupported or failed paths.
+    @discardableResult
+    func performNativeZoom(capturedTarget: AXUIElement? = nil,
+                           completion: ((NativeZoomResult) -> Void)? = nil) -> NativeZoomResult {
+        nativeZoomRequestCounter &+= 1
+        let reqID = nativeZoomRequestCounter
+        pendingNativeZoomWorkItem?.cancel()
+        pendingNativeZoomWorkItem = nil
+
+        guard AXIsProcessTrusted() else {
+            let result: NativeZoomResult = .permissionDenied
+            logNativeZoom(reqID: reqID, window: nil, source: "none", inspection: nil, result: result, beforeFrame: nil)
+            completion?(result)
+            return result
+        }
+
+        let resolved = resolveNativeZoomTarget(capturedTarget: capturedTarget)
+        guard let window = resolved.window else {
+            let result: NativeZoomResult = .unsupported(.noTargetWindow)
+            logNativeZoom(reqID: reqID, window: nil, source: resolved.source, inspection: nil, result: result, beforeFrame: nil)
+            completion?(result)
+            return result
+        }
+
+        var pid: pid_t = 0
+        AXUIElementGetPid(window, &pid)
+        guard pid > 0 else {
+            let result: NativeZoomResult = .unsupported(.noTargetWindow)
+            logNativeZoom(reqID: reqID, window: window, source: resolved.source, inspection: nil, result: result, beforeFrame: nil)
+            completion?(result)
+            return result
+        }
+
+        AXUIElementSetMessagingTimeout(window, 0.2)
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.2)
+
+        let beforeFrame = Settings.shared.debugLoggingEnabled ? axFrame(window) : nil
+        let context = inspectNativeZoomTarget(window: window, axApp: axApp, pid: pid)
+        let plan = NativeZoomPlanner.plan(from: context.inspection)
+
+        switch plan {
+        case .fail(let result):
+            logNativeZoom(reqID: reqID, window: window, source: resolved.source,
+                          inspection: context.inspection, result: result, beforeFrame: beforeFrame)
+            completion?(result)
+            return result
+
+        case .execute(let path):
+            let result = executeNativeZoom(path: path, window: window,
+                                           zoomButton: context.zoomButton,
+                                           menuItem: context.menuItem)
+            logNativeZoom(reqID: reqID, window: window, source: resolved.source,
+                          inspection: context.inspection, result: result, beforeFrame: beforeFrame)
+            completion?(result)
+            return result
+
+        case .focusThenExecuteMenu:
+            // Background or sibling window under cursor: focus the exact target window
+            // asynchronously (no RunLoop blocking), then verify window identity before
+            // invoking Window > Zoom so we never zoom a sibling window of the same app.
+            let targetWindowID = cgWindowID(for: window)
+            focus(window: window)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.nativeZoomRequestCounter == reqID else { return }
+                self.pendingNativeZoomWorkItem = nil
+                let outcome = self.completeDeferredMenuZoom(
+                    window: window,
+                    expectedWindowID: targetWindowID,
+                    pid: pid,
+                    source: "\(resolved.source)+focused",
+                    reqID: reqID,
+                    beforeFrame: beforeFrame
+                )
+                completion?(outcome)
+            }
+            pendingNativeZoomWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+            return .deferredFocusVerification
+        }
+    }
+
+    private func completeDeferredMenuZoom(window: AXUIElement,
+                                          expectedWindowID: CGWindowID?,
+                                          pid: pid_t,
+                                          source: String,
+                                          reqID: UInt64,
+                                          beforeFrame: CGRect?) -> NativeZoomResult {
+        guard AXIsProcessTrusted() else {
+            let r: NativeZoomResult = .permissionDenied
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+        AXUIElementSetMessagingTimeout(window, 0.2)
+        guard isLiveAXWindow(window) else {
+            let r: NativeZoomResult = .targetChanged
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+        if let expectedWindowID, cgWindowID(for: window) != expectedWindowID {
+            let r: NativeZoomResult = .targetChanged
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+        if axBool(window, attribute: "AXFullScreen" as CFString) == true {
+            let r: NativeZoomResult = .unsupported(.fullscreenWindow)
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+        if axBool(window, attribute: kAXMinimizedAttribute as CFString) == true {
+            let r: NativeZoomResult = .unsupported(.minimizedWindow)
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.2)
+        guard isTargetWindowActiveForMenu(window, axApp: axApp, pid: pid) else {
+            let r: NativeZoomResult = .targetChanged
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+
+        guard let menuItem = findNativeZoomMenuItem(in: axApp, requireEnabled: true)?.element else {
+            let r: NativeZoomResult = .unsupported(.noSupportedPath)
+            logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: r, beforeFrame: beforeFrame)
+            return r
+        }
+
+        let result = executeNativeZoom(path: .axWindowMenu, window: window, zoomButton: nil, menuItem: menuItem)
+        logNativeZoom(reqID: reqID, window: window, source: source, inspection: nil, result: result, beforeFrame: beforeFrame)
+        return result
+    }
+
+    private struct NativeZoomRuntimeContext {
+        let inspection: NativeZoomInspection
+        let zoomButton: AXUIElement?
+        let menuItem: AXUIElement?
+    }
+
+    private func inspectNativeZoomTarget(window: AXUIElement, axApp: AXUIElement, pid: pid_t) -> NativeZoomRuntimeContext {
+        let role = axRole(window)
+        let isFullscreen = axBool(window, attribute: "AXFullScreen" as CFString)
+        let isMinimized = axBool(window, attribute: kAXMinimizedAttribute as CFString)
+        let windowActions = axActionNames(window)
+
+        var zoomBtnRef: CFTypeRef?
+        let zoomBtn: AXUIElement? = (AXUIElementCopyAttributeValue(window, kAXZoomButtonAttribute as CFString, &zoomBtnRef) == .success)
+            ? axElement(from: zoomBtnRef) : nil
+
+        var fsBtnRef: CFTypeRef?
+        let fsBtn: AXUIElement? = (AXUIElementCopyAttributeValue(window, "AXFullScreenButton" as CFString, &fsBtnRef) == .success)
+            ? axElement(from: fsBtnRef) : nil
+
+        let zoomButtonInfo: NativeZoomButtonInspection? = zoomBtn.map { btn in
+            AXUIElementSetMessagingTimeout(btn, 0.2)
+            let sameAsFS = fsBtn.map { CFEqual(btn, $0) } ?? false
+            return NativeZoomButtonInspection(
+                subrole: axSubrole(btn),
+                enabled: axBool(btn, attribute: kAXEnabledAttribute as CFString),
+                actions: axActionNames(btn),
+                isSameAsFullscreenButton: sameAsFS
+            )
+        }
+
+        let confirmedForMenu = isTargetWindowActiveForMenu(window, axApp: axApp, pid: pid)
+        let menuCandidate = findNativeZoomMenuItem(in: axApp, requireEnabled: confirmedForMenu)
+        let hasEnabledZoomMenu = menuCandidate?.enabled == true
+        let canAttemptMenuFocus = !confirmedForMenu && menuCandidate != nil
+
+        let inspection = NativeZoomInspection(
+            trusted: true,
+            hasTargetWindow: true,
+            role: role,
+            isFullscreen: isFullscreen,
+            isMinimized: isMinimized,
+            windowActions: windowActions,
+            zoomButton: zoomButtonInfo,
+            hasEnabledZoomMenuItem: hasEnabledZoomMenu,
+            isTargetConfirmedFocusedForMenu: confirmedForMenu,
+            canAttemptMenuFocus: canAttemptMenuFocus
+        )
+        return NativeZoomRuntimeContext(
+            inspection: inspection,
+            zoomButton: zoomBtn,
+            menuItem: menuCandidate?.element
+        )
+    }
+
+    private func executeNativeZoom(path: NativeZoomPath,
+                                   window: AXUIElement,
+                                   zoomButton: AXUIElement?,
+                                   menuItem: AXUIElement?) -> NativeZoomResult {
+        let err: AXError
+        switch path {
+        case .zoomButtonAXZoomWindow:
+            guard let zoomButton else { return .unsupported(.noSupportedPath) }
+            err = AXUIElementPerformAction(zoomButton, "AXZoomWindow" as CFString)
+        case .windowAXZoomWindow:
+            err = AXUIElementPerformAction(window, "AXZoomWindow" as CFString)
+        case .zoomButtonAXPress:
+            guard let zoomButton else { return .unsupported(.noSupportedPath) }
+            err = AXUIElementPerformAction(zoomButton, kAXPressAction as CFString)
+        case .axWindowMenu:
+            guard let menuItem else { return .unsupported(.noSupportedPath) }
+            AXUIElementSetMessagingTimeout(menuItem, 0.2)
+            err = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
+        }
+        return NativeZoomPlanner.mapAXResult(err, path: path)
+    }
+
+    private func isTargetWindowActiveForMenu(_ window: AXUIElement, axApp: AXUIElement, pid: pid_t) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        let appFocused = axWindowAttribute(axApp, kAXFocusedWindowAttribute as CFString)
+        let appMain = axWindowAttribute(axApp, kAXMainWindowAttribute as CFString)
+        if let appFocused {
+            guard sameAXWindow(appFocused, window) else { return false }
+            if let appMain, !sameAXWindow(appMain, window) { return false }
+            return true
+        }
+        if let appMain {
+            return sameAXWindow(appMain, window)
+        }
+        return false
+    }
+
+    private func axWindowAttribute(_ axApp: AXUIElement, _ attr: CFString) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, attr, &ref) == .success else { return nil }
+        return axElement(from: ref)
+    }
+
+    private func sameAXWindow(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool {
+        if CFEqual(lhs, rhs) { return true }
+        if let idL = cgWindowID(for: lhs), let idR = cgWindowID(for: rhs) {
+            return idL == idR
+        }
+        return false
+    }
+
+    private func findNativeZoomMenuItem(in axApp: AXUIElement,
+                                        requireEnabled: Bool) -> (element: AXUIElement, enabled: Bool)? {
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBar = axElement(from: menuBarRef) else { return nil }
+
+        for barChild in axChildren(menuBar).prefix(24) {
+            guard NativeZoomMenuMatcher.isWindowMenuTitle(axString(barChild, attribute: kAXTitleAttribute as CFString)) else {
+                continue
+            }
+            let menu: AXUIElement?
+            if axRole(barChild) == (kAXMenuRole as String) {
+                menu = barChild
+            } else {
+                menu = axMenuForBarItem(barChild)
+            }
+            guard let menu else { continue }
+
+            for item in axChildren(menu).prefix(64) {
+                guard axRole(item) == (kAXMenuItemRole as String) else { continue }
+                guard NativeZoomMenuMatcher.isZoomMenuItemTitle(axString(item, attribute: kAXTitleAttribute as CFString)) else {
+                    continue
+                }
+                if hasAXSubmenu(item) { continue }
+                let enabled = axBool(item, attribute: kAXEnabledAttribute as CFString) ?? true
+                if requireEnabled && !enabled { continue }
+                let actions = axActionNames(item)
+                guard actions.contains(kAXPressAction as String) else { continue }
+                return (item, enabled)
+            }
+        }
+        return nil
+    }
+
+    private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &ref) == .success,
+              let list = ref as? [AXUIElement] else { return [] }
+        return list
+    }
+
+    private func hasAXSubmenu(_ element: AXUIElement) -> Bool {
+        axChildren(element).contains { axRole($0) == (kAXMenuRole as String) }
+    }
+
+    private func axMenuForBarItem(_ item: AXUIElement) -> AXUIElement? {
+        if let sub = axChildren(item).first(where: { axRole($0) == (kAXMenuRole as String) }) { return sub }
+        var ref: CFTypeRef?
+        if AXUIElementCopyAttributeValue(item, "AXMenu" as CFString, &ref) == .success {
+            return axElement(from: ref)
+        }
+        return nil
+    }
+
+    private func axActionNames(_ element: AXUIElement) -> [String] {
+        var ref: CFArray?
+        guard AXUIElementCopyActionNames(element, &ref) == .success,
+              let names = ref as? [String] else { return [] }
+        return names
+    }
+
+    private func logNativeZoom(reqID: UInt64,
+                               window: AXUIElement?,
+                               source: String,
+                               inspection: NativeZoomInspection?,
+                               result: NativeZoomResult,
+                               beforeFrame: CGRect?) {
+        guard Settings.shared.debugLoggingEnabled else { return }
+        let token = window.map { String(format: "%04x", abs(windowKey(for: $0).identity) & 0xFFFF) } ?? "none"
+        let zbDesc: String = {
+            guard let zb = inspection?.zoomButton else { return "none" }
+            return "sub=\(zb.subrole ?? "nil")/en=\(zb.enabled.map(String.init) ?? "nil")/sameFS=\(zb.isSameAsFullscreenButton)/acts=\(zb.actions.joined(separator: ","))"
+        }()
+        let frameDesc = beforeFrame.map {
+            String(format: "%.0f,%.0f %.0fx%.0f", $0.minX, $0.minY, $0.width, $0.height)
+        } ?? "n/a"
+        AppLogger.diagnostic("[Window] nativeZoom req=#\(reqID) win=\(token) src=\(source) zb=[\(zbDesc)] result=\(result) before=[\(frameDesc)]")
     }
 
     func closeWindow() {
@@ -1096,4 +1449,163 @@ final class WindowTargeting {
                width: frame.width, height: frame.height)
     }
 
+}
+
+// ─────────────────────────────────────────────
+// MARK: - Native Window Zoom Planner (pure, unit-testable)
+// ─────────────────────────────────────────────
+
+enum NativeZoomPath: String, Equatable {
+    case zoomButtonAXZoomWindow = "zoom_button_ax_zoom_window"
+    case windowAXZoomWindow     = "window_ax_zoom_window"
+    case zoomButtonAXPress      = "zoom_button_ax_press"
+    case axWindowMenu           = "ax_window_menu"
+}
+
+enum NativeZoomUnsupportedReason: String, Equatable {
+    case noTargetWindow     = "no_target_window"
+    case notAWindow         = "not_a_window"
+    case fullscreenWindow   = "fullscreen_window"
+    case minimizedWindow    = "minimized_window"
+    case zoomButtonDisabled = "zoom_button_disabled"
+    case noSupportedPath    = "no_supported_path"
+}
+
+enum NativeZoomResult: Equatable, CustomStringConvertible {
+    case performed(NativeZoomPath)
+    case deferredFocusVerification
+    case unsupported(NativeZoomUnsupportedReason)
+    case permissionDenied
+    case targetChanged
+    case cannotComplete(NativeZoomPath, axError: Int32)
+
+    var description: String {
+        switch self {
+        case .performed(let path):              return "performed(\(path.rawValue))"
+        case .deferredFocusVerification:        return "deferred_focus_verification"
+        case .unsupported(let reason):          return "unsupported(\(reason.rawValue))"
+        case .permissionDenied:                 return "permission_denied"
+        case .targetChanged:                    return "target_changed"
+        case .cannotComplete(let path, let e):  return "cannot_complete(\(path.rawValue),axErr=\(e))"
+        }
+    }
+}
+
+struct NativeZoomButtonInspection: Equatable {
+    let subrole: String?
+    let enabled: Bool?
+    let actions: [String]
+    let isSameAsFullscreenButton: Bool
+}
+
+struct NativeZoomInspection: Equatable {
+    let trusted: Bool
+    let hasTargetWindow: Bool
+    let role: String?
+    let isFullscreen: Bool?
+    let isMinimized: Bool?
+    let windowActions: [String]
+    let zoomButton: NativeZoomButtonInspection?
+    let hasEnabledZoomMenuItem: Bool
+    let isTargetConfirmedFocusedForMenu: Bool
+    let canAttemptMenuFocus: Bool
+}
+
+enum NativeZoomPlan: Equatable {
+    case execute(NativeZoomPath)
+    case focusThenExecuteMenu
+    case fail(NativeZoomResult)
+}
+
+enum NativeZoomMenuMatcher {
+    private static let windowMenuTitles: Set<String> = [
+        "window", "窗口", "視窗", "ウインドウ", "fenster", "fenêtre",
+        "ventana", "윈도우", "finestra", "janela", "okno", "окно"
+    ]
+
+    private static let zoomItemTitles: Set<String> = [
+        "zoom", "缩放", "縮放", "拡大/縮小", "zoomen", "réduire/agrandir",
+        "확대/축소", "ridimensiona", "ampliar/reduzir", "масштабировать"
+    ]
+
+    static func isWindowMenuTitle(_ raw: String?) -> Bool {
+        guard let normalized = normalize(raw) else { return false }
+        return windowMenuTitles.contains(normalized)
+    }
+
+    static func isZoomMenuItemTitle(_ raw: String?) -> Bool {
+        guard let normalized = normalize(raw) else { return false }
+        return zoomItemTitles.contains(normalized)
+    }
+
+    private static func normalize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+enum NativeZoomPlanner {
+    /// Selects at most ONE verified native zoom path from an AX inspection snapshot.
+    ///
+    /// Hard invariants:
+    /// - Never presses `AXFullScreenButton` (or a zoom button identical to it) with `AXPress`.
+    /// - Never falls back to fullscreen toggling or manual `AXPosition`/`AXSize` writes.
+    /// - Never uses an app's Window › Zoom menu without confirming exact target window focus.
+    static func plan(from inspection: NativeZoomInspection) -> NativeZoomPlan {
+        guard inspection.trusted else { return .fail(.permissionDenied) }
+        guard inspection.hasTargetWindow else { return .fail(.unsupported(.noTargetWindow)) }
+        guard inspection.role == (kAXWindowRole as String) else { return .fail(.unsupported(.notAWindow)) }
+        if inspection.isFullscreen == true { return .fail(.unsupported(.fullscreenWindow)) }
+        if inspection.isMinimized == true { return .fail(.unsupported(.minimizedWindow)) }
+
+        if let zb = inspection.zoomButton {
+            if zb.enabled == false {
+                return .fail(.unsupported(.zoomButtonDisabled))
+            }
+            if zb.actions.contains("AXZoomWindow") {
+                return .execute(.zoomButtonAXZoomWindow)
+            }
+            if inspection.windowActions.contains("AXZoomWindow") {
+                return .execute(.windowAXZoomWindow)
+            }
+            if zb.subrole == (kAXZoomButtonSubrole as String),
+               !zb.isSameAsFullscreenButton,
+               zb.actions.contains(kAXPressAction as String) {
+                return .execute(.zoomButtonAXPress)
+            }
+        } else if inspection.windowActions.contains("AXZoomWindow") {
+            return .execute(.windowAXZoomWindow)
+        }
+
+        if inspection.isTargetConfirmedFocusedForMenu {
+            if inspection.hasEnabledZoomMenuItem {
+                return .execute(.axWindowMenu)
+            }
+            return .fail(.unsupported(.noSupportedPath))
+        }
+
+        if inspection.canAttemptMenuFocus {
+            return .focusThenExecuteMenu
+        }
+
+        return .fail(.unsupported(.noSupportedPath))
+    }
+
+    /// Maps an `AXUIElementPerformAction` outcome into a single terminal result
+    /// with no retry and no fallback chain.
+    static func mapAXResult(_ error: AXError, path: NativeZoomPath) -> NativeZoomResult {
+        switch error {
+        case .success:
+            return .performed(path)
+        case .apiDisabled:
+            return .permissionDenied
+        case .invalidUIElement, .noValue:
+            return .targetChanged
+        case .actionUnsupported, .notImplemented, .attributeUnsupported:
+            return .unsupported(.noSupportedPath)
+        default:
+            return .cannotComplete(path, axError: error.rawValue)
+        }
+    }
 }

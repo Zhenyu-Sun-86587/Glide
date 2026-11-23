@@ -765,6 +765,13 @@ struct RuleEditor: View {
             }
         }
 
+        if rule.action == .nativeZoom {
+            Text(L("Invokes macOS native Window Zoom (equivalent to Window › Zoom, not fullscreen or manual maximize). Unsupported, minimized, or fullscreen windows safely do nothing.",
+                   "调用 macOS 原生窗口缩放（对应“窗口 › 缩放”，不会进入全屏，也不会手动改写窗口尺寸）。不支持缩放、已最小化或已全屏的窗口将安全保持原状。"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
         if rule.action == .customMenuItem {
             Picker(L("Target App", "目标应用"), selection: Binding<String?>(
                 get: { rule.appFilter }, set: { rule.appFilter = $0 }
@@ -1089,6 +1096,7 @@ extension GestureAction {
         case .restoreMinimizedApps: return "square.stack"
         case .maximizeWindow:     return "plus.square"
         case .restoreWindow:      return "arrow.down.right.and.arrow.up.left"
+        case .nativeZoom:         return "plus.rectangle"
         case .closeWindow:        return "xmark.square"
         case .enterFullscreen:    return "arrow.up.backward.and.arrow.down.forward"
         case .exitFullscreen:     return "arrow.down.right.and.arrow.up.left.square"
