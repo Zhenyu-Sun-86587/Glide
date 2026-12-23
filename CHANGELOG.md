@@ -1,5 +1,50 @@
 # Changelog
 
+## 2.5.0
+
+### Haptics
+
+- Upgraded classic haptic patterns (Soft Tick, Tap, Knock, Heavy Impact, Double Tap,
+  Triple Buzz, Rising, Falling, and Heartbeat) to custom synthesized waveforms on supported
+  Force Touch trackpads, while preserving pulse steps as fallback on older pads.
+- Added a **Deep Thunk** haptic pattern: a strong tap followed by a softer
+  medium tap 50 ms later, a single damped thud distinct from the rising/falling
+  arcs and the heartbeat.
+- Added a **Window Snap** haptic event. Magnetic snaps now get their own
+  signature category (default: knock) instead of sharing the generic window
+  action feel.
+- Click and Force Click haptics now dynamically scale intensity with the
+  configured pressure threshold in Tuning (Click firmness: the click's own haptic is driven
+  linearly harder, up to the Taptic Engine's maximum gain, as firmness rises;
+  Force depth: Tap → Knock → Heavy Impact), with live tactile preview when
+  scrubbed in Preferences.
+- Added a **haptic strength slider** for every pattern and feature event in
+  Tuning, mapped to felt strength rather than raw amplitude.
+- Pressing toward a click threshold now scrubs a rising **pressure
+  build-up**, and swipes build up with travel — both land on the gesture's
+  hit. Releasing a click plays a mechanical **click back** sized from the
+  press.
+- When Glide plays its own click haptics, the trackpad's system click
+  sound/vibration is muted, so the two never overlap.
+- **Fixed**: haptics turning weak after the Mac wakes from sleep (closing
+  and reopening the lid). Glide now re-establishes its connection to the
+  Taptic Engine on wake instead of needing a relaunch.
+
+### Gestures
+
+- **Split Edge Controls**: each edge can host two different actions, one per
+  half — for example the bottom edge does Volume on one side and Brightness
+  on the other. Setups with a single action per edge keep working unchanged.
+- Force Click no longer re-fires continuously while held; the state latches
+  until the fingers lift.
+
+### Preferences
+
+- Redesigned window with a sidebar (Actions / Trackpad / General) and an
+  on/off status dot for each feature that has a master switch.
+- Preference pages standardized on a shared kit; the window no longer holds
+  its full view tree (~14 MB) in memory after being closed.
+
 ## 2.4.0
 
 ### Gestures

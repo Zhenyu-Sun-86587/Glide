@@ -71,14 +71,12 @@ extension PrefsTab {
     var localizedName: String {
         switch self {
         case .gestures:      return L("Gestures", "手势")
-        case .keyboard:      return L("Keyboard", "快捷键")
         case .appSwitcher:   return L("App Switcher", "应用切换器")
         case .trackPoint:    return L("TrackPoint", "小红点指针")
         case .edgeControls:  return L("Edge Controls", "边缘控制")
         case .surfaceFeel:   return L("Surface Feel", "表面触感")
         case .tuning:        return L("Tuning", "灵敏度调校")
         case .general:       return L("General", "通用")
-        case .configuration: return L("Configuration", "配置文件")
         }
     }
 }
@@ -323,6 +321,12 @@ extension HapticPattern {
         case .tripleBuzz: return L("Triple Buzz", "三连震")
         case .rising:     return L("Rising", "渐强")
         case .falling:    return L("Falling", "渐弱")
+        case .deepThunk:   return L("Deep Thunk", "低沉敲击")
+        case .heavyImpact: return L("Heavy Impact", "重击")
+        case .coinDrop:    return L("Coin Drop", "硬币落下")
+        case .rebound:     return L("Rebound", "回弹")
+        case .fireworks:   return L("Fireworks", "烟花")
+        case .spring:      return L("Spring", "弹簧")
         case .heartbeat:  return L("Heartbeat", "心跳")
         }
     }
@@ -332,6 +336,7 @@ extension HapticEvent {
     var localizedName: String {
         switch self {
         case .destructiveAction: return L("Quit & Close Actions", "退出与关闭操作")
+        case .windowSnap:        return L("Window Snap", "窗口吸附")
         case .windowAction:      return L("Window Actions", "窗口操作")
         case .otherAction:       return L("Other Actions", "其他操作")
         case .switcherOpen:      return L("App Switcher Open", "打开应用切换器")

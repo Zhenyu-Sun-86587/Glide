@@ -1,446 +1,564 @@
 import SwiftUI
 
-// ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────
 // MARK: - FeelTab
 //
-// Preferences tab for Surface Feel — FeelMyMac-style trackpad textures.
-// Master toggle, global material picker with haptic preview, intensity and
-// pressure-scaling controls, per-gesture material overrides, and collapsed
-// per-material tuning. Follows the EdgeControlsTab card pattern.
-// ─────────────────────────────────────────────────────────────────────────────
+// Preferences tab for Surface Feel — tactile trackpad textures and procedural audio.
+// Built from PreferencesKit like every other page.
+// ─────────────────────────────────────────────
 
 struct FeelTab: View {
     @EnvironmentObject var store: PreferencesStore
+    @State private var showAdvanced = false
 
     private var settings: SurfaceFeelSettings { store.surfaceFeel }
-    private var masterHapticsOn: Bool { store.hapticFeedbackEnabled }
     private var reduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    /// Gesture rules worth an override row: configured (non-draft) rules.
-    private var overridableRules: [GestureRule] {
-        store.rules.filter { !$0.isDraft }
-    }
-
     var body: some View {
-        let _ = store.language
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                introCard
+        PreferencesPage(symbol: "waveform",
+                        title: L("Surface Feel", "表面触感"),
+                        summary: L("Feel a texture as your finger moves.", "手指移动时感受表面纹理。"),
+                        isOn: binding(\.enabled)) {
+            materialSection
+            scopeSection
+            outputChannelsSection
+            hapticSection
+            if settings.soundEnabled {
+                audioSection
+            }
+            advancedSection
+            ResetSection(title: L("Reset Surface Feel to Defaults", "恢复表面触感默认设置")) { store.resetSurfaceFeel() }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: settings.enabled)
+    }
 
-                if settings.enabled {
-                    materialCard
-                    feelCard
-                    overridesCard
-                    advancedCard
+    // MARK: - Scope Section
 
-                    HStack {
-                        Spacer()
-                        Button(L("Reset Surface Feel to Defaults", "恢复表面触感默认设置")) {
-                            withAnimation { store.resetSurfaceFeel() }
-                        }
-                        .buttonStyle(.bordered)
-                    }
+    private var scopeSection: some View {
+        Section {
+            Picker(L("Active for", "生效范围"), selection: binding(\.contactScope)) {
+                ForEach(SurfaceFeelContactScope.allCases, id: \.self) { scope in
+                    Text(scope.displayName).tag(scope)
                 }
             }
-            .padding()
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
-                       value: settings.enabled)
+            .pickerStyle(.segmented)
+        } header: {
+            Text(L("Where You Feel It", "触感区域"))
+        } footer: {
+            Hint(scopeExplainer)
         }
     }
 
-    // MARK: - Intro Card
-
-    private var introCard: some View {
-        TuningSection(title: L("Surface Feel", "表面触感"), icon: "waveform") {
-            Toggle(L("Enable trackpad surface textures", "启用触控板表面材质纹理"), isOn: Binding(
-                get: { settings.enabled },
-                set: { val in store.updateSurfaceFeel { $0.enabled = val } }
-            ))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-
-            explainer(L("Plays a continuous haptic texture under your finger as it moves across the trackpad — like running it over felt, wood, or sand.\n\nIt never stacks on Glide's gesture haptics: contacts owned by TrackPoint or Edge Controls keep their own feel, and everything else — including two-finger scrolling — gets the surface material.",
-                        "手指在触控板上移动时持续播放细腻的触感纹理，模拟毛毡、木纹、细沙等不同材质。\n\n不会与小红点指针或边缘控制的手感叠加冲突。"))
+    private var scopeExplainer: String {
+        switch settings.contactScope {
+        case .both:
+            return L("Pointer and scrolling.", "移动指针和滚动时。")
+        case .cursor:
+            return L("Pointer only.", "仅移动指针时。")
+        case .scroll:
+            return L("Scrolling only — like a notched wheel.", "仅滚动时，类似有刻度的滚轮。")
         }
     }
 
-    // MARK: - Material Card
+    // MARK: - Output Channels
 
-    private var materialCard: some View {
-        TuningSection(title: L("Surface Material", "表面材质"), icon: "square.grid.3x3") {
-            VStack(spacing: 0) {
-                ForEach(Material.presets, id: \.name) { preset in
-                    materialRow(name: preset.name, base: preset.material)
-                    if preset.name != Material.presets.last?.name {
-                        Divider().padding(.leading, 96)
+    private var outputChannelsSection: some View {
+        Section(L("Output", "输出")) {
+            if !store.hapticFeedbackEnabled {
+                soundOnlyNote
+            }
+            Toggle(isOn: binding(\.soundEnabled)) {
+                RowLabel(title: L("Texture sound", "纹理声音"),
+                         info: L("Tiny sound grains that match the surface relief. Works with haptics, or alone.", "用细小的声音模拟表面起伏，可单独使用或搭配触感。"))
+            }
+        }
+    }
+
+    private var soundOnlyNote: some View {
+        HStack(alignment: .top, spacing: 10) {
+            StatusLabel(text: L("Haptics are off, so you'll only hear it.", "触感已关闭，仅播放声音。"), kind: .warning)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(L("Turn On", "开启")) { store.updateHapticFeedback(true) }
+        }
+    }
+
+    // MARK: - Material Section
+
+    private var materialSection: some View {
+        Section {
+            VStack(spacing: 8) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)],
+                          spacing: 10) {
+                    ForEach(Material.presets, id: \.name) { preset in
+                        materialTile(name: preset.name,
+                                     isSelected: settings.material.lowercased() == preset.name)
                     }
                 }
             }
             .padding(.vertical, 4)
 
-            if !masterHapticsOn {
-                explainer(L("Haptic feedback is turned off in General, so previews are silent.",
-                            "“通用”中的全局触感反馈已关闭，试震预览当前静音。"))
-            }
-        }
-    }
-
-    private func materialRow(name: String, base: Material) -> some View {
-        let material = tunedMaterial(name: name, base: base)
-        let isSelected = settings.material.lowercased() == name
-        let isTuned = settings.materialOverrides[name] != nil
-
-        return HStack(spacing: 12) {
-            TextureStrip(material: material)
-                .frame(width: 76, height: 30)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(displayName(for: name))
-                        .font(.body)
-                        .fontWeight(isSelected ? .semibold : .regular)
-                    if isTuned {
-                        Text(L("tuned", "已微调"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.secondary.opacity(0.15)))
+            VStack(alignment: .leading, spacing: 12) {
+                ResponseMapView(materialKey: settings.material.lowercased(),
+                                specLine: specLine) { normX, normY in
+                    let (h, _) = HapticField.sample(material: settings.material, x: normX, y: normY)
+                    let strength: HapticStrength = (h >= 0.85) ? .strong : (h >= 0.40 ? .medium : .weak)
+                    if store.hapticFeedbackEnabled {
+                        HapticEngine.shared.pulse(strength)
                     }
-                }
-                Text(blurb(for: name))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(L("\(String(format: "%.1f", material.toothMM)) mm grain · up to \(Int(material.maxTickRate)) ticks/s",
-                       "\(String(format: "%.1f", material.toothMM)) mm 纹理间距 · 最高 \(Int(material.maxTickRate)) 次/秒"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-
-            Spacer()
-
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 18))
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.4))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(isSelected ? Color.accentColor.opacity(0.08) : Color.clear)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            store.updateSurfaceFeel { $0.material = name }
-            playPreview(material: store.surfaceFeel.resolvedGlobalMaterial())
-        }
-    }
-
-    // MARK: - Feel Card
-
-    private var feelCard: some View {
-        TuningSection(title: L("Feel", "触感强度"), icon: "hand.tap") {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(L("Intensity", "纹理强度"))
-                            .font(.body)
-                        Spacer()
-                        Text("\(Int(settings.intensity * 100))%")
-                            .font(.body.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { settings.intensity },
-                            set: { val in store.updateSurfaceFeel { $0.intensity = val } }
-                        ),
-                        in: 0...1,
-                        step: 0.01
-                    )
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-
-                explainer(L("Caps how strong texture pulses may get. Lower is a whisper under the finger; higher lets the material's full strength cycle through.",
-                            "限制纹理脉冲的最大强度，越低越轻微，越高越清晰。"))
-
-                Divider().padding(.horizontal, 12)
-
-                Toggle(L("Press harder for a stronger texture", "按压越重，纹理触感越强"), isOn: Binding(
-                    get: { settings.pressSizeScaling },
-                    set: { val in store.updateSurfaceFeel { $0.pressSizeScaling = val } }
-                ))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-
-                explainer(settings.pressSizeScaling
-                          ? L("Your touch size is calibrated per finger: a firm press drifts toward the stronger end of the material, a light touch toward the weaker end.",
-                              "根据指腹接触面积自动缩放强度：轻触柔和，重按更清晰。")
-                          : L("Texture strength ignores how hard you press — every tick plays the material's strength cycle as written.",
-                              "忽略按压力度差异，始终按固定材质曲线触发。"))
-                    .padding(.bottom, 2)
-            }
-            .padding(.bottom, 6)
-        }
-    }
-
-    // MARK: - Per-Gesture Overrides Card
-
-    private var overridesCard: some View {
-        TuningSection(title: L("Per-Gesture Materials", "单条手势独立材质"), icon: "hand.draw") {
-            VStack(spacing: 0) {
-                if overridableRules.isEmpty {
-                    explainer(L("No gestures configured yet — add some in the Gestures tab, then give each its own texture here.",
-                                "尚未配置手势，请先在“手势”页签添加规则。"))
-                } else {
-                    ForEach(overridableRules) { rule in
-                        gestureRow(for: rule)
-                        if rule.id != overridableRules.last?.id {
-                            Divider().padding(.leading, 48)
-                        }
-                    }
-                }
-            }
-            .padding(.vertical, 4)
-
-            explainer(L("Give individual gestures their own texture. \"Use global\" follows the surface material above; \"Off\" silences texture while that gesture owns the contact.",
-                        "可为单条手势指定不同材质；“跟随全局”使用上方所选材质，“关闭”则在该手势期间静音纹理。"))
-        }
-    }
-
-    private func gestureRow(for rule: GestureRule) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: rule.action.iconName)
-                .foregroundStyle(Color.accentColor)
-                .font(.system(size: 16, weight: .medium))
-                .frame(width: 24)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(rule.localizedDisplayName)
-                    .font(.body)
-                    .lineLimit(1)
-                Text(rule.direction.localizedName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Picker("", selection: gestureBinding(for: rule.id.uuidString)) {
-                Text(L("Use global", "跟随全局")).tag("global")
-                Text(L("Off", "关闭")).tag("off")
-                ForEach(Material.presets, id: \.name) { preset in
-                    Text(displayName(for: preset.name)).tag(preset.name)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 160)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private func gestureBinding(for ruleID: String) -> Binding<String> {
-        Binding(
-            get: { settings.gestureMaterials[ruleID] ?? "global" },
-            set: { val in
-                store.updateSurfaceFeel {
-                    if val == "global" {
-                        $0.gestureMaterials.removeValue(forKey: ruleID)
+                    if store.surfaceFeel.soundEnabled {
+                        TextureSound.shared.play(strength: strength, h: Double(h))
                     } else {
-                        $0.gestureMaterials[ruleID] = val
+                        TextureSound.shared.preview(materialKey: settings.material)
                     }
                 }
+            }
+        } header: {
+            Text(L("Material", "材质"))
+        } footer: {
+            Hint(L("Click to feel it. Drag across the map to explore.", "点按体验触感，拖动探索纹理。"))
+        }
+    }
+
+    private func materialTile(name: String, isSelected: Bool) -> some View {
+        Button {
+            store.updateSurfaceFeel { $0.material = name }
+            auditionMaterial(name)
+        } label: {
+            HStack(spacing: 10) {
+                Group {
+                    if let img = TextureArt.image(for: name) {
+                        Image(nsImage: img)
+                            .interpolation(.none)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Color.secondary.opacity(0.15)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(Material.displayName(for: name))
+                            .font(.body.weight(isSelected ? .semibold : .regular))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        if isSelected {
+                            Image(systemName: "speaker.wave.2.fill")
+                                .foregroundStyle(Color.accentColor.opacity(0.8))
+                                .font(.caption2)
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                                .font(.subheadline)
+                        }
+                    }
+                    Text(TextureArt.subtitle(for: name))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(8)
+            .background(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(isSelected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.5 : 1))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private var specLine: String {
+        let mat = Material.preset(named: settings.material) ?? .felt
+        return String(format: L("grain %.1f mm · ≤%.0f ticks/s", "纹理间距 %.1f mm · 每秒最多 %.0f 次"), mat.toothMM, mat.maxTickRate)
+    }
+
+    private func auditionMaterial(_ name: String) {
+        let mat = Material.preset(named: name) ?? .felt
+        let hapticsOn = store.hapticFeedbackEnabled
+        let soundOn = store.surfaceFeel.soundEnabled
+        // Coordinated 5-tick physical swipe simulation (accelerating then decelerating)
+        let intervals: [Double] = [0.0, 0.045, 0.095, 0.155, 0.225]
+        let strengths = mat.effectiveStrengths
+        for (i, t) in intervals.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak store] in
+                guard store != nil else { return }
+                let s = strengths[i % strengths.count]
+                if hapticsOn {
+                    HapticEngine.shared.pulse(s)
+                }
+                if soundOn {
+                    TextureSound.shared.play(strength: s, h: Double(i) / Double(intervals.count - 1))
+                }
+            }
+        }
+        if !soundOn {
+            TextureSound.shared.preview(materialKey: name)
+        }
+    }
+
+    // MARK: - Haptic Section
+
+    private var hapticSection: some View {
+        Section(L("Feel", "手感调校")) {
+            FriendlySlider(
+                title: L("Texture intensity", "纹理力度"),
+                info: L("Strength ceiling for surface pulses across the trackpad.", "触控板表面反馈的最大力度。"),
+                leftLabel: L("Subtle", "细微"),
+                rightLabel: L("Pronounced", "明显"),
+                value: binding(\.intensity)
+            )
+
+            FriendlySlider(
+                title: L("Surface roughness", "粗糙度"),
+                info: L("Amplitude of relief peaks and surface grain.", "表面峰值和颗粒的起伏幅度。"),
+                leftLabel: L("Smooth", "平滑"),
+                rightLabel: L("Rough", "粗糙"),
+                value: binding(\.roughness)
+            )
+
+            FriendlySlider(
+                title: L("Pattern spacing", "纹理间距"),
+                info: L("Density of the surface grain spacing.", "调整表面颗粒之间的距离。"),
+                leftLabel: L("Dense", "密集"),
+                rightLabel: L("Spaced", "稀疏"),
+                value: mappedPatternSpacing
+            )
+
+            Toggle(L("Scale strength with finger pressure", "根据手指压力调整强度"), isOn: binding(\.pressSizeScaling))
+        }
+    }
+
+    private var mappedPatternSpacing: Binding<Double> {
+        Binding(
+            get: { (settings.patternSpacing - 0.5) / 1.5 },
+            set: { norm in
+                let val = 0.5 + norm * 1.5
+                store.updateSurfaceFeel { $0.patternSpacing = val }
             }
         )
     }
 
-    // MARK: - Advanced Card
+    // MARK: - Audio Section
 
-    private var advancedCard: some View {
-        TuningSection(title: L("Advanced", "高级调校"), icon: "slider.horizontal.3") {
-            DisclosureGroup(L("Tune individual materials", "微调各材质参数")) {
-                VStack(spacing: 0) {
-                    ForEach(Material.presets, id: \.name) { preset in
-                        materialTuningBlock(name: preset.name, base: preset.material)
-                        if preset.name != Material.presets.last?.name {
-                            Divider().padding(.horizontal, 12)
-                        }
+    private var audioSection: some View {
+        Section(L("Sound", "声音")) {
+                Picker(L("Audio Profile", "音色方案"), selection: Binding(
+                    get: { settings.resolvedAudioProfile },
+                    set: { profile in
+                        store.updateSurfaceFeel { $0.audioProfile = profile.rawValue }
+                        TextureSound.shared.preview(materialKey: settings.material)
+                    }
+                )) {
+                    ForEach(SoundProfile.allCases, id: \.self) { prof in
+                        Text(prof.displayName).tag(prof)
                     }
                 }
-                .padding(.vertical, 8)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+                .pickerStyle(.segmented)
 
-            explainer(L("Grain is millimetres of finger travel per tick; tick rate caps pulses per second; irregularity randomises the spacing. Changes are saved as overrides — the built-in presets stay untouched.",
-                        "纹理间距为每次脉冲对应的滑动毫米数；脉冲频率限制每秒最大次数；随机度用于打散节奏。"))
-        }
-    }
+                HStack(spacing: 12) {
+                    WaveformThumb(profile: settings.resolvedAudioProfile)
+                        .frame(width: 80, height: 36)
+                        .background(Color.primary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-    private func materialTuningBlock(name: String, base: Material) -> some View {
-        let isTuned = settings.materialOverrides[name] != nil
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(displayName(for: name))
-                    .font(.body)
-                    .fontWeight(.medium)
-                if isTuned {
-                    Text(L("customized", "已自定义"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                }
-                Spacer()
-                if isTuned {
-                    Button(L("Reset", "重置")) {
-                        store.updateSurfaceFeel { $0.materialOverrides.removeValue(forKey: name) }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(settings.resolvedAudioProfile.blurb)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.link)
+                    Spacer()
                 }
-                Button(L("Preview", "试震")) {
-                    playPreview(material: tunedMaterial(name: name, base: base))
-                }
-                .buttonStyle(.link)
-                .disabled(!masterHapticsOn)
-            }
 
-            tuningSlider(label: L("Grain", "纹理间距"),
-                         value: doubleField(name: name, \.toothMM),
-                         range: 0.5...10,
-                         format: "%.1f mm")
-            tuningSlider(label: L("Tick rate", "脉冲频率"),
-                         value: doubleField(name: name, \.maxTickRate),
-                         range: 4...60,
-                         format: "%.0f /s")
-            tuningSlider(label: L("Irregularity", "不规则度"),
-                         value: doubleField(name: name, \.jitter),
-                         range: 0...1,
-                         format: "%.2f")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
+                    FriendlySlider(
+                    title: L("Sound volume", "音量"),
+                    info: L("Master acoustic level for surface audio ticks.", "表面纹理的整体音量。"),
+                    leftLabel: L("Quiet", "轻"),
+                    rightLabel: L("Loud", "响"),
+                    value: binding(\.soundVolume)
+                )
 
-    private func tuningSlider(label: String, value: Binding<Double>,
-                              range: ClosedRange<Double>, format: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(label)
-                    .font(.body)
-                Spacer()
-                Text(String(format: format, value.wrappedValue))
-                    .font(.body.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: range)
+                    FriendlySlider(
+                    title: L("Tone color", "音色"),
+                    info: L("Lowpass filtering from warm body to crisp transient attack.", "调整声音的明亮程度。"),
+                    leftLabel: L("Mellow", "柔和"),
+                    rightLabel: L("Bright", "明亮"),
+                    value: binding(\.tone)
+                )
         }
     }
 
-    /// Per-material field binding. Reading falls back to the built-in preset;
-    /// writing creates a user override entry (clamped by normalization).
-    private func doubleField(name: String, _ keyPath: WritableKeyPath<Material, Double>) -> Binding<Double> {
+    // MARK: - Advanced Section
+
+    private var advancedSection: some View {
+        FineTuneSection(isExpanded: $showAdvanced) {
+                    FriendlySlider(
+                        title: L("Soft response", "柔化响应"),
+                        info: L("Temporal smoothing of the relief signal (crisp transients vs soft body).", "平滑表面起伏，调整瞬间反馈的锐利程度。"),
+                        leftLabel: L("Crisp", "清脆"),
+                        rightLabel: L("Soft", "柔和"),
+                        value: binding(\.softResponse)
+                    )
+
+                            FriendlySlider(
+                        title: L("Minimum force", "最小压力"),
+                        info: L("App force units — relief below this stays silent.", "低于该阈值时不提供反馈。"),
+                        leftLabel: L("Low threshold", "低阈值"),
+                        rightLabel: L("High threshold", "高阈值"),
+                        value: mappedMinForce
+                    )
+
+                            FriendlySlider(
+                        title: L("Maximum force", "最大压力"),
+                        info: L("App force reference for full-scale strength.", "达到最大触感强度所需的压力。"),
+                        leftLabel: L("Sensitive", "灵敏"),
+                        rightLabel: L("Firm", "较重"),
+                        value: mappedMaxForce
+                    )
+        }
+    }
+
+    private var mappedMinForce: Binding<Double> {
         Binding(
-            get: {
-                let m = settings.materialOverrides[name]
-                    ?? Material.preset(named: name) ?? .felt
-                return m[keyPath: keyPath]
-            },
-            set: { val in
-                store.updateSurfaceFeel {
-                    var m = $0.materialOverrides[name]
-                        ?? Material.preset(named: name) ?? .felt
-                    m[keyPath: keyPath] = val
-                    $0.materialOverrides[name] = m
-                }
+            get: { (settings.minForce - 0.10) / 18.90 },
+            set: { norm in
+                let val = 0.10 + norm * 18.90
+                store.updateSurfaceFeel { $0.minForce = val }
+            }
+        )
+    }
+
+    private var mappedMaxForce: Binding<Double> {
+        Binding(
+            get: { (settings.maxForce - 0.10) / 18.90 },
+            set: { norm in
+                let val = 0.10 + norm * 18.90
+                store.updateSurfaceFeel { $0.maxForce = val }
             }
         )
     }
 
     // MARK: - Helpers
 
-    private func tunedMaterial(name: String, base: Material) -> Material {
-        settings.materialOverrides[name] ?? base
-    }
-
-    private func displayName(for name: String) -> String {
-        switch name {
-        case "glass":  return L("Glass", "玻璃")
-        case "felt":   return L("Felt", "毛毡")
-        case "paper":  return L("Paper", "纸张")
-        case "wood":   return L("Wood", "木纹")
-        case "sand":   return L("Sand", "细沙")
-        case "boucle": return L("Bouclé", "圈圈绒")
-        default:       return name.capitalized
-        }
-    }
-
-    private func blurb(for name: String) -> String {
-        switch name {
-        case "glass":  return L("Sparse whisper — a polished surface", "稀疏轻柔，如抛光玻璃表面")
-        case "felt":   return L("Dense and soft — the default", "细腻柔软，默认材质")
-        case "paper":  return L("Dry rasp", "干爽轻微的纸面摩擦感")
-        case "wood":   return L("Regular grain, a knot every 8th tick", "规律木纹，每 8 步带轻微木结感")
-        case "sand":   return L("Coarse and irregular", "颗粒粗犷且略带随机感")
-        case "boucle": return L("Lumpy — tick clusters with gaps", "簇状凹凸，带有明显停顿间隔")
-        default:       return ""
-        }
-    }
-
-    /// Plays the material's strength cycle as a short haptic burst.
-    /// Silent unless the master haptic toggle is on.
-    private func playPreview(material: Material) {
-        guard masterHapticsOn else { return }
-        let strengths = material.effectiveStrengths
-        for i in 0..<12 {
-            let s = strengths[i % strengths.count]
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Double(i) * 0.07) {
-                HapticEngine.shared.pulse(s)
-            }
-        }
-    }
-
-    private func explainer(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// MARK: - TextureStrip
-// ─────────────────────────────────────────────────────────────────────────────
-
-private struct TextureStrip: View {
-    let material: Material
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 3) {
-            ForEach(0..<12, id: \.self) { i in
-                let s = material.effectiveStrengths[i % material.effectiveStrengths.count]
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor.opacity(0.75))
-                    .frame(width: 4, height: barHeight(for: s))
-            }
-        }
-        .frame(height: 30)
-        .padding(4)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color(nsColor: .controlBackgroundColor))
+    private func binding<T>(_ keyPath: WritableKeyPath<SurfaceFeelSettings, T>) -> Binding<T> {
+        Binding(
+            get: { store.surfaceFeel[keyPath: keyPath] },
+            set: { val in store.updateSurfaceFeel { $0[keyPath: keyPath] = val } }
         )
     }
 
-    private func barHeight(for s: HapticStrength) -> CGFloat {
-        switch s {
-        case .weak:   return 8
-        case .medium: return 16
-        case .strong: return 26
+}
+
+// ─────────────────────────────────────────────
+// MARK: - ResponseMapView
+// ─────────────────────────────────────────────
+
+/// The haptic response map: the material's relief field rendered as the
+/// renderer sees it. Brightness is force, pale bloom is softness, orange
+/// marks Strong Tap-eligible relief (h ≥ 0.85).
+/// Matches Feel My Mac's tactile canvas and interactive touch auditioning.
+private struct ResponseMapView: View {
+    let materialKey: String
+    let specLine: String
+    var onAuditionCell: ((Float, Float) -> Void)? = nil
+
+    @State private var hoverPoint: CGPoint? = nil
+    @State private var isTouching = false
+    @State private var lastCell: (Int, Int)? = nil
+    @State private var lastAuditionTime: CFAbsoluteTime = 0
+    @State private var lastAuditionLocation: CGPoint? = nil
+
+    private let canvasDimension: CGFloat = 300
+
+    private var displayName: String {
+        Material.displayName(for: materialKey)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header: Name + Subtitle on left, "Haptic response map" pill on right
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(displayName)
+                            .font(.title2.weight(.semibold))
+                        InfoButton(text: TextureArt.specCaption(for: materialKey) + "\n\n" + specLine)
+                    }
+                        .foregroundColor(.primary)
+                    Text(TextureArt.subtitle(for: materialKey))
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                    Text(L("Haptic response map", "触感分布图"))
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12))
+                .clipShape(Capsule())
+            }
+
+            // Interactive Texture Area Canvas (Centered 1:1 Square)
+            HStack {
+                Spacer()
+                ZStack {
+                    if let img = TextureArt.image(for: materialKey) {
+                        Image(nsImage: img)
+                            .interpolation(.none)
+                            .resizable()
+                            .aspectRatio(1, contentMode: .fit)
+                    } else {
+                        Color(red: 0.12, green: 0.13, blue: 0.18)
+                    }
+
+                    // Touch bloom halo overlay tracking finger or cursor
+                    if let p = hoverPoint {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    gradient: Gradient(colors: [
+                                        Color.white.opacity(0.55),
+                                        Color.white.opacity(0.20),
+                                        Color.clear
+                                    ]),
+                                    center: .center,
+                                    startRadius: 0,
+                                    endRadius: canvasDimension * 0.14
+                                )
+                            )
+                            .frame(width: canvasDimension * 0.28, height: canvasDimension * 0.28)
+                            .position(p)
+                            .allowsHitTesting(false)
+                            .blendMode(.plusLighter)
+                    }
+                }
+                .frame(width: canvasDimension, height: canvasDimension)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            isTouching = true
+                            let p = val.location
+                            let clampedX = min(max(p.x, 0), canvasDimension)
+                            let clampedY = min(max(p.y, 0), canvasDimension)
+                            hoverPoint = CGPoint(x: clampedX, y: clampedY)
+
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let dist: CGFloat
+                            if let lastLoc = lastAuditionLocation {
+                                dist = hypot(clampedX - lastLoc.x, clampedY - lastLoc.y)
+                            } else {
+                                dist = 999
+                            }
+
+                            let cellX = Int(clampedX / canvasDimension * 48)
+                            let cellY = Int(clampedY / canvasDimension * 48)
+                            let cellChanged = (lastCell?.0 != cellX || lastCell?.1 != cellY)
+
+                            // Rate limit auditions to smooth musical cadence (at least 38ms between notes, or ~8pt travel)
+                            if cellChanged && (dist >= 7.0 || now - lastAuditionTime >= 0.040) {
+                                lastCell = (cellX, cellY)
+                                lastAuditionLocation = CGPoint(x: clampedX, y: clampedY)
+                                lastAuditionTime = now
+                                let normX = Float(clampedX / canvasDimension)
+                                let normY = Float(clampedY / canvasDimension)
+                                onAuditionCell?(normX, normY)
+                            }
+                        }
+                        .onEnded { _ in
+                            isTouching = false
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                hoverPoint = nil
+                            }
+                            lastCell = nil
+                            lastAuditionLocation = nil
+                        }
+                )
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        let clampedX = min(max(location.x, 0), canvasDimension)
+                        let clampedY = min(max(location.y, 0), canvasDimension)
+                        hoverPoint = CGPoint(x: clampedX, y: clampedY)
+                    case .ended:
+                        if !isTouching {
+                            hoverPoint = nil
+                        }
+                    }
+                }
+                Spacer()
+            }
+
+
         }
+        .padding(.vertical, 8)
+    }
+}
+
+// ─────────────────────────────────────────────
+// MARK: - WaveformThumb
+// ─────────────────────────────────────────────
+
+/// Stylized waveform thumbnail for a sound profile card.
+private struct WaveformThumb: View {
+    let profile: SoundProfile
+
+    var body: some View {
+        Canvas { ctx, size in
+            let n = 72
+            var path = Path()
+            for i in 0..<n {
+                let t = Double(i) / Double(n - 1)
+                let v = sample(t)
+                let p = CGPoint(x: t * size.width,
+                                y: size.height / 2 - v * size.height * 0.42)
+                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            ctx.stroke(path, with: .color(Color.accentColor), lineWidth: 1.5)
+        }
+    }
+
+    private func sample(_ t: Double) -> Double {
+        switch profile {
+        case .tactile:
+            return (lcgNoise(Int(t * 1000), seed: 3) * 0.9) * exp(-t * 7)
+        case .tonal:
+            return sin(t * 22 * .pi) * exp(-t * 3.5)
+        case .rounded:
+            let attack = smoothstep(0, 0.3, t)
+            return sin(t * 14 * .pi) * attack * exp(-t * 3)
+        case .melodic:
+            let attack = smoothstep(0, 0.22, t)
+            let decay = exp(-t * 2.2)
+            let freq = 12.0 + 3.5 * t
+            return sin(t * freq * .pi) * attack * decay * 0.85
+        }
+    }
+
+    private func lcgNoise(_ i: Int, seed: Int) -> Double {
+        var s = UInt64(i &* 1103515245 &+ seed &+ 12345)
+        s = s &* 6364136223846793005 &+ 1442695040888963407
+        let w = UInt32(truncatingIfNeeded: s >> 32)
+        return Double(w) / Double(UInt32.max) * 2 - 1
+    }
+
+    private func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+        let t = min(max((x - e0) / (e1 - e0), 0), 1)
+        return t * t * (3 - 2 * t)
     }
 }

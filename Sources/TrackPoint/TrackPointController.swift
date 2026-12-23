@@ -109,6 +109,16 @@ final class TrackPointController {
             case .engaged(let id, _, _):       return id
             }
         }
+
+        /// The contact TrackPoint owns right now, or -1. Only the engaged
+        /// contact is muted from surface feel; arming / first-tap / rejected
+        /// contacts are still ordinary touches and keep their texture.
+        var engagedID: Int32 {
+            switch self {
+            case .engaged(let id, _, _): return id
+            default:                    return -1
+            }
+        }
     }
 
     /// Normalized multitouch coordinates stretch the short axis: on a ~1.6:1 pad
@@ -138,11 +148,14 @@ final class TrackPointController {
             if Settings.shared.debugLoggingEnabled, oldValue.diagnosticName != state.diagnosticName {
                 AppLogger.diagnostic("[TrackPoint] \(oldValue.diagnosticName) -> \(state.diagnosticName) session=\(lastSessionStart ?? 0)")
             }
-            let tracked = state.trackedID
-            if tracked != oldValue.trackedID { TouchTracker.trackPointAnchoredID = tracked }
             if case .rejected = state, let lastSessionStart {
                 TouchTracker.rejectTrackPointMotion(for: lastSessionStart)
             }
+            // Publish the ENGAGED id (not trackedID): arming / first-tap /
+            // rejected contacts are still ordinary touches and must keep
+            // their surface texture. Only an engaged stick owns its contact.
+            let engaged = state.engagedID
+            if engaged != oldValue.engagedID { TouchTracker.trackPointAnchoredID = engaged }
         }
     }
     private var lastSessionStart: TimeInterval?

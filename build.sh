@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────
 #  Glide — build.sh
 #  Compiles all Swift sources and produces Glide.app
-#  Compatible with macOS 13+ (Apple Silicon & Intel)
+#  Requires macOS 27 and Xcode 27
 #
 #  Usage:
 #    ./build.sh
@@ -273,7 +273,7 @@ for arch in "${ARCHS[@]}"; do
 
     clang \
         -O3 \
-        -target "$arch-apple-macosx13.0" \
+        -target "$arch-apple-macosx27.0" \
         -isysroot "$SDK_PATH" \
         -c \
         "$SCRIPT_DIR/Sources/Gestures/Components/GlideMultitouchBridge.c" \
@@ -284,7 +284,7 @@ for arch in "${ARCHS[@]}"; do
 
     clang \
         -O3 \
-        -target "$arch-apple-macosx13.0" \
+        -target "$arch-apple-macosx27.0" \
         -isysroot "$SDK_PATH" \
         -c \
         "$SCRIPT_DIR/Sources/Actions/Components/GlideWindowServerBridge.c" \
@@ -292,7 +292,7 @@ for arch in "${ARCHS[@]}"; do
 
     if swiftc \
         $SWIFT_OPT \
-        -target "$arch-apple-macosx13.0" \
+        -target "$arch-apple-macosx27.0" \
         -sdk "$SDK_PATH" \
         -import-objc-header "$SCRIPT_DIR/Sources/App/Internal/Glide-Bridging-Header.h" \
         -framework Cocoa \
@@ -300,6 +300,7 @@ for arch in "${ARCHS[@]}"; do
         -framework IOKit \
         -framework CoreGraphics \
         -framework UniformTypeIdentifiers \
+        -framework AVFoundation \
         -o "$out" \
         "${SOURCES[@]}" \
         "$c_out" \
@@ -307,11 +308,9 @@ for arch in "${ARCHS[@]}"; do
         2>&1
     then
         BINARIES+=("$out")
-    elif [[ "$arch" == "$(uname -m)" ]]; then
-        echo "❌  Native $arch build failed"
-        exit 1
     else
-        echo "⚠️  Skipping optional $arch build on this machine"
+        echo "❌  $arch build failed"
+        exit 1
     fi
 done
 
@@ -440,14 +439,6 @@ How to install Glide
    - Double-click Glide. macOS says it was "Not Opened" - click Done.
    - Open System Settings -> Privacy & Security, scroll down to
      "Glide.app was blocked", and click "Open Anyway".
-
-   On macOS 14 or older you can instead right-click (Control-click)
-   Glide in Applications, choose "Open", then click "Open".
-
-   If an older Mac claims the app is "damaged", run this one line
-   in Terminal:
-
-       xattr -cr /Applications/Glide.app
 
 3. Open Glide from Applications. When prompted, grant Accessibility
    access in System Settings -> Privacy & Security -> Accessibility.

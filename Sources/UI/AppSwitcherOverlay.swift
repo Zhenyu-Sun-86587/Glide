@@ -576,69 +576,6 @@ private extension HorizontalAlignment {
     static let selectedAppCenter = HorizontalAlignment(SelectedAppCenter.self)
 }
 
-private struct TeardropShape: Shape {
-    var neckOffset: CGFloat = 0
-    var neckWidth: CGFloat = 16
-    var neckHeight: CGFloat = 20
-    var cornerRadius: CGFloat = GlideSwitcherMetrics.shelfSlabRadius
-
-    var animatableData: CGFloat {
-        get { neckOffset }
-        set { neckOffset = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let midX = rect.midX + neckOffset
-        let topY = rect.minY
-        let neckBottomY = rect.minY + neckHeight
-        let bottomY = rect.maxY
-        let leftX = rect.minX
-        let rightX = rect.maxX
-        
-        let safeMidX = min(rightX - cornerRadius, max(leftX + cornerRadius, midX))
-        
-        path.move(to: CGPoint(x: safeMidX - neckWidth / 2, y: topY))
-        
-        path.addCurve(
-            to: CGPoint(x: rightX, y: neckBottomY + cornerRadius),
-            control1: CGPoint(x: min(rightX, max(leftX, safeMidX + neckWidth / 2)), y: topY + neckHeight * 0.4),
-            control2: CGPoint(x: rightX, y: neckBottomY)
-        )
-        
-        path.addLine(to: CGPoint(x: rightX, y: bottomY - cornerRadius))
-        
-        path.addArc(
-            center: CGPoint(x: rightX - cornerRadius, y: bottomY - cornerRadius),
-            radius: cornerRadius,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-        
-        path.addLine(to: CGPoint(x: leftX + cornerRadius, y: bottomY))
-        
-        path.addArc(
-            center: CGPoint(x: leftX + cornerRadius, y: bottomY - cornerRadius),
-            radius: cornerRadius,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
-        )
-        
-        path.addLine(to: CGPoint(x: leftX, y: neckBottomY + cornerRadius))
-        
-        path.addCurve(
-            to: CGPoint(x: safeMidX - neckWidth / 2, y: topY),
-            control1: CGPoint(x: leftX, y: neckBottomY),
-            control2: CGPoint(x: min(rightX, max(leftX, safeMidX - neckWidth / 2)), y: topY + neckHeight * 0.4)
-        )
-        
-        path.closeSubpath()
-        return path
-    }
-}
-
 private struct AppSwitcherOverlayView: View {
     @ObservedObject var model: AppSwitcherOverlayModel
     /// Held, not observed. Subscribing here would put every arriving preview back
@@ -646,7 +583,6 @@ private struct AppSwitcherOverlayView: View {
     let thumbnails: SwitcherThumbnailStore
     let backdrop: LiquidGlassBackdropView
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     /// Whether selection changes should spring. Opt-in (off by default) because the
     /// springs re-render the whole panel every frame they run and overlap across
@@ -655,10 +591,6 @@ private struct AppSwitcherOverlayView: View {
     /// gesture is active, and the setting can't change mid-gesture.
     private var animate: Bool { Settings.shared.appSwitcher.animationsEnabled && !reduceMotion }
 
-    /// macOS 26 and later draw the switcher's surface with real Liquid Glass, placed
-    /// behind this view by `backdrop`. Older systems keep the SwiftUI material and its
-    /// metaball mask, so nothing about them changes.
-    private let usesNativeGlass = LiquidGlass.isAvailable
     private static let panelSpace = "glideSwitcherPanel"
 
     var body: some View {
@@ -667,27 +599,7 @@ private struct AppSwitcherOverlayView: View {
             if !model.items.isEmpty {
                 GeometryReader { geo in
                     ZStack {
-                        if !usesNativeGlass {
-                            panelBackground
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .mask {
-                                    Canvas { context, size in
-                                        context.addFilter(.alphaThreshold(min: 0.5, color: .black))
-                                        context.addFilter(.blur(radius: 24))
-                                        context.drawLayer { ctx in
-                                            if let resolved = context.resolveSymbol(id: "layout") {
-                                                ctx.draw(resolved, at: CGPoint(x: size.width / 2, y: size.height / 2))
-                                            }
-                                        }
-                                    } symbols: {
-                                        layoutStructure(isMask: true)
-                                            .frame(width: geo.size.width, height: geo.size.height)
-                                            .tag("layout")
-                                    }
-                                }
-                        }
-
-                        layoutStructure(isMask: false)
+                        layoutStructure
                             .frame(width: geo.size.width, height: geo.size.height)
                     }
                     .coordinateSpace(name: Self.panelSpace)
@@ -729,7 +641,7 @@ private struct AppSwitcherOverlayView: View {
     }
 
     @ViewBuilder
-    private func layoutStructure(isMask: Bool) -> some View {
+    private var layoutStructure: some View {
         ZStack(alignment: Alignment(horizontal: .center, vertical: .appSwitcherRailCenter)) {
             Color.clear
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -739,46 +651,21 @@ private struct AppSwitcherOverlayView: View {
                 }
 
             VStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    if isMask {
-                        appRail.hidden()
-                    } else {
-                        appRail
-                    }
-                }
+                appRail
                 .padding(.horizontal, GlideSwitcherMetrics.railPaddingHorizontal)
                 .padding(.vertical, GlideSwitcherMetrics.railPaddingVertical)
-                .background {
-                    if isMask {
-                        Color.black.clipShape(
-                            RoundedRectangle(cornerRadius: GlideSwitcherMetrics.railSlabRadius, style: .continuous)
-                        )
-                    }
-                }
                 .glassSlab(
                     id: 0,
                     cornerRadius: GlideSwitcherMetrics.railSlabRadius,
-                    in: Self.panelSpace,
-                    enabled: usesNativeGlass && !isMask
+                    in: Self.panelSpace
                 )
                 .alignmentGuide(.appSwitcherRailCenter) { d in d[VerticalAlignment.center] }
 
                 if (model.selectedApp?.windows.count ?? 0) > 1 {
-                    Group {
-                        if isMask {
-                            windowSection.hidden()
-                        } else {
-                            windowSection
-                        }
-                    }
+                    windowSection
                     .padding(.top, 24)
                     .padding(.horizontal, GlideSwitcherMetrics.shelfPadding)
                     .padding(.bottom, GlideSwitcherMetrics.shelfPadding)
-                    .background {
-                        if isMask {
-                            Color.black.clipShape(TeardropShape(neckOffset: 0))
-                        }
-                    }
                     // Inside the offset, not outside it. `.offset` translates rendering
                     // without changing layout, and a `.background` attached after it
                     // composes outside the translation — so a slab reported there sits
@@ -786,8 +673,7 @@ private struct AppSwitcherOverlayView: View {
                     .glassSlab(
                         id: 1,
                         cornerRadius: GlideSwitcherMetrics.shelfSlabRadius,
-                        in: Self.panelSpace,
-                        enabled: usesNativeGlass && !isMask
+                        in: Self.panelSpace
                     )
                     .offset(x: selectedAppOffset)
                     .transition(
@@ -851,16 +737,6 @@ private struct AppSwitcherOverlayView: View {
                 )
             }
             windowOverflowSummary
-        }
-    }
-
-    // footer removed to match native macOS UI
-    @ViewBuilder
-    private var panelBackground: some View {
-        if reduceTransparency {
-            Color(nsColor: .windowBackgroundColor)
-        } else {
-            Rectangle().fill(.thickMaterial)
         }
     }
 

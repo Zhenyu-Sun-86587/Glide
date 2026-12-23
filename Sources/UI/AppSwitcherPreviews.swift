@@ -1,11 +1,12 @@
 import Cocoa
 import CoreGraphics
+import ScreenCaptureKit
 
 /// Window previews for the switcher overlay: capture, downscale, and the cache
 /// the overlay reads on every selection step. Kept apart from the views so the
 /// capture rules can be exercised on their own.
 
-final class AppSwitcherPreviewCaptureTask {
+final class AppSwitcherPreviewCaptureTask: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
@@ -40,10 +41,6 @@ enum AppSwitcherPreviewProvider {
         var lastAccess: TimeInterval
     }
 
-    private static let captureQueue = DispatchQueue(
-        label: "com.glide.app-switcher-previews",
-        qos: .userInitiated
-    )
     private static let cacheLock = NSLock()
     private static var cache: [CGWindowID: CacheEntry] = [:]
     static let cacheLifetime: TimeInterval = 60
@@ -145,23 +142,41 @@ enum AppSwitcherPreviewProvider {
         guard !targets.isEmpty else { return nil }
 
         let task = AppSwitcherPreviewCaptureTask()
-        captureQueue.async {
+        // One shareable-window query per uncached batch. Ask ScreenCaptureKit
+        // for thumbnail-sized buffers, never full-resolution desktop frames.
+        let candidates = targets.filter { cachedImage(for: $0) == nil }
+        guard !candidates.isEmpty else { return nil }
+        Task.detached(priority: .userInitiated) {
+            guard !task.isCancelled, let content = try? await SCShareableContent.excludingDesktopWindows(
+                true, onScreenWindowsOnly: false
+            ), !task.isCancelled else { return }
+            let byID = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+
             var deferredImages: [CGWindowID: NSImage] = [:]
-            for (index, target) in targets.enumerated() {
+            for (index, target) in candidates.enumerated() {
                 guard !task.isCancelled else { return }
                 if cachedImage(for: target) != nil { continue }
 
-                guard let captured = CGWindowListCreateImage(
-                    .null,
-                    .optionIncludingWindow,
-                    target.windowID,
-                    [.boundsIgnoreFraming, .nominalResolution]
-                ) else {
+                guard let window = byID[target.windowID],
+                      window.owningApplication?.processID == target.processIdentifier else {
                     markUnavailable(target.windowID)
                     continue
                 }
-                guard !task.isCancelled else { return }
-                guard let thumbnail = resized(captured, maximumDimension: 384) else { continue }
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                let size = filter.contentRect.size
+                guard size.width > 0, size.height > 0 else { continue }
+                let scale = min(1, 384 / max(size.width, size.height))
+                let config = SCStreamConfiguration()
+                config.width = max(1, Int((size.width * scale).rounded()))
+                config.height = max(1, Int((size.height * scale).rounded()))
+                config.showsCursor = false
+                config.ignoreShadowsSingleWindow = true
+                guard let thumbnail = try? await SCScreenshotManager.captureImage(
+                    contentFilter: filter, configuration: config
+                ) else {
+                    if !task.isCancelled { markUnavailable(target.windowID) }
+                    continue
+                }
                 guard !task.isCancelled else { return }
                 SwitcherDiagnostics.bump(.windowsCaptured)
 
@@ -182,7 +197,7 @@ enum AppSwitcherPreviewProvider {
             }
 
             if !deferredImages.isEmpty, !task.isCancelled {
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [deferredImages] in
                     guard !task.isCancelled else { return }
                     completion(deferredImages)
                 }
@@ -236,35 +251,5 @@ enum AppSwitcherPreviewProvider {
         cacheLock.lock()
         unavailable.insert(windowID)
         cacheLock.unlock()
-    }
-
-    private static func resized(_ image: CGImage, maximumDimension: Int) -> CGImage? {
-        let longest = max(image.width, image.height)
-        guard longest > maximumDimension else { return image }
-        let scale = CGFloat(maximumDimension) / CGFloat(longest)
-        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
-        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
-        // A window capture arrives as premultiplied BGRA in the display's colour
-        // space. Asking for RGBA in device RGB — as this used to — made the
-        // downscale a channel swizzle and a colour conversion as well as a
-        // resample, on the largest image the switcher ever touches. Matching the
-        // source on both counts leaves only the resample.
-        let sourceSpace = image.colorSpace
-        let space = (sourceSpace?.model == .rgb ? sourceSpace : nil)
-            ?? CGColorSpace(name: CGColorSpace.sRGB)
-            ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: space,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-        context.interpolationQuality = .medium
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return context.makeImage()
     }
 }

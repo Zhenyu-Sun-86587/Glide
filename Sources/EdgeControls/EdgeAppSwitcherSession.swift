@@ -109,7 +109,7 @@ final class EdgeAppSwitcherSession {
                 WindowTargeting.shared.activateSwitcherWindow(firstWindow, in: selectedApp)
             } else {
                 selectedApp?.unhide()
-                selectedApp?.activate(options: .activateIgnoringOtherApps)
+                selectedApp?.activate(options: [])
             }
         } else if hasNativeCmdTabDown {
             KeyboardEmulator.shared.sendKey(0x37, []) // Cmd up

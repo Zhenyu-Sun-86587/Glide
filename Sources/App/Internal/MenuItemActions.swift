@@ -37,7 +37,7 @@ enum MenuItemCatalog {
             )
         }
 
-        app.activate(options: [.activateIgnoringOtherApps])
+        app.activate(options: [])
         try? await Task.sleep(nanoseconds: 250_000_000)
 
         let processName = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
@@ -302,7 +302,7 @@ enum MenuItemExecutor {
             return
         }
 
-        app.activate(options: [.activateIgnoringOtherApps])
+        app.activate(options: [])
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
 
         let pid = app.processIdentifier

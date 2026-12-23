@@ -413,9 +413,11 @@ struct GestureRule: Codable, Identifiable, Equatable {
     var shortcutName: String?
     /// Script text for `.runShellCommand` / `.runAppleScript`.
     var script: String?
-    /// Per-gesture haptic override. nil → automatic (pattern assigned to the
-    /// action's category in Preferences › General › Haptics).
+    /// Per-gesture haptic override. nil → the Tuning cell for this gesture
+    /// kind × finger count, else automatic (see `Haptic.patternForRule`).
     var hapticPattern: HapticPattern?
+    /// Per-gesture intensity override, 0…1. nil → the Tuning cell's level.
+    var hapticIntensity: Double?
     /// Allows turning individual gestures on/off without deleting or altering them.
     var isEnabled: Bool             = true
     /// New rules start as drafts until configured in the editor.
@@ -871,6 +873,17 @@ struct EdgeControlsSettings: Codable, Equatable {
     var bottomEdge: EdgeAction = .none
     var leftEdge: EdgeAction = .brightness
     var rightEdge: EdgeAction = .volume
+
+    var splitTop: Bool = false
+    var splitBottom: Bool = false
+    var splitLeft: Bool = false
+    var splitRight: Bool = false
+
+    var topEdgeSecondary: EdgeAction = .none
+    var bottomEdgeSecondary: EdgeAction = .none
+    var leftEdgeSecondary: EdgeAction = .none
+    var rightEdgeSecondary: EdgeAction = .none
+
     var marginMm: Double = 12.0
 
     /// How far a finger must travel along an edge before the gesture commits.
@@ -892,7 +905,7 @@ struct EdgeControlsSettings: Codable, Equatable {
     /// Whether an edge scroll keeps gliding after the finger lifts.
     var scrollMomentum: Bool = true
 
-    static let marginMmRange: ClosedRange<Double> = 3.0...30.0
+    static let marginMmRange: ClosedRange<Double> = 3.0...35.0
     static let scrollSpeedRange: ClosedRange<Double> = 5.0...80.0
     static let activationTravelMmRange: ClosedRange<Double> = 2.0...15.0
 
@@ -904,10 +917,41 @@ struct EdgeControlsSettings: Codable, Equatable {
         return n
     }
 
-    /// Whether any edge is currently assigned to scrolling — drives whether the
+    func isSplit(_ edge: TrackpadPhysicalEdge) -> Bool {
+        switch edge {
+        case .top: return splitTop
+        case .bottom: return splitBottom
+        case .left: return splitLeft
+        case .right: return splitRight
+        }
+    }
+
+    func primaryAction(for edge: TrackpadPhysicalEdge) -> EdgeAction {
+        switch edge {
+        case .top: return topEdge
+        case .bottom: return bottomEdge
+        case .left: return leftEdge
+        case .right: return rightEdge
+        }
+    }
+
+    func secondaryAction(for edge: TrackpadPhysicalEdge) -> EdgeAction {
+        switch edge {
+        case .top: return topEdgeSecondary
+        case .bottom: return bottomEdgeSecondary
+        case .left: return leftEdgeSecondary
+        case .right: return rightEdgeSecondary
+        }
+    }
+
+    /// Whether any edge or half is currently assigned to scrolling — drives whether the
     /// scroll-specific tuning is worth showing.
     var usesScroll: Bool {
-        topEdge == .scroll || bottomEdge == .scroll || leftEdge == .scroll || rightEdge == .scroll
+        topEdge == .scroll || bottomEdge == .scroll || leftEdge == .scroll || rightEdge == .scroll ||
+        (splitTop && topEdgeSecondary == .scroll) ||
+        (splitBottom && bottomEdgeSecondary == .scroll) ||
+        (splitLeft && leftEdgeSecondary == .scroll) ||
+        (splitRight && rightEdgeSecondary == .scroll)
     }
 }
 
@@ -968,6 +1012,10 @@ struct GestureTuning: Codable, Equatable {
     /// bottom; trimming the other three edges just shrinks the usable pad and
     /// makes swipes that start near the rim die for no reason.
     var edgeMargin:                 EdgeMargin   = EdgeMargin(left: 0, right: 0, top: 0, bottom: 0.19)
+    /// Pressure needed for a 3/4/5-finger click (see `ClickPressure`). 0 = native.
+    var clickPressure: [Float] = [ClickPressure.clickDefault, ClickPressure.clickDefault, ClickPressure.clickDefault]
+    /// Pressure needed for a 3/4/5-finger force click. 1.0 = native.
+    var forcePressure: [Float] = [ClickPressure.forceDefault, ClickPressure.forceDefault, ClickPressure.forceDefault]
 
     init() {}
 
@@ -1010,6 +1058,21 @@ struct GestureTuning: Codable, Equatable {
         edgeMarginEnabled         = try c.decodeIfPresent(Bool.self,         forKey: .edgeMarginEnabled)         ?? true
         edgeMargin                = try c.decodeIfPresent(EdgeMargin.self,   forKey: .edgeMargin)
                                     ?? EdgeMargin(left: 0, right: 0, top: 0, bottom: 0.19)
+        clickPressure             = (try? c.decodeIfPresent([Float].self, forKey: .clickPressure)).flatMap { $0 }
+                                    ?? [ClickPressure.clickDefault, ClickPressure.clickDefault, ClickPressure.clickDefault]
+        forcePressure             = (try? c.decodeIfPresent([Float].self, forKey: .forcePressure)).flatMap { $0 }
+                                    ?? [ClickPressure.forceDefault, ClickPressure.forceDefault, ClickPressure.forceDefault]
+    }
+
+    /// Threshold for `fingers` (clamped to 3…5), tolerant of a short stored array.
+    func clickThreshold(fingers: Int) -> Float {
+        let i = ClickPressure.index(fingers: fingers)
+        return clickPressure.indices.contains(i) ? clickPressure[i] : ClickPressure.clickDefault
+    }
+
+    func forceThreshold(fingers: Int) -> Float {
+        let i = ClickPressure.index(fingers: fingers)
+        return forcePressure.indices.contains(i) ? forcePressure[i] : ClickPressure.forceDefault
     }
 }
 
@@ -1041,6 +1104,10 @@ final class Settings {
     private var _windowTargeting: WindowTargetingMode = .focusedThenCursor
     private var _hapticFeedback:  Bool                = true
     private var _hapticAssignments: [HapticEvent: HapticPattern] = HapticEvent.defaultAssignments
+    /// Haptic intensities, 0…1, keyed by HapticEvent rawValue or `Haptic.cellKey`.
+    private var _hapticLevels: [String: Double] = [:]
+    /// Tuning-cell patterns keyed by `Haptic.cellKey`; missing = Automatic.
+    private var _gestureHaptics: [String: HapticPattern] = [:]
     /// Guards `_surfaceFeel` — the multitouch thread reads it through
     /// TouchTracker's snapshot cache (same pattern as `_tuning`).
     private let surfaceFeelLock = NSLock()
@@ -1104,6 +1171,7 @@ final class Settings {
         get { _hapticFeedback }
         set {
             _hapticFeedback = newValue
+            MultitouchBridge.shared.updateClickFeedback()
             GlideConfigStore.shared.scheduleSave()
             SurfaceFeelEngine.settingsDidChange()
         }
@@ -1111,8 +1179,21 @@ final class Settings {
 
     var hapticAssignments: [HapticEvent: HapticPattern] {
         get { _hapticAssignments }
-        set { _hapticAssignments = newValue; GlideConfigStore.shared.scheduleSave() }
+        set { _hapticAssignments = newValue; MultitouchBridge.shared.updateClickFeedback(); GlideConfigStore.shared.scheduleSave() }
     }
+
+    var hapticLevels: [String: Double] {
+        get { _hapticLevels }
+        set { _hapticLevels = newValue.mapValues { min(max($0, 0), 1) }; GlideConfigStore.shared.scheduleSave() }
+    }
+
+    var gestureHaptics: [String: HapticPattern] {
+        get { _gestureHaptics }
+        set { _gestureHaptics = newValue; MultitouchBridge.shared.updateClickFeedback(); GlideConfigStore.shared.scheduleSave() }
+    }
+
+    func hapticLevel(for key: String) -> Double { _hapticLevels[key] ?? HapticLevel.default }
+    func gestureHapticPattern(_ key: String) -> HapticPattern? { _gestureHaptics[key] }
 
     func hapticPattern(for event: HapticEvent) -> HapticPattern {
         _hapticAssignments[event] ?? event.defaultPattern
@@ -1132,21 +1213,13 @@ final class Settings {
         }
     }
 
-    /// Resolves which material plays for a gesture key, or nil for off.
-    /// Absent key → the global material. The P0 engine uses the global
-    /// material for unclaimed contacts; per-claim overrides land in P1.
+    /// Resolves which material plays — the single global material, or nil
+    /// when Surface Feel is off. (Per-gesture materials were removed; the
+    /// whole pad plays one material.)
     func surfaceMaterial(for gesture: String) -> Material? {
+        _ = gesture
         let s = surfaceFeel
         guard s.enabled else { return nil }
-        if let override = s.gestureMaterials[gesture]?.lowercased() {
-            switch override {
-            case "off":    return nil
-            case "global": return s.resolvedGlobalMaterial()
-            default:
-                guard let base = Material.preset(named: override) else { return nil }
-                return s.materialOverrides[override] ?? base
-            }
-        }
         return s.resolvedGlobalMaterial()
     }
 
@@ -1205,6 +1278,8 @@ final class Settings {
         tuningLock.lock(); _tuning = normalizedTuning; tuningLock.unlock()
         _windowTargeting = WindowTargetingMode(rawValue: config.preferences.windowTargeting) ?? .focusedThenCursor
         _hapticFeedback  = config.preferences.hapticFeedback
+        _hapticLevels    = config.hapticLevels.mapValues { min(max($0, 0), 1) }
+        _gestureHaptics  = config.gestureHaptics.compactMapValues(HapticPattern.init(rawValue:))
         _hapticAssignments = HapticEvent.defaultAssignments.merging(
             config.haptics.compactMap { key, value -> (HapticEvent, HapticPattern)? in
                 guard let event = HapticEvent(rawValue: key), let pattern = HapticPattern(rawValue: value) else { return nil }
@@ -1340,6 +1415,12 @@ final class Settings {
         n.edgeMargin.right  = clamp(n.edgeMargin.right)
         n.edgeMargin.top    = clamp(n.edgeMargin.top)
         n.edgeMargin.bottom = clamp(n.edgeMargin.bottom)
+        n.clickPressure = ClickPressure.fingerCounts.map {
+            n.clickThreshold(fingers: $0).clamped(to: ClickPressure.clickRange)
+        }
+        n.forcePressure = ClickPressure.fingerCounts.map {
+            n.forceThreshold(fingers: $0).clamped(to: ClickPressure.forceRange)
+        }
         return n
     }
 

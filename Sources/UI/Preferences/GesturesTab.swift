@@ -3,101 +3,111 @@ import SwiftUI
 // ─────────────────────────────────────────────
 // MARK: - GesturesTab
 //
-// Master–detail: searchable, filterable gesture list on the left,
-// full editor on the right. Rules can be renamed, duplicated, deleted.
+// Every trigger → action binding in one place: trackpad gestures grouped by
+// finger count, then global keyboard shortcuts. Searchable from the toolbar,
+// filterable by finger count; the editor sits on the right.
 // ─────────────────────────────────────────────
+
+/// What the gesture list shows.
+private enum RuleFilter: Hashable {
+    case all, fingers(Int), keyboard
+}
 
 struct GesturesTab: View {
     @EnvironmentObject var store: PreferencesStore
     @State private var selectedRule: GestureRule.ID? = nil
     @State private var searchText = ""
-    @State private var fingerFilter: Int? = nil      // nil = all
+    @State private var filter: RuleFilter = .all
     @State private var renameTarget: GestureRule.ID? = nil
     @State private var renameText = ""
 
-    private var visibleGroups: [(fingers: Int, rules: [GestureRule])] {
+    private func matches(_ rule: GestureRule) -> Bool {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return true }
+        return rule.localizedDisplayName.lowercased().contains(q)
+            || rule.action.localizedName.lowercased().contains(q)
+            || rule.direction.localizedName.lowercased().contains(q)
+            || rule.displayName.lowercased().contains(q)
+            || rule.action.rawValue.lowercased().contains(q)
+            || rule.direction.rawValue.lowercased().contains(q)
+            || (rule.triggerShortcut?.displayString.lowercased().contains(q) ?? false)
+    }
+
+    private var visibleGroups: [(fingers: Int, rules: [GestureRule])] {
+        if filter == .keyboard { return [] }
         return store.rulesGroupedByFingers().compactMap { group in
-            if let f = fingerFilter, group.fingers != f { return nil }
-            let rules = q.isEmpty ? group.rules : group.rules.filter {
-                $0.displayName.lowercased().contains(q)
-                || $0.localizedDisplayName.lowercased().contains(q)
-                || $0.action.rawValue.lowercased().contains(q)
-                || $0.action.localizedName.lowercased().contains(q)
-                || $0.direction.rawValue.lowercased().contains(q)
-                || $0.direction.localizedName.lowercased().contains(q)
-            }
+            if case .fingers(let f) = filter, group.fingers != f { return nil }
+            let rules = group.rules.filter(matches)
             return rules.isEmpty ? nil : (fingers: group.fingers, rules: rules)
         }
     }
 
+    private var visibleKeyboardRules: [GestureRule] {
+        switch filter {
+        case .all, .keyboard: return store.keyboardRules.filter(matches)
+        case .fingers:        return []
+        }
+    }
+
+    private var isEmpty: Bool { visibleGroups.isEmpty && visibleKeyboardRules.isEmpty }
+
     var body: some View {
-        let _ = store.language
         HSplitView {
             // ── Left: rule list ──
             VStack(spacing: 0) {
-                listHeader
+                Picker(L("Show", "显示"), selection: $filter) {
+                    Text(L("All", "全部")).tag(RuleFilter.all)
+                    ForEach(1...5, id: \.self) { n in
+                        Text("\(n)").tag(RuleFilter.fingers(n))
+                            .help(L("\(n)-finger gestures", "\(n) 指手势"))
+                    }
+                    Image(systemName: "keyboard").tag(RuleFilter.keyboard)
+                        .help(L("Keyboard shortcuts", "键盘快捷键"))
+                        .accessibilityLabel(L("Keyboard shortcuts", "键盘快捷键"))
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(10)
 
                 List(selection: $selectedRule) {
                     ForEach(visibleGroups, id: \.fingers) { group in
-                        Section {
+                        Section(L("\(group.fingers) Fingers", "\(group.fingers) 指")) {
                             ForEach(group.rules) { rule in
                                 RuleRow(rule: rule)
                                     .tag(rule.id)
-                                    .contextMenu {
-                                        Button(L("Rename…", "重命名…")) { beginRename(rule) }
-                                        Button(L("Duplicate", "复制")) {
-                                            if let newID = store.duplicateRule(rule.id) { selectedRule = newID }
-                                        }
-                                        Divider()
-                                        Button(L("Delete", "删除"), role: .destructive) {
-                                            if selectedRule == rule.id { selectedRule = nil }
-                                            store.removeRule(rule.id)
-                                        }
-                                    }
+                                    .contextMenu { contextMenu(for: rule) }
                             }
-                        } header: {
-                            Label(
-                                group.fingers == 1
-                                    ? L("1 Finger", "单指")
-                                    : L("\(group.fingers) Fingers", "\(group.fingers) 指"),
-                                systemImage: "hand.raised"
-                            )
-                            .font(.caption.bold())
+                        }
+                    }
+                    if !visibleKeyboardRules.isEmpty {
+                        Section(L("Keyboard Shortcuts", "键盘快捷键")) {
+                            ForEach(visibleKeyboardRules) { rule in
+                                RuleRow(rule: rule)
+                                    .tag(rule.id)
+                                    .contextMenu { contextMenu(for: rule) }
+                            }
                         }
                     }
                 }
                 .listStyle(.inset)
-
-                if visibleGroups.isEmpty {
-                    listEmptyState
+                .overlay {
+                    if isEmpty { listEmptyState }
                 }
 
                 Divider()
 
                 HStack {
-                    Button {
-                        let id = store.addRule()
-                        searchText = ""; fingerFilter = nil
-                        selectedRule = id
-                    } label: {
-                        Label(L("Add Gesture", "添加手势"), systemImage: "plus")
-                    }
-                    .buttonStyle(.plain)
-                    .padding(8)
-
+                    addMenu
                     Spacer()
-
-                    let gestures = store.rules.filter { !$0.isDraft && !$0.isKeyboardBinding }
-                    let activeCount = gestures.filter(\.isActive).count
-                    let totalCount = gestures.count
-                    Text(L("\(activeCount) active · \(totalCount) total", "\(activeCount) 个生效 · 共 \(totalCount) 个"))
+                    Text(L("\(store.rules.filter(\.isActive).count) active · \(store.rules.filter { !$0.isDraft }.count) total", "已启用 \(store.rules.filter(\.isActive).count) 条，共 \(store.rules.filter { !$0.isDraft }.count) 条"))
                         .foregroundStyle(.secondary)
                         .font(.caption)
-                        .padding(8)
+                        .monospacedDigit()
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
             }
-            .frame(minWidth: 320, maxWidth: 400)
+            .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
 
             // ── Right: rule editor ──
             Group {
@@ -109,12 +119,16 @@ struct GesturesTab: View {
                     }, onDuplicate: {
                         if let newID = store.duplicateRule(id) { selectedRule = newID }
                     })
+                    .id(id)
                 } else {
-                    editorEmptyState
+                    EmptyHint(symbol: "hand.draw",
+                              title: L("No Gesture Selected", "未选择手势"),
+                              message: L("Pick a gesture or shortcut on the left, or add a new one.", "从左侧选择手势或快捷键，或添加新规则。"))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .searchable(text: $searchText, placement: .toolbar, prompt: L("Search gestures", "搜索手势"))
         .alert(L("Rename Gesture", "重命名手势"), isPresented: Binding(
             get: { renameTarget != nil },
             set: { if !$0 { renameTarget = nil } }
@@ -126,8 +140,44 @@ struct GesturesTab: View {
             }
             Button(L("Cancel", "取消"), role: .cancel) { renameTarget = nil }
         } message: {
-            Text(L("Give this gesture a name you'll recognize, like “Zoom out in Photos”. Leave empty to go back to the automatic name.",
-                   "为手势起一个易记的名字（如“在照片中缩小”），留空则恢复自动名称。"))
+            Text(L("Give this gesture a name you'll recognize, like “Zoom out in Photos”. Leave empty to go back to the automatic name.", "为手势起一个易记的名字（如“在照片中缩小”），留空则恢复自动名称。"))
+        }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button(L("Trackpad Gesture", "触控板手势")) { addGesture() }
+            Button(L("Keyboard Shortcut", "键盘快捷键")) { addShortcut() }
+        } label: {
+            Label(filter == .keyboard ? L("Add Shortcut", "添加快捷键") : L("Add Gesture", "添加手势"), systemImage: "plus")
+        } primaryAction: {
+            if filter == .keyboard { addShortcut() } else { addGesture() }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func addGesture() {
+        let id = store.addRule()
+        searchText = ""; filter = .all
+        selectedRule = id
+    }
+
+    private func addShortcut() {
+        searchText = ""
+        selectedRule = store.addHotkey()
+    }
+
+    @ViewBuilder
+    private func contextMenu(for rule: GestureRule) -> some View {
+        Button(L("Rename…", "重命名…")) { beginRename(rule) }
+        Button(L("Duplicate", "复制")) {
+            if let newID = store.duplicateRule(rule.id) { selectedRule = newID }
+        }
+        Divider()
+        Button(L("Delete", "删除"), role: .destructive) {
+            if selectedRule == rule.id { selectedRule = nil }
+            store.removeRule(rule.id)
         }
     }
 
@@ -136,180 +186,80 @@ struct GesturesTab: View {
         renameTarget = rule.id
     }
 
-    // MARK: List chrome
-
-    private var listHeader: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField(L("Search gestures", "搜索手势"), text: $searchText)
-                    .textFieldStyle(.plain)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(6)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
-
-            Picker("", selection: $fingerFilter) {
-                Text(L("All", "全部")).tag(Int?.none)
-                Text("1").tag(Int?.some(1))
-                Text("2").tag(Int?.some(2))
-                Text("3").tag(Int?.some(3))
-                Text("4").tag(Int?.some(4))
-                Text("5").tag(Int?.some(5))
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-        }
-        .padding(10)
-    }
-
     private var listEmptyState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: searchText.isEmpty ? "hand.draw" : "magnifyingglass")
-                .font(.title)
-                .foregroundStyle(.secondary)
-            Text(searchText.isEmpty ? L("No gestures yet", "还没有手势") : L("No matches", "没有匹配结果"))
-                .font(.headline)
-            Text(searchText.isEmpty
-                 ? L("Click Add Gesture to create your first one.", "点击左下角“添加手势”创建第一条规则。")
-                 : L("Try a different search or filter.", "请尝试更换关键词或指数组筛选。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var editorEmptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "hand.draw")
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary)
-            Text(L("No Gesture Selected", "未选择手势"))
-                .font(.title2)
-            Text(L("Select a gesture from the list or click + to add one.", "请从左侧列表选择手势，或点击 + 新增。"))
-                .foregroundStyle(.secondary)
+        Group {
+            if !searchText.isEmpty {
+                EmptyHint(symbol: "magnifyingglass", title: L("No Matches", "没有匹配的规则"),
+                          message: L("Try a different search or filter.", "请尝试更换关键词或指数组筛选。"))
+            } else if filter == .keyboard {
+                EmptyHint(symbol: "keyboard", title: L("No Keyboard Shortcuts", "暂无全局快捷键"),
+                          message: L("Add a global shortcut to run any Glide action from anywhere.", "添加全局快捷键，在任何应用中执行 Glide 操作。"))
+            } else {
+                EmptyHint(symbol: "hand.draw", title: L("No Gestures Yet", "尚无手势"),
+                          message: L("Click Add Gesture to create your first one.", "点击左下角“添加手势”创建第一条规则。"))
+            }
         }
     }
 }
 
 // MARK: - Rule Row
 
-struct TriggerBadge: View {
-    let rule: GestureRule
-
-    private var directionIcon: String { rule.direction.iconName }
-
-    private var modifierSymbol: String? {
-        guard rule.modifierFilter.requiresModifierHeld else { return nil }
-        switch rule.modifierFilter {
-        case .shiftHeld: return "⇧"
-        case .controlHeld: return "⌃"
-        case .optionHeld: return "⌥"
-        case .commandHeld: return "⌘"
-        default: return nil
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let mod = modifierSymbol {
-                Text(mod)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 22, minHeight: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                            .shadow(color: .black.opacity(0.2), radius: 0.5, y: 0.5)
-                    )
-            }
-
-            HStack(spacing: 4) {
-                if rule.isKeyboardBinding {
-                    if let shortcut = rule.triggerShortcut {
-                        Text(shortcut.displayString)
-                            .font(.system(size: 11, weight: .bold))
-                    } else {
-                        Text(L("Not Set", "未设置"))
-                            .font(.system(size: 11, weight: .bold))
-                    }
-                } else {
-                    Image(systemName: directionIcon)
-                        .font(.system(size: 11, weight: .bold))
-                    Text(rule.direction.localizedName)
-                        .font(.system(size: 11, weight: .bold))
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(Color.accentColor.opacity(0.15))
-            )
-            .foregroundStyle(Color.accentColor)
-        }
-    }
-}
-
 struct RuleRow: View {
     let rule: GestureRule
     @EnvironmentObject var store: PreferencesStore
 
-    private var subtitle: String {
+    private var modifierSymbol: String? {
+        switch rule.modifierFilter {
+        case .shiftHeld:   return "⇧"
+        case .controlHeld: return "⌃"
+        case .optionHeld:  return "⌥"
+        case .commandHeld: return "⌘"
+        default:           return nil
+        }
+    }
+
+    /// "⇧ Swipe Up · Fast · Safari" — the whole trigger in one readable line.
+    private var triggerLine: String {
         var parts: [String] = []
-        if rule.direction.supportsZone(forFingers: rule.fingers) && rule.zone != .any {
-            parts.append(rule.zone.localizedName)
+        if rule.isKeyboardBinding {
+            parts.append(rule.triggerShortcut?.displayString ?? L("No shortcut set", "未设置快捷键"))
+        } else {
+            parts.append([modifierSymbol, rule.direction.localizedName].compactMap { $0 }.joined(separator: " "))
+            if rule.direction.supportsZone(forFingers: rule.fingers) && rule.zone != .any { parts.append(rule.zone.localizedName) }
+            if rule.direction.hasSpeed && rule.speed != .any { parts.append(rule.speed.localizedName) }
         }
-        if rule.direction.hasSpeed && rule.speed != .any {
-            parts.append(rule.speed.localizedName)
-        }
-        if rule.appFilter != nil {
-            parts.append(store.appFilterLabel(for: rule.appFilter))
-        }
+        if rule.appFilter != nil { parts.append(store.appFilterLabel(for: rule.appFilter)) }
         return parts.joined(separator: " · ")
     }
 
     var body: some View {
-        let _ = store.language
-        HStack(spacing: 12) {
-            TriggerBadge(rule: rule)
-                .frame(width: 125, alignment: .leading)
+        HStack(spacing: 10) {
+            Image(systemName: rule.action.iconName)
+                .font(.body.weight(.medium))
+                .foregroundStyle(rule.isActive ? Color.accentColor : Color.secondary)
+                .frame(width: 28, height: 28)
+                .background((rule.isActive ? Color.accentColor : Color.secondary).opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityHidden(true)
 
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.tertiary)
-
-            HStack(spacing: 8) {
-                Image(systemName: rule.action.iconName)
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 20)
-                    .font(.system(size: 14))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(rule.localizedDisplayName)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(rule.localizedDisplayName)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    if !rule.isKeyboardBinding {
+                        Image(systemName: rule.direction.iconName)
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
                     }
+                    Text(triggerLine)
+                        .lineLimit(1)
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             HStack(spacing: 8) {
                 if store.isRuleShadowed(rule) {
@@ -340,9 +290,10 @@ struct RuleRow: View {
             }
         }
         .padding(.vertical, 4)
-        .opacity(rule.isActive ? 1 : 0.55)
+        .opacity(rule.isActive ? 1 : 0.6)
     }
 }
+
 
 // MARK: - Rule Editor
 
@@ -494,7 +445,7 @@ struct RuleEditor: View {
                                 }
                             }
                         }
-                        .onChange(of: rule.triggerShortcut) { _ in
+                        .onChange(of: rule.triggerShortcut) {
                             if rule.triggerIsRegisterable && rule.action != .doNothing {
                                 store.markRuleConfigured(rule.id)
                             }
@@ -657,16 +608,19 @@ struct RuleEditor: View {
                         primaryActionRows
                     }
 
-                    Picker(L("Haptic", "触感反馈"), selection: Binding<HapticPattern?>(
-                        get: { rule.hapticPattern },
-                        set: { newValue in
-                            rule.hapticPattern = newValue
-                            if let p = newValue { HapticEngine.shared.play(p) }
-                        })) {
-                        Text(L("Automatic (by action)", "自动（按动作类别）")).tag(HapticPattern?.none)
-                        Divider()
-                        ForEach(HapticPattern.allCases, id: \.self) { pattern in
-                            Text(pattern.localizedName).tag(HapticPattern?.some(pattern))
+                    HapticRow(
+                        title: L("Haptic", "触感反馈"),
+                        info: L("Overrides this gesture's haptic from Tuning › Haptics.", "仅为这条手势单独设置触感，覆盖调校中的默认值。"),
+                        automaticLabel: L("From Tuning", "跟随调校设置"),
+                        pattern: $rule.hapticPattern,
+                        level: Binding(get: { Haptic.levelForRule(rule) },
+                                       set: { rule.hapticIntensity = $0 }),
+                        resolved: { Haptic.patternForRule(rule) })
+                    if rule.hapticIntensity != nil {
+                        HStack {
+                            Spacer()
+                            Button(L("Use Tuning intensity", "使用调校中的力度")) { rule.hapticIntensity = nil }
+                                .controlSize(.small)
                         }
                     }
 
@@ -748,7 +702,7 @@ struct RuleEditor: View {
             }
             .formStyle(.grouped)
         }
-        .onChange(of: rule.id) { _ in
+        .onChange(of: rule.id) {
             showMenuPicker = false
             showConditions = false
         }
@@ -839,7 +793,7 @@ struct RuleEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: rule.customShortcut) { _ in
+            .onChange(of: rule.customShortcut) {
                 if rule.customShortcut?.isValid == true { store.markRuleConfigured(rule.id) }
             }
             .id(rule.id)
@@ -864,7 +818,7 @@ struct RuleEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: rule.shortcutName) { _ in
+            .onChange(of: rule.shortcutName) {
                 if !(rule.shortcutName ?? "").isEmpty { store.markRuleConfigured(rule.id) }
             }
             .id(rule.id)
@@ -886,7 +840,7 @@ struct RuleEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: rule.script) { _ in
+            .onChange(of: rule.script) {
                 if !(rule.script ?? "").isEmpty { store.markRuleConfigured(rule.id) }
             }
             .id(rule.id)

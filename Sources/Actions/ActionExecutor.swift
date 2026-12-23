@@ -37,6 +37,11 @@ final class ActionExecutor {
                  capturedWindow: AXUIElement? = nil,
                  capturedZoom: NativeZoomCapture = .resolveAtDispatch) {
         AppLogger.debug("[Action] \(action.rawValue)")
+        if GestureInputManager.isSecureInputActive {
+            AppLogger.debug("[ActionExecutor] Secure input active (PID \(GestureInputManager.currentSecureInputPID() ?? 0)) — bypassing action execution")
+            return
+        }
+        GestureEngine.shared.inputManager?.blockMomentumScroll()
         switch action {
 
         // App lifecycle

@@ -9,9 +9,15 @@ import Foundation
 /// multitouch thread reads (same pattern as the TrackPoint/Edge caches).
 struct SurfaceFeelSnapshot: Equatable {
     var enabled: Bool = false
+    var contactScope: SurfaceFeelContactScope = .both
+    /// Whether the General haptic master is on. When false but sound is on,
+    /// the layer still runs — ticks are heard, not felt.
+    var hapticsOn: Bool = true
     var material: Material = .felt
     var intensity: Double = 0.8
     var pressSizeScaling: Bool = true
+    /// Field-render parameters for the multitouch thread.
+    var render: TextureRenderParams = TextureRenderParams()
 }
 
 // ─────────────────────────────────────────────
@@ -46,12 +52,32 @@ enum SurfaceFeelEngine {
     /// setters — i.e. wherever the cached value can go stale.
     static func settingsDidChange() {
         let s = Settings.shared
+        let feel = s.surfaceFeel
+        let hapticsOn = s.hapticFeedbackEnabled
+        // The layer runs when either output channel is live. Sound is its
+        // own channel: it keeps playing when the General haptic master is
+        // off, so the tick path stays alive for audio-only texture.
+        var render = TextureRenderParams()
+        render.fieldKey = feel.material.lowercased()
+        render.roughness = feel.roughness
+        render.patternSpacing = feel.patternSpacing
+        render.minForce = feel.minForce
+        render.maxForce = feel.maxForce
+        render.softResponse = feel.softResponse
         TouchTracker.updateSurfaceFeelCache(SurfaceFeelSnapshot(
-            enabled: s.surfaceFeel.enabled && s.hapticFeedbackEnabled,
-            material: s.surfaceFeel.resolvedGlobalMaterial(),
-            intensity: s.surfaceFeel.intensity,
-            pressSizeScaling: s.surfaceFeel.pressSizeScaling
+            enabled: feel.enabled && (hapticsOn || feel.soundEnabled),
+            contactScope: feel.contactScope,
+            hapticsOn: hapticsOn,
+            material: feel.resolvedGlobalMaterial(),
+            intensity: feel.intensity,
+            pressSizeScaling: feel.pressSizeScaling,
+            render: render
         ))
+        TextureSound.shared.updateSettings(enabled: feel.enabled && feel.soundEnabled,
+                                           volume: feel.soundVolume,
+                                           materialKey: feel.material,
+                                           profile: feel.resolvedAudioProfile,
+                                           tone: feel.tone)
         MultitouchBridge.shared.updateMinimumContactCount()
     }
 
@@ -77,6 +103,9 @@ enum SurfaceFeelEngine {
             if GLDTGetSurfaceDimensions(&w, &h), w > 0, h > 0 {
                 mmPerUnitX = w
                 mmPerUnitY = h
+            } else {
+                mmPerUnitX = 157.8
+                mmPerUnitY = 97.8
             }
         }
         guard mmPerUnitX > 0 else { return }
@@ -87,12 +116,33 @@ enum SurfaceFeelEngine {
             let t = points[i]
             if t.state >= 3 && t.state <= 4 { active += 1 }
         }
+
+        let snapshot = ctx.snapshot
+
+        // Gate contacts based on user-configured scope:
+        // .cursor: only 1 finger (pointer movement)
+        // .scroll: only 2 fingers (scroll movement)
+        // .both: 1 finger pointer or 2 fingers scroll
+        let scopeMatches: Bool
+        switch snapshot.contactScope {
+        case .cursor:
+            scopeMatches = (active == 1)
+        case .scroll:
+            scopeMatches = (active == 2)
+        case .both:
+            scopeMatches = (active == 1 || active == 2)
+        }
+
+        guard scopeMatches else {
+            player.reset()
+            return
+        }
+
         // A lone contact while Edge Controls streams is the slider's finger
         // candidate — but only inside an active edge band; a lone finger
         // elsewhere on the pad is ordinary cursor work and keeps its texture.
         let edgeCandidate = ctx.edgeControlsStreaming && active == 1
 
-        let snapshot = ctx.snapshot
         player.beginFrame()
         for i in 0..<n {
             let t = points[i]
@@ -103,6 +153,8 @@ enum SurfaceFeelEngine {
                            mmPerUnitX: mmPerUnitX, mmPerUnitY: mmPerUnitY,
                            material: snapshot.material, intensity: snapshot.intensity,
                            pressSizeScaling: snapshot.pressSizeScaling,
+                           render: snapshot.render,
+                           hapticsOn: snapshot.hapticsOn,
                            timestamp: timestamp)
         }
         player.endFrame()

@@ -107,7 +107,10 @@ struct GestureAnimationView: View {
                 } else if reduceMotion || !windowAppearsActive {
                     staticGestureContent
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
+                    // Was `.animation(minimumInterval: 1/60)`: display-link driven,
+                    // so every screen refresh re-laid out the whole Preferences
+                    // window (~23% CPU) — and kept doing it in the background.
+                    TimelineView(PreviewSchedule(paused: !windowAppearsActive)) { context in
                         let time = context.date.timeIntervalSinceReferenceDate
                         let progress = (time.truncatingRemainder(dividingBy: cycleDuration)) / cycleDuration
                         animatedGestureContent(progress: progress)
@@ -884,5 +887,19 @@ struct GestureAnimationView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
+    }
+}
+
+/// 24 Hz on a plain timer while the window is active; one still frame otherwise.
+private struct PreviewSchedule: TimelineSchedule {
+    var paused: Bool
+
+    func entries(from start: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        if paused || mode == .lowFrequency { return AnyIterator([start].makeIterator()) }
+        var next = start
+        return AnyIterator {
+            defer { next += 1.0 / 24.0 }
+            return next
+        }
     }
 }

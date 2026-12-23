@@ -92,6 +92,8 @@ final class GestureInputManager {
     private var localDiscretePointerMonitor: Any?
     private var globalDiscreteDragMonitor: Any?
     var pressureMonitor: Any?
+    var lastClickTime: TimeInterval = 0
+    let clickCooldown: TimeInterval = 0.08
     var lastForceClickTime: TimeInterval = 0
     let forceCooldown: TimeInterval = 0.4
     /// Per-session deduplication for legacy stage-2 deep press observations across
@@ -103,20 +105,112 @@ final class GestureInputManager {
     func resetLegacyForceDedup() {
         seenLegacyForceSessions.removeAll(keepingCapacity: true)
         lastForceClickTime = 0
+        lastDownSession = nil
+        lastClickTime = 0
+        resetForceClickState()
+    }
+
+    var lockedCursorPosition: CGPoint?
+
+    private var momentumBlockUntil: TimeInterval = 0
+    private var momentumTimer: Timer?
+
+    var isMomentumScrollBlocked: Bool {
+        ProcessInfo.processInfo.systemUptime < momentumBlockUntil
+    }
+
+    func blockMomentumScroll(for duration: TimeInterval = 0.35) {
+        momentumBlockUntil = ProcessInfo.processInfo.systemUptime + duration
+        setSuppressionActive(true)
+        momentumTimer?.invalidate()
+        momentumTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            if TouchTracker.glideActiveTouches < 3 {
+                self.setSuppressionActive(false)
+            }
+        }
+    }
+
+    func cancelMomentumScrollBlock() {
+        momentumBlockUntil = 0
+        momentumTimer?.invalidate()
+        momentumTimer = nil
+        if TouchTracker.glideActiveTouches < 3 {
+            setSuppressionActive(false)
+        }
+    }
+
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    private static var _cachedSecureInputPID: pid_t? = nil
+    private static var _lastSecureInputCheck: TimeInterval = 0
+    private static let secureInputCheckInterval: TimeInterval = 0.5
+
+    static func currentSecureInputPID(forceRefresh: Bool = false) -> pid_t? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceRefresh && (now - _lastSecureInputCheck) < secureInputCheckInterval {
+            return _cachedSecureInputPID
+        }
+        _lastSecureInputCheck = now
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let pidNumber = dict["kCGSSessionSecureInputPID"] as? NSNumber else {
+            _cachedSecureInputPID = nil
+            return nil
+        }
+        let pid = pid_t(pidNumber.int32Value)
+        _cachedSecureInputPID = (pid > 0) ? pid : nil
+        return _cachedSecureInputPID
+    }
+
+    static var isSecureInputActive: Bool {
+        return currentSecureInputPID() != nil
     }
 
     init(engine: GestureEngine) {
         self.engine = engine
+        Self.enableBackgroundCursorControl()
+    }
+
+    private static func enableBackgroundCursorControl() {
+        typealias CGSConnectionID = Int32
+        guard let cgsHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) else { return }
+        defer { dlclose(cgsHandle) }
+        guard let symMain = dlsym(cgsHandle, "CGSMainConnectionID"),
+              let symSet = dlsym(cgsHandle, "CGSSetConnectionProperty") else { return }
+        typealias CGSMainConnectionIDFunc = @convention(c) () -> CGSConnectionID
+        typealias CGSSetConnectionPropertyFunc = @convention(c) (CGSConnectionID, CGSConnectionID, CFString, CFBoolean) -> Int32
+        let getMainCGS = unsafeBitCast(symMain, to: CGSMainConnectionIDFunc.self)
+        let setProp = unsafeBitCast(symSet, to: CGSSetConnectionPropertyFunc.self)
+        let cid = getMainCGS()
+        _ = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
     }
 
     func setupTaps() {
         setupSuppressionTap()
         setupClickObservationTap()
-        // The TrackPoint tap is created by setTrackPointSuppression the first time
-        // the stick engages — most users never own an event tap they never use.
+        setupTrackPointTap()
+        MultitouchBridge.shared.setButtonStateCallback { buttonState, _, _ in
+            // Hardware callbacks arrive off-main. Keep all click/pressure state
+            // on the same run loop as the HID taps and NSEvent monitors.
+            let now = ProcessInfo.processInfo.systemUptime
+            let generation = TouchTracker.currentBridgeGeneration()
+            DispatchQueue.main.async {
+                guard generation == TouchTracker.currentBridgeGeneration(),
+                      let im = GestureEngine.shared.inputManager, im.engine?.isRunning == true,
+                      !GestureInputManager.isSecureInputActive else { return }
+                if buttonState == 1, TouchTracker.glideActiveTouches >= 3 {
+                    TouchTracker.glideClickFingerCount = TouchTracker.glideActiveTouches
+                    im.handleClickDown(at: now)
+                } else if buttonState == 0 {
+                    im.releaseClick(at: now)
+                }
+            }
+        }
     }
 
     func teardownTaps() {
+        cancelMomentumScrollBlock()
+        GLDTSetButtonStateCallback(nil, nil)
         teardownSuppressionTap()
         teardownClickObservationTap()
         teardownTrackPointTap()
@@ -127,6 +221,7 @@ final class GestureInputManager {
                  | UInt64(NSEvent.EventTypeMask.pressure.rawValue)
                  | UInt64(1 << CGEventType.scrollWheel.rawValue)
                  | UInt64(1 << CGEventType.leftMouseDown.rawValue)
+                 | UInt64(1 << CGEventType.leftMouseUp.rawValue)
 
         suppressionTap = CGEvent.tapCreate(
             tap: .cghidEventTap,
@@ -142,11 +237,47 @@ final class GestureInputManager {
                     }
                     return nil
                 }
+                if GestureInputManager.isSecureInputActive {
+                    return Unmanaged.passUnretained(cgEvent)
+                }
                 if type == .leftMouseDown {
                     if TouchTracker.glideActiveTouches >= 3 {
                         TouchTracker.glideClickFingerCount = TouchTracker.glideActiveTouches
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if GestureEngine.shared.inputManager.handleClickDown(
+                            at: EventClock.uptime(raw: cgEvent.timestamp, received: now) ?? now, location: cgEvent.location) {
+                            return nil
+                        }
                     }
                     return Unmanaged.passUnretained(cgEvent)
+                }
+                if type == .leftMouseUp {
+                    if TouchTracker.glideActiveTouches >= 3 {
+                        let count = TouchTracker.getThreeFingerCount()
+                        let peak = TouchTracker.getSessionPeakActiveTouches()
+                        if TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            GestureEngine.shared.inputManager.releaseClick(at: EventClock.uptime(raw: cgEvent.timestamp, received: now) ?? now)
+                            return nil
+                        }
+                    }
+                    return Unmanaged.passUnretained(cgEvent)
+                }
+                let isScroll = type.rawValue == CGEventType.scrollWheel.rawValue
+                if isScroll {
+                    if TouchTracker.glideActiveTouches >= 3 {
+                        return nil
+                    }
+                    if let im = GestureEngine.shared.inputManager, im.isMomentumScrollBlocked {
+                        if let ns = NSEvent(cgEvent: cgEvent) {
+                            if ns.momentumPhase != [] {
+                                return nil
+                            }
+                            if ns.phase == .began {
+                                DispatchQueue.main.async { im.cancelMomentumScrollBlock() }
+                            }
+                        }
+                    }
                 }
                 if TouchTracker.glideActiveTouches >= 3 {
                     let im = GestureEngine.shared.inputManager!
@@ -171,15 +302,14 @@ final class GestureInputManager {
                     if !isScroll, let ns = NSEvent(cgEvent: cgEvent), ns.type == .pressure {
                         im.observePressure(ns, source: "HID-suppression", hidUptime: eventUptime, receipt: receipt)
                     }
-                    // Always swallow scroll at 3+ fingers so a 3-finger swipe can't
-                    // reach apps (e.g. scrub a video). In the zoom tap window, still
-                    // pass gesture-class events so the double-tap is recognized.
-                    if isScroll { return nil }
+                    // In the zoom tap window, still pass gesture-class events so the double-tap is recognized.
                     return im.tapWindowActive ? Unmanaged.passUnretained(cgEvent) : nil
                 }
                 return Unmanaged.passUnretained(cgEvent)
             },
             userInfo: nil)
+
+
 
         if let tap = suppressionTap {
             suppressionSource = CFMachPortCreateRunLoopSource(nil, tap, 0)
@@ -193,9 +323,10 @@ final class GestureInputManager {
     }
 
     func setSuppressionActive(_ active: Bool) {
-        guard active != suppressionEnabled, let tap = suppressionTap else { return }
-        suppressionEnabled = active
-        CGEvent.tapEnable(tap: tap, enable: active)
+        let shouldBeActive = active || isMomentumScrollBlocked
+        guard shouldBeActive != suppressionEnabled, let tap = suppressionTap else { return }
+        suppressionEnabled = shouldBeActive
+        CGEvent.tapEnable(tap: tap, enable: shouldBeActive)
     }
 
     func teardownSuppressionTap() {
@@ -226,6 +357,7 @@ final class GestureInputManager {
     // costs the pointer mode nothing.
 
     func setupTrackPointTap() {
+        guard trackPointTap == nil else { return }
         let mask = UInt64(1 << CGEventType.mouseMoved.rawValue)
                  | UInt64(1 << CGEventType.leftMouseDragged.rawValue)
                  | UInt64(1 << CGEventType.rightMouseDragged.rawValue)
@@ -249,6 +381,10 @@ final class GestureInputManager {
                 if cgEvent.getIntegerValueField(.eventSourceUserData) == CursorDriver.syntheticMarker {
                     return Unmanaged.passUnretained(cgEvent)
                 }
+                if let locked = GestureEngine.shared.inputManager?.lockedCursorPosition {
+                    CGWarpMouseCursorPosition(locked)
+                    return nil
+                }
                 return nil
             },
             userInfo: nil)
@@ -270,8 +406,14 @@ final class GestureInputManager {
         guard !active || engine?.isRunning == true else { return }
         if active {
             pointerSuppressionOwners.insert(owner)
+            if owner == .edgeControls && lockedCursorPosition == nil {
+                lockedCursorPosition = CGEvent(source: nil)?.location
+            }
         } else {
             pointerSuppressionOwners.remove(owner)
+            if owner == .edgeControls || pointerSuppressionOwners.isEmpty {
+                lockedCursorPosition = nil
+            }
         }
         applyPointerSuppression(!pointerSuppressionOwners.isEmpty)
     }
@@ -282,10 +424,13 @@ final class GestureInputManager {
         if active && trackPointTap == nil { setupTrackPointTap() }
         guard let tap = trackPointTap else { AppLogger.diagnostic("[Input] pointer suppression unavailable"); return }
         trackPointSuppressionEnabled = active
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(active ? 0 : 1))
         CGEvent.tapEnable(tap: tap, enable: active)
     }
 
     func teardownTrackPointTap() {
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        lockedCursorPosition = nil
         if let tap = trackPointTap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let src = trackPointSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
         if let tap = trackPointTap { CFMachPortInvalidate(tap) }
@@ -321,36 +466,8 @@ final class GestureInputManager {
                 if manager.observesDiscretePressure {
                     manager.observeHID(type: type, event: event, uptime: eventUptime, receipt: receipt)
                 }
-                guard type == .leftMouseDown else { return Unmanaged.passUnretained(event) }
-                let count = TouchTracker.getThreeFingerCount()
-                let peak = TouchTracker.getSessionPeakActiveTouches()
-                if TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) {
-                    // No app haptic here: a physical click already gives native
-                    // down/up feedback — adding one reads as a triple "crunch".
-                    let sample = eventUptime.flatMap { TouchTracker.discreteFrame(at: $0)?.frame }
-                    let downTime = eventUptime ?? receipt
-                    let ctx = TouchTracker.physicalSessionContext(at: downTime)
-                    let sessionGen = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
-                    let sessionStart = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
-                    let clickCX = ctx?.cx
-                    let clickCY = ctx?.cy
-                    let capturedZoom: NativeZoomCapture = GestureEngine.shared.hasActiveLegacyPressNativeZoomRule()
-                        ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: event.location)
-                        : .resolveAtDispatch
-                    DispatchQueue.main.async {
-                        let engine = GestureEngine.shared
-                        if engine.allowsLegacyPress(for: sample) {
-                            engine.processClick(
-                                fingerCount: count,
-                                downUptime: downTime,
-                                sessionBridgeGeneration: sessionGen,
-                                sessionStartUptime: sessionStart,
-                                cx: clickCX,
-                                cy: clickCY,
-                                capturedZoom: capturedZoom
-                            )
-                        }
-                    }
+                if type == .leftMouseDown, !GestureInputManager.isSecureInputActive {
+                    manager.handleClickDown(at: eventUptime ?? receipt, location: event.location)
                 }
                 return Unmanaged.passUnretained(event)
             },
@@ -443,6 +560,15 @@ final class GestureInputManager {
     }
 
     func installMonitors() {
+        if let km = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown], handler: { _ in
+            TouchTracker.recordKeyboardActivity()
+        }) { interactionMonitors.append(km) }
+
+        if let lkm = NSEvent.addLocalMonitorForEvents(matching: [.keyDown], handler: { event in
+            TouchTracker.recordKeyboardActivity()
+            return event
+        }) { interactionMonitors.append(lkm) }
+
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown, .otherMouseDown], handler: { [weak self] _ in
             self?.engine?.handleExternalInteraction()
         }) { interactionMonitors.append(m) }
@@ -479,7 +605,7 @@ final class GestureInputManager {
                 let session = sample.map { ($0.bridgeGeneration, $0.sessionStartUptime) }
                     ?? TouchTracker.physicalSessionKey(at: upTime)
                 DispatchQueue.main.async {
-                    self.engine?.flushPendingClick(
+                    self.engine?.processClickRelease(
                         at: upTime,
                         sessionBridgeGeneration: session?.0,
                         sessionStartUptime: session?.1
@@ -496,6 +622,15 @@ final class GestureInputManager {
             self?.observePressure(event, source: "AppKit-global", receipt: ProcessInfo.processInfo.systemUptime)
         }
         if let pm = pressureMonitor { interactionMonitors.append(pm) }
+
+        let appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            _ = GestureInputManager.currentSecureInputPID(forceRefresh: true)
+        }
+        workspaceObservers.append(appObserver)
     }
 
     func setDiscreteInputObservation(pressure: Bool, pressActions: Bool) {
@@ -597,9 +732,102 @@ final class GestureInputManager {
             }
             engine.observeDiscreteInput(.pressure(stage: event.stage, behavior: behavior), uptime: uptime, diagnose: transition)
         }
-        guard event.stage >= 2 else { return }
-        dispatchLegacyStage2(uptime: uptime, receipt: now, modifiers: CapturedModifiers(event.modifierFlags),
-                             cursorQuartzPoint: event.cgEvent?.location)
+        handlePressure(stage: event.stage, pressure: event.pressure, uptime: uptime,
+                       modifiers: CapturedModifiers(event.modifierFlags), location: event.cgEvent?.location)
+    }
+
+    private var pendingPressureClick: (fingers: Int, down: TimeInterval, fire: () -> Void)?
+    private var latestPressureLevel: Float = 0
+    private var lastPressureEventTime: TimeInterval = 0
+    private(set) var isForceClickLatched = false
+    private var lastDownSession: (generation: UInt64, start: TimeInterval)?
+    var isPressureClickPending: Bool { pendingPressureClick != nil }
+
+    func resetForceClickState() {
+        isForceClickLatched = false
+        resetPressureState()
+    }
+
+    func resetPressureState() {
+        pendingPressureClick = nil
+        latestPressureLevel = 0
+        lastPressureEventTime = 0
+    }
+
+    func cancelPendingPressureClick(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if time >= (pendingPressureClick?.down ?? lastPressureEventTime) { resetPressureState() }
+    }
+
+    private func releaseClick(at time: TimeInterval) {
+        let session = TouchTracker.physicalSessionKey(at: time)
+        DispatchQueue.main.async { [weak self] in
+            self?.engine?.processClickRelease(at: time, sessionBridgeGeneration: session?.bridgeGeneration,
+                                              sessionStartUptime: session?.sessionStartUptime)
+        }
+    }
+
+    @discardableResult
+    func handleClickDown(at time: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                         location: CGPoint? = nil) -> Bool {
+        guard let engine, engine.isRunning else { return false }
+        let count = TouchTracker.getThreeFingerCount()
+        let peak = TouchTracker.getSessionPeakActiveTouches()
+        guard TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) else { return false }
+        let sample = TouchTracker.discreteFrame(at: time)?.frame
+        guard engine.allowsLegacyPress(for: sample) else { return false }
+        let ctx = TouchTracker.physicalSessionContext(at: time)
+        let generation = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
+        let start = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
+        if let generation, let start {
+            if lastDownSession?.generation == generation, lastDownSession?.start == start { return true }
+            lastDownSession = (generation, start)
+        } else if time - lastClickTime <= clickCooldown { return true }
+        lastClickTime = time
+        engine.cancelHoldTimer()
+        let target: NativeZoomCapture = engine.hasActiveLegacyPressNativeZoomRule()
+            ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: location)
+            : .resolveAtDispatch
+        let fire: () -> Void = { [weak engine] in
+            DispatchQueue.main.async {
+                guard let engine, engine.allowsLegacyPress(for: sample),
+                      generation == nil || generation == TouchTracker.currentBridgeGeneration() else { return }
+                engine.processClick(fingerCount: count, downUptime: time, sessionBridgeGeneration: generation,
+                                    sessionStartUptime: start, cx: ctx?.cx, cy: ctx?.cy, capturedZoom: target)
+            }
+        }
+        if ClickPressure.shouldDeferClick(level: latestPressureLevel,
+                                           threshold: Settings.shared.tuning.clickThreshold(fingers: count),
+                                           secondsSincePressureEvent: time - lastPressureEventTime) {
+            pendingPressureClick = (count, time, fire)
+        } else {
+            fire()
+        }
+        return true
+    }
+
+    func handlePressure(stage: Int, pressure: Float, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                        modifiers: CapturedModifiers = CapturedModifiers([]), location: CGPoint? = nil) {
+        guard let engine, engine.isRunning else { return }
+        let ctx = TouchTracker.physicalSessionContext(at: uptime)
+        let count = ctx?.isClosed == true ? (ctx?.filteredCount ?? 0) : TouchTracker.getThreeFingerCount()
+        guard count >= 3 else { return }
+        let level = ClickPressure.level(stage: stage, pressure: pressure)
+        let tuning = Settings.shared.tuning
+        let threshold = tuning.forceThreshold(fingers: count)
+        if ctx?.isClosed != true, uptime >= lastPressureEventTime {
+            latestPressureLevel = level
+            lastPressureEventTime = uptime
+            if let pending = pendingPressureClick, uptime >= pending.down,
+               ClickPressure.clickReached(level: level, threshold: tuning.clickThreshold(fingers: pending.fingers)) {
+                pendingPressureClick = nil
+                pending.fire()
+            }
+            if ClickPressure.forceRearmed(level: level, threshold: threshold) { isForceClickLatched = false }
+            engine.updatePressureHaptic(level: level)
+        }
+        if ClickPressure.forceReached(level: level, threshold: threshold) {
+            dispatchLegacyStage2(uptime: uptime, modifiers: modifiers, cursorQuartzPoint: location)
+        }
     }
 
     /// Routes a stage-2+ pressure event to legacy 3+ finger Force Click dispatch.
@@ -635,10 +863,11 @@ final class GestureInputManager {
             if seenLegacyForceSessions.count >= 8 { seenLegacyForceSessions.removeFirst() }
             seenLegacyForceSessions.append((gen: g, start: s))
         } else {
-            guard receipt - lastForceClickTime > forceCooldown else { return }
+            guard !isForceClickLatched, receipt - lastForceClickTime > forceCooldown else { return }
             lastForceClickTime = receipt
         }
 
+        if ctx?.isClosed != true { isForceClickLatched = true }
         let sampleCentroid: (Float, Float)? = {
             guard let contacts = sample?.contacts, !contacts.isEmpty else { return nil }
             let sx = contacts.reduce(Float(0)) { $0 + $1.x }
@@ -675,6 +904,8 @@ final class GestureInputManager {
     func removeMonitors() {
         interactionMonitors.forEach { NSEvent.removeMonitor($0) }
         interactionMonitors.removeAll()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
         pressureMonitor = nil
         resetLegacyForceDedup()
         setDiscreteInputObservation(pressure: false, pressActions: false)

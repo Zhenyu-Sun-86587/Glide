@@ -26,7 +26,8 @@ final class MultitouchBridge {
         let context = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
         if GLDTStart(callback, context) {
             isRunning = true
-            AppLogger.diagnostic("[MT] Started C-Bridge")
+            updateMinimumContactCount()
+            AppLogger.debug("[MT] Started C-Bridge")
         } else {
             AppLogger.diagnostic("[MT] Failed to start C-Bridge. Status: \(GLDTGetLastStartStatus())")
         }
@@ -60,16 +61,38 @@ final class MultitouchBridge {
 
     /// Coordinates TrackPoint, Edge Controls, surface-feel, and active low-finger
     /// discrete gesture rule requirements so none overrides the other.
+    func updateClickFeedback() {
+        var mask: UInt32 = 0
+        if Settings.shared.hapticFeedbackEnabled {
+            for rule in Settings.shared.rules where rule.isActive && !rule.isKeyboardBinding &&
+                (3...5).contains(rule.fingers) && (rule.direction == .click || rule.direction == .forceClick) {
+                if Haptic.patternForRule(rule) != .none { mask |= 1 << rule.fingers }
+            }
+        }
+        GLDTSetClickFeedbackMask(mask)
+    }
+
     func updateMinimumContactCount() {
+        updateClickFeedback()
         let trackPointActive = Settings.shared.trackPoint.enabled
         let edgeControlsActive = Settings.shared.edgeControls.enabled && (
             Settings.shared.edgeControls.topEdge != .none ||
             Settings.shared.edgeControls.bottomEdge != .none ||
             Settings.shared.edgeControls.leftEdge != .none ||
-            Settings.shared.edgeControls.rightEdge != .none
+            Settings.shared.edgeControls.rightEdge != .none ||
+            (Settings.shared.edgeControls.splitTop && Settings.shared.edgeControls.topEdgeSecondary != .none) ||
+            (Settings.shared.edgeControls.splitBottom && Settings.shared.edgeControls.bottomEdgeSecondary != .none) ||
+            (Settings.shared.edgeControls.splitLeft && Settings.shared.edgeControls.leftEdgeSecondary != .none) ||
+            (Settings.shared.edgeControls.splitRight && Settings.shared.edgeControls.rightEdgeSecondary != .none)
         )
-        let surfaceFeelActive = Settings.shared.surfaceFeel.enabled
-        let existingFloor = (trackPointActive || edgeControlsActive || surfaceFeelActive) ? 1 : 3
+        let feel = Settings.shared.surfaceFeel
+        let surfaceFeelActive = feel.enabled && (
+            Settings.shared.hapticFeedbackEnabled || feel.soundEnabled
+        )
+        let surfaceFeelNeedsOne = surfaceFeelActive && (feel.contactScope == .both || feel.contactScope == .cursor)
+        let surfaceFeelNeedsTwo = surfaceFeelActive && feel.contactScope == .scroll
+
+        let existingFloor = (trackPointActive || edgeControlsActive || surfaceFeelNeedsOne) ? 1 : (surfaceFeelNeedsTwo ? 2 : 3)
         let caps = GestureRuleResolver.discreteGestureCapabilities()
         var radialMask: UInt32 = 0
         if caps.needsTwoFingerPinch { radialMask |= 1 << 2 }
@@ -85,5 +108,32 @@ final class MultitouchBridge {
         }
         GLDTSetMinimumContactCount(Int32(min(existingFloor, caps.minimumRequiredFingers ?? 3)), caps.isActive,
                                    radialMask, rotationMask, !caps.chords.isEmpty)
+    }
+    // MARK: - System Response Control
+
+    /// Hardware force response and Taptic actuator system feedback.
+    /// Setting this false silences the native physical click sound/vibration
+    /// so Glide can deliver pure synthesized haptics without crunch.
+    var isSystemResponseEnabled: Bool {
+        get { GLDTGetSystemResponseEnabled() }
+        set { _ = GLDTSetSystemResponseEnabled(newValue) }
+    }
+
+    // MARK: - Hardware Button State Callback
+
+    /// Connects to MultitouchSupport MTRegisterButtonStateCallback for zero-latency
+    /// mechanical/Taptic click detection.
+    func setButtonStateCallback(_ callback: @escaping GLDTButtonStateCallback) {
+        GLDTSetButtonStateCallback(callback, nil)
+    }
+
+    /// Last reported hardware button state (1 = pressed, 0 = released).
+    var lastButtonState: Int32 {
+        GLDTGetLastButtonState()
+    }
+
+    /// Sets the simulated button state for test harnesses.
+    func setLastButtonStateForTest(_ state: Int32) {
+        GLDTSetLastButtonStateForTest(state)
     }
 }

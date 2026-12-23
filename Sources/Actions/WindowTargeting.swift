@@ -87,7 +87,7 @@ final class WindowTargeting {
     func hideAppAtCursor(othersOnly: Bool = false) {
         guard let pid = pidAtLocation(NSEvent.mouseLocation) else { return }
         if othersOnly {
-            NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 KeyboardEmulator.shared.sendKey(0x04, [.maskCommand, .maskAlternate])
             }
@@ -102,7 +102,7 @@ final class WindowTargeting {
                 .first { $0.activationPolicy == .regular
                       && $0.processIdentifier != pid
                       && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }?
-                .activate(options: .activateIgnoringOtherApps)
+                .activate(options: [])
         }
     }
 
@@ -377,7 +377,7 @@ final class WindowTargeting {
             }
         }
         if let next = appWithVisible ?? apps.first {
-            next.activate(options: .activateIgnoringOtherApps)
+            next.activate(options: [])
         } else {
             NSApp.deactivate()
         }
@@ -439,7 +439,7 @@ final class WindowTargeting {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             NSWorkspace.shared.runningApplications
                 .first { $0.bundleIdentifier == "com.apple.finder" }?
-                .activate(options: .activateIgnoringOtherApps)
+                .activate(options: [])
         }
     }
 
@@ -472,7 +472,7 @@ final class WindowTargeting {
             if let pid = frontmostPID,
                let app = NSRunningApplication(processIdentifier: pid),
                !app.isTerminated {
-                app.activate(options: .activateIgnoringOtherApps)
+                app.activate(options: [])
             }
             // Clear work-item list when fully done.
             self.pendingRestoreWorkItems.removeAll()
@@ -1266,7 +1266,7 @@ final class WindowTargeting {
         if let window = windows(for: next.processIdentifier).first {
             focus(window: window)
         } else {
-            next.activate(options: .activateIgnoringOtherApps)
+            next.activate(options: [])
         }
     }
 
@@ -1284,7 +1284,7 @@ final class WindowTargeting {
         
         // Fallback if C-bridge fails or private API is unavailable
         if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: .activateIgnoringOtherApps)
+            app.activate(options: [])
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
     }
@@ -1556,7 +1556,7 @@ final class WindowTargeting {
         // WindowServer focus alone does not guarantee that macOS moves to the
         // target's Space, so it must never short-circuit this sequence.
         focus(window.element)
-        app.activate(options: .activateIgnoringOtherApps)
+        app.activate(options: [])
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
             guard let self else { return }
@@ -1671,7 +1671,7 @@ final class WindowTargeting {
                 _ = self.setAXBool(element, attribute: kAXMinimizedAttribute as CFString, value: false)
             }
             claim()
-            app.activate(options: .activateIgnoringOtherApps)
+            app.activate(options: [])
             if let windowID = window.windowID {
                 _ = GLDWFocusWindow(app.processIdentifier, windowID)
             }
@@ -2834,7 +2834,7 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
         let pid = target.pid
         DispatchQueue.main.async {
             guard shouldContinue() else { return }
-            NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [])
         }
     }
 

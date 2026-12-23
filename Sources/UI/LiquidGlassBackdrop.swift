@@ -40,21 +40,8 @@ enum LiquidGlass {
     /// The variant macOS uses for the Cmd-Tab panel.
     private static let commandTabVariant = 3
 
-    /// True when `NSGlassEffectView` exists, i.e. the switcher can drop its
-    /// hand-rolled material and let the WindowServer draw the surface.
-    static let isAvailable: Bool = {
-        if #available(macOS 26.0, *) { return true }
-        return false
-    }()
+    static let supportsCommandTabVariant = class_getInstanceMethod(NSGlassEffectView.self, setVariantSelector) != nil
 
-    static let supportsCommandTabVariant: Bool = {
-        if #available(macOS 26.0, *) {
-            return class_getInstanceMethod(object_getClass(NSGlassEffectView()), setVariantSelector) != nil
-        }
-        return false
-    }()
-
-    @available(macOS 26.0, *)
     static func applyCommandTabVariant(to view: NSGlassEffectView) {
         guard let method = class_getInstanceMethod(object_getClass(view), setVariantSelector) else { return }
         let setVariant = unsafeBitCast(method_getImplementation(method), to: SetVariant.self)
@@ -78,24 +65,16 @@ final class LiquidGlassBackdropView: NSView {
     /// the app rail and the window shelf below it read as one blob of glass.
     private static let mergeSpacing: CGFloat = 24
 
-    private var slabHost: NSView!
-    private var glassContainer: NSView?
-    private var slabViews: [Int: NSView] = [:]
+    private let slabHost = NSView()
+    private let glassContainer = NSGlassEffectContainerView()
+    private var slabViews: [Int: NSGlassEffectView] = [:]
     private var appliedSlabs: [GlassSlab] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        if #available(macOS 26.0, *) {
-            let container = NSGlassEffectContainerView(frame: bounds)
-            let host = NSView(frame: bounds)
-            container.spacing = Self.mergeSpacing
-            container.contentView = host
-            addSubview(container)
-            glassContainer = container
-            slabHost = host
-        } else {
-            slabHost = self
-        }
+        glassContainer.spacing = Self.mergeSpacing
+        glassContainer.contentView = slabHost
+        addSubview(glassContainer)
     }
 
     @available(*, unavailable)
@@ -106,7 +85,7 @@ final class LiquidGlassBackdropView: NSView {
 
     override func layout() {
         super.layout()
-        glassContainer?.frame = bounds
+        glassContainer.frame = bounds
         slabHost.frame = bounds
     }
 
@@ -148,14 +127,7 @@ final class LiquidGlassBackdropView: NSView {
                 let view = slabViews[slab.id] ?? makeSlabView(id: slab.id)
                 if view.isHidden { view.isHidden = false }
                 if view.frame != slab.frame { view.frame = slab.frame }
-                if #available(macOS 26.0, *), let glass = view as? NSGlassEffectView {
-                    // Assigning the radius makes the WindowServer rebuild the glass,
-                    // and the shelf reports one every layout pass while it animates.
-                    // The radius is a constant per slab, so it is set at most once.
-                    if glass.cornerRadius != slab.cornerRadius {
-                        glass.cornerRadius = slab.cornerRadius
-                    }
-                }
+                if view.cornerRadius != slab.cornerRadius { view.cornerRadius = slab.cornerRadius }
             }
         }
     }
@@ -171,26 +143,17 @@ final class LiquidGlassBackdropView: NSView {
         }
     }
 
-    private func makeSlabView(id: Int) -> NSView {
-        let view: NSView
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            if LiquidGlass.supportsCommandTabVariant {
-                glass.style = .clear
-                LiquidGlass.applyCommandTabVariant(to: glass)
-            } else {
-                glass.style = .regular
-            }
-            // Only `contentView` is a documented render target; an empty one
-            // keeps the view on the supported path even though we embed nothing.
-            glass.contentView = NSView()
-            // Without clipping, the glass bleeds soft shadows past its corners.
-            glass.wantsLayer = true
-            glass.layer?.masksToBounds = true
-            view = glass
+    private func makeSlabView(id: Int) -> NSGlassEffectView {
+        let view = NSGlassEffectView()
+        if LiquidGlass.supportsCommandTabVariant {
+            view.style = .clear
+            LiquidGlass.applyCommandTabVariant(to: view)
         } else {
-            view = NSView()
+            view.style = .regular
         }
+        view.contentView = NSView()
+        view.wantsLayer = true
+        view.layer?.masksToBounds = true
         slabHost.addSubview(view)
         slabViews[id] = view
         return view
@@ -211,28 +174,14 @@ struct GlassSlabPreferenceKey: PreferenceKey {
 extension View {
     /// Marks this block as sitting on glass. The rect is measured in `space` and
     /// handed to `LiquidGlassBackdropView`, which puts a real glass slab behind it.
-    ///
-    /// `enabled` is false before macOS 26, where the switcher keeps its own
-    /// material so nothing regresses on older systems.
-    func glassSlab(
-        id: Int,
-        cornerRadius: CGFloat,
-        in space: String,
-        enabled: Bool
-    ) -> some View {
+    func glassSlab(id: Int, cornerRadius: CGFloat, in space: String) -> some View {
         background {
-            if enabled {
-                GeometryReader { proxy in
-                    let _ = SwitcherDiagnostics.bump(.slabReports)
-                    Color.clear.preference(
-                        key: GlassSlabPreferenceKey.self,
-                        value: [GlassSlab(
-                            id: id,
-                            frame: proxy.frame(in: .named(space)),
-                            cornerRadius: cornerRadius
-                        )]
-                    )
-                }
+            GeometryReader { proxy in
+                let _ = SwitcherDiagnostics.bump(.slabReports)
+                Color.clear.preference(
+                    key: GlassSlabPreferenceKey.self,
+                    value: [GlassSlab(id: id, frame: proxy.frame(in: .named(space)), cornerRadius: cornerRadius)]
+                )
             }
         }
     }

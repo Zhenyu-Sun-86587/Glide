@@ -66,6 +66,14 @@ struct GlideConfig {
         var bottomEdge: String = "none"
         var leftEdge: String = "brightness"
         var rightEdge: String = "volume"
+        var splitTop: Bool = false
+        var splitBottom: Bool = false
+        var splitLeft: Bool = false
+        var splitRight: Bool = false
+        var topEdgeSecondary: String = "none"
+        var bottomEdgeSecondary: String = "none"
+        var leftEdgeSecondary: String = "none"
+        var rightEdgeSecondary: String = "none"
         var marginMm: Double = 12.0
         var activationTravelMm: Double = 4.0
         var scrollSpeed: Double = 26.0
@@ -111,6 +119,8 @@ struct GlideConfig {
         var edgeMarginRight: Float = 0.0
         var edgeMarginTop: Float = 0.0
         var edgeMarginBottom: Float = 0.19
+        var clickPressure: [Float] = [ClickPressure.clickDefault, ClickPressure.clickDefault, ClickPressure.clickDefault]
+        var forcePressure: [Float] = [ClickPressure.forceDefault, ClickPressure.forceDefault, ClickPressure.forceDefault]
     }
 
     struct Gesture {
@@ -131,6 +141,7 @@ struct GlideConfig {
         var shortcutName: String? = nil
         var script: String? = nil
         var haptic: String? = nil   // per-gesture HapticPattern rawValue; nil = automatic
+        var hapticIntensity: Double? = nil   // per-gesture 0…1; nil = Tuning cell's level
         var advancedKeyboard: [String]?
         var reciprocal: Bool
         /// Custom inverse action for the reciprocal swipe; nil = automatic inverse.
@@ -162,11 +173,19 @@ struct GlideConfig {
     /// field-name → value (e.g. ["tooth_mm": 2.5]).
     struct SurfaceFeel {
         var enabled: Bool = false
+        var contactScope: String = "both"
         var material: String = "felt"
         var intensity: Double = 0.8
         var pressSizeScaling: Bool = true
-        /// gesture key → preset name | "global" | "off"
-        var gestures: [String: String] = [:]
+        var soundEnabled: Bool = false
+        var soundVolume: Double = 0.8
+        var roughness: Double = 1.0
+        var patternSpacing: Double = 1.0
+        var minForce: Double = 0.10
+        var maxForce: Double = 19.0
+        var softResponse: Double = 0.35
+        var audioProfile: String = "tactile"
+        var tone: Double = 0.3
         /// preset name → field overrides
         var materials: [String: [String: Double]] = [:]
     }
@@ -179,6 +198,10 @@ struct GlideConfig {
     var tuning: Tuning = Tuning()
     /// haptic event rawValue → pattern rawValue (see HapticEvent / HapticPattern)
     var haptics: [String: String] = [:]
+    /// Haptic intensity 0…1, keyed by HapticEvent rawValue or `Haptic.cellKey` ("swipe_up_3").
+    var hapticLevels: [String: Double] = [:]
+    /// Tuning-cell pattern rawValue keyed by `Haptic.cellKey`; missing = Automatic.
+    var gestureHaptics: [String: String] = [:]
     var surfaceFeel: SurfaceFeel = SurfaceFeel()
     var gestures: [Gesture] = []
 }
@@ -203,13 +226,24 @@ extension GlideConfig {
 
         cfg.preferences.windowTargeting  = s.windowTargetingMode.rawValue
         cfg.preferences.hapticFeedback   = s.hapticFeedbackEnabled
+        cfg.hapticLevels   = s.hapticLevels
+        cfg.gestureHaptics = s.gestureHaptics.mapValues(\.rawValue)
         cfg.haptics = Dictionary(uniqueKeysWithValues: s.hapticAssignments.map { ($0.key.rawValue, $0.value.rawValue) })
         let sf = s.surfaceFeel
         cfg.surfaceFeel.enabled = sf.enabled
+        cfg.surfaceFeel.contactScope = sf.contactScope.rawValue
         cfg.surfaceFeel.material = sf.material
         cfg.surfaceFeel.intensity = sf.intensity
         cfg.surfaceFeel.pressSizeScaling = sf.pressSizeScaling
-        cfg.surfaceFeel.gestures = sf.gestureMaterials
+        cfg.surfaceFeel.soundEnabled = sf.soundEnabled
+        cfg.surfaceFeel.soundVolume = sf.soundVolume
+        cfg.surfaceFeel.roughness = sf.roughness
+        cfg.surfaceFeel.patternSpacing = sf.patternSpacing
+        cfg.surfaceFeel.minForce = sf.minForce
+        cfg.surfaceFeel.maxForce = sf.maxForce
+        cfg.surfaceFeel.softResponse = sf.softResponse
+        cfg.surfaceFeel.audioProfile = sf.audioProfile
+        cfg.surfaceFeel.tone = sf.tone
         cfg.surfaceFeel.materials = Dictionary(uniqueKeysWithValues:
             sf.materialOverrides.map { name, m in
                 (name, ["tooth_mm": m.toothMM,
@@ -252,6 +286,14 @@ extension GlideConfig {
         cfg.edgeControls.bottomEdge = s.edgeControls.bottomEdge.rawValue
         cfg.edgeControls.leftEdge   = s.edgeControls.leftEdge.rawValue
         cfg.edgeControls.rightEdge   = s.edgeControls.rightEdge.rawValue
+        cfg.edgeControls.splitTop    = s.edgeControls.splitTop
+        cfg.edgeControls.splitBottom = s.edgeControls.splitBottom
+        cfg.edgeControls.splitLeft   = s.edgeControls.splitLeft
+        cfg.edgeControls.splitRight  = s.edgeControls.splitRight
+        cfg.edgeControls.topEdgeSecondary = s.edgeControls.topEdgeSecondary.rawValue
+        cfg.edgeControls.bottomEdgeSecondary = s.edgeControls.bottomEdgeSecondary.rawValue
+        cfg.edgeControls.leftEdgeSecondary = s.edgeControls.leftEdgeSecondary.rawValue
+        cfg.edgeControls.rightEdgeSecondary = s.edgeControls.rightEdgeSecondary.rawValue
         cfg.edgeControls.marginMm    = s.edgeControls.marginMm
         cfg.edgeControls.activationTravelMm = s.edgeControls.activationTravelMm
         cfg.edgeControls.scrollSpeed = s.edgeControls.scrollSpeed
@@ -281,6 +323,8 @@ extension GlideConfig {
         cfg.tuning.edgeMarginTop             = t.edgeMargin.top
         cfg.tuning.edgeMarginBottom          = t.edgeMargin.bottom
 
+        cfg.tuning.clickPressure             = ClickPressure.fingerCounts.map { t.clickThreshold(fingers: $0) }
+        cfg.tuning.forcePressure             = ClickPressure.fingerCounts.map { t.forceThreshold(fingers: $0) }
         cfg.gestures = Self.gestures(from: s.rules)
         return cfg
     }
@@ -322,6 +366,7 @@ extension GlideConfig {
                 shortcutName: rule.shortcutName,
                 script:       rule.script,
                 haptic:       rule.hapticPattern?.rawValue,
+                hapticIntensity: rule.hapticIntensity,
                 advancedKeyboard: rule.advancedKeyboard.map(\.token).nilIfEmpty,
                 reciprocal:  rule.reciprocalEnabled,
                 reciprocalAction: rule.reciprocalAction?.rawValue,
@@ -392,6 +437,14 @@ extension GlideConfig {
         e.bottomEdge = EdgeAction(rawValue: edgeControls.bottomEdge) ?? .none
         e.leftEdge   = EdgeAction(rawValue: edgeControls.leftEdge) ?? .brightness
         e.rightEdge  = EdgeAction(rawValue: edgeControls.rightEdge) ?? .volume
+        e.splitTop   = edgeControls.splitTop
+        e.splitBottom = edgeControls.splitBottom
+        e.splitLeft  = edgeControls.splitLeft
+        e.splitRight = edgeControls.splitRight
+        e.topEdgeSecondary = EdgeAction(rawValue: edgeControls.topEdgeSecondary) ?? .none
+        e.bottomEdgeSecondary = EdgeAction(rawValue: edgeControls.bottomEdgeSecondary) ?? .none
+        e.leftEdgeSecondary = EdgeAction(rawValue: edgeControls.leftEdgeSecondary) ?? .none
+        e.rightEdgeSecondary = EdgeAction(rawValue: edgeControls.rightEdgeSecondary) ?? .none
         e.marginMm    = edgeControls.marginMm
         e.activationTravelMm = edgeControls.activationTravelMm
         e.scrollSpeed = edgeControls.scrollSpeed
@@ -403,10 +456,26 @@ extension GlideConfig {
     func toSurfaceFeel() -> SurfaceFeelSettings {
         var s = SurfaceFeelSettings()
         s.enabled          = surfaceFeel.enabled
+        switch surfaceFeel.contactScope.lowercased() {
+        case "cursor", "one_finger", "1", "single":
+            s.contactScope = .cursor
+        case "scroll", "two_finger", "2":
+            s.contactScope = .scroll
+        default:
+            s.contactScope = .both
+        }
         s.material         = surfaceFeel.material
         s.intensity        = surfaceFeel.intensity
         s.pressSizeScaling = surfaceFeel.pressSizeScaling
-        s.gestureMaterials = surfaceFeel.gestures
+        s.soundEnabled     = surfaceFeel.soundEnabled
+        s.soundVolume      = surfaceFeel.soundVolume
+        s.roughness        = surfaceFeel.roughness
+        s.patternSpacing   = surfaceFeel.patternSpacing
+        s.minForce         = surfaceFeel.minForce
+        s.maxForce         = surfaceFeel.maxForce
+        s.softResponse     = surfaceFeel.softResponse
+        s.audioProfile     = surfaceFeel.audioProfile
+        s.tone             = surfaceFeel.tone
         var overrides: [String: Material] = [:]
         for (name, fields) in surfaceFeel.materials {
             let key = name.lowercased()
@@ -446,6 +515,8 @@ extension GlideConfig {
         t.edgeMargin.right          = tuning.edgeMarginRight
         t.edgeMargin.top            = tuning.edgeMarginTop
         t.edgeMargin.bottom         = tuning.edgeMarginBottom
+        t.clickPressure             = tuning.clickPressure
+        t.forcePressure             = tuning.forcePressure
         return t
     }
 
@@ -528,6 +599,7 @@ extension GlideConfig {
                                                     modifiers: g.triggerShortcutModifiers)
             )
             rule.hapticPattern = g.haptic.flatMap(HapticPattern.init(rawValue:))
+            rule.hapticIntensity = g.hapticIntensity.map { min(max($0, 0), 1) }
             if direction.supportsZone(forFingers: g.fingers) {
                 let zone = TrackpadZone(yamlValue: g.zone)
                 rule.zone = zone ?? .any
@@ -606,20 +678,34 @@ enum GlideConfigSerializer {
             "  haptics:",
         ]
         lines += config.haptics.sorted { $0.key < $1.key }.map { "    \($0.key): \"\($0.value)\"" }
+        lines += ["", "  # ── Gesture haptics (kind_fingers → pattern; missing = automatic) ──", "  gesture_haptics:"]
+        lines += config.gestureHaptics.sorted { $0.key < $1.key }.map { "    \($0.key): \"\($0.value)\"" }
+        lines += ["", "  # ── Haptic intensity 0…1 (events and gesture cells; missing = 0.40) ──", "  haptic_levels:"]
+        lines += config.hapticLevels.sorted { $0.key < $1.key }.map { "    \($0.key): \(String(format: "%.2f", $0.value))" }
         lines += [
             "",
             "  # ── Surface feel (FeelMyMac-style trackpad textures) ──",
             "  surface_feel:",
             "    enabled: \(config.surfaceFeel.enabled ? "true" : "false")",
+            "    contact_scope: \(config.surfaceFeel.contactScope)",
             "    material: \(config.surfaceFeel.material)",
             "    intensity: \(String(format: "%.2f", config.surfaceFeel.intensity))",
             "    press_size_scaling: \(config.surfaceFeel.pressSizeScaling ? "true" : "false")",
-            "    # Per-gesture overrides: preset name, \"global\", or \"off\".",
-            "    gestures:",
+            "    sound_enabled: \(config.surfaceFeel.soundEnabled ? "true" : "false")",
+            "    sound_volume: \(String(format: "%.2f", config.surfaceFeel.soundVolume))",
+            "    # Roughness scales the relief amplitude; pattern_spacing divides the grain.",
+            "    roughness: \(String(format: "%.2f", config.surfaceFeel.roughness))",
+            "    pattern_spacing: \(String(format: "%.2f", config.surfaceFeel.patternSpacing))",
+            "    # Force floor/ceiling in app units; relief below min_force stays silent.",
+            "    min_force: \(String(format: "%.2f", config.surfaceFeel.minForce))",
+            "    max_force: \(String(format: "%.2f", config.surfaceFeel.maxForce))",
+            "    # 0 = crisp, 1 = soft: lengthens the material-specific transient.",
+            "    soft_response: \(String(format: "%.2f", config.surfaceFeel.softResponse))",
+            "    audio_profile: \(config.surfaceFeel.audioProfile)",
+            "    tone: \(String(format: "%.2f", config.surfaceFeel.tone))",
+            "    # Per-material tuning overrides.",
+            "    materials:",
         ]
-        lines += config.surfaceFeel.gestures.sorted { $0.key < $1.key }
-            .map { "      \($0.key): \($0.value)" }
-        lines += ["    # Per-material tuning overrides.", "    materials:"]
         lines += config.surfaceFeel.materials.sorted { $0.key < $1.key }.map { name, fields in
             let inner = fields.sorted { $0.key < $1.key }
                 .map { "\($0.key): \(String(format: "%.3f", $0.value))" }
@@ -666,6 +752,14 @@ enum GlideConfigSerializer {
             "    bottom_edge: \(config.edgeControls.bottomEdge)",
             "    left_edge: \(config.edgeControls.leftEdge)",
             "    right_edge: \(config.edgeControls.rightEdge)",
+            "    split_top: \(config.edgeControls.splitTop ? "true" : "false")",
+            "    split_bottom: \(config.edgeControls.splitBottom ? "true" : "false")",
+            "    split_left: \(config.edgeControls.splitLeft ? "true" : "false")",
+            "    split_right: \(config.edgeControls.splitRight ? "true" : "false")",
+            "    top_edge_secondary: \(config.edgeControls.topEdgeSecondary)",
+            "    bottom_edge_secondary: \(config.edgeControls.bottomEdgeSecondary)",
+            "    left_edge_secondary: \(config.edgeControls.leftEdgeSecondary)",
+            "    right_edge_secondary: \(config.edgeControls.rightEdgeSecondary)",
             "    margin_mm: \(String(format: "%.1f", config.edgeControls.marginMm))",
             "    # Travel along an edge required before a gesture commits. Raise to",
             "    # make accidental triggers less likely.",
@@ -701,6 +795,16 @@ enum GlideConfigSerializer {
             "      right: \(fmt(config.tuning.edgeMarginRight))",
             "      top: \(fmt(config.tuning.edgeMarginTop))",
             "      bottom: \(fmt(config.tuning.edgeMarginBottom))",
+            "",
+            "    # Pressure: click 0 = native (fires on the physical click); force 1.0 = native (deep press).",
+            "    click_pressure:",
+            "      3: \(fmt(config.tuning.clickPressure[0]))",
+            "      4: \(fmt(config.tuning.clickPressure[1]))",
+            "      5: \(fmt(config.tuning.clickPressure[2]))",
+            "    force_pressure:",
+            "      3: \(fmt(config.tuning.forcePressure[0]))",
+            "      4: \(fmt(config.tuning.forcePressure[1]))",
+            "      5: \(fmt(config.tuning.forcePressure[2]))",
             "",
             "  # ── Gestures ────────────────────────────────────────",
             "  gestures:",
@@ -746,6 +850,7 @@ enum GlideConfigSerializer {
         }
         lines.append("      action: \"\(escape(g.action))\"")
         if let h = g.haptic { lines.append("      haptic: \"\(h)\"") }
+        if let hi = g.hapticIntensity { lines.append("      haptic_intensity: \(String(format: "%.2f", hi))") }
         if let ws = g.windowState { lines.append("      window_state: \(ws)") }
         if let mf = g.modifierFilter { lines.append("      modifier_filter: \(mf)") }
         if let z = g.zone { lines.append("      zone: \(z)") }
@@ -870,6 +975,12 @@ enum GlideConfigParser {
             case "speed":       i += 1; parseSpeed(lines, from: &i, parentIndent: indent, into: &cfg.speed)
             case "preferences":  i += 1; parsePreferences(lines, from: &i, parentIndent: indent, into: &cfg.preferences)
             case "haptics":     i += 1; parseHaptics(lines, from: &i, parentIndent: indent, into: &cfg.haptics)
+            case "gesture_haptics": i += 1; parseHaptics(lines, from: &i, parentIndent: indent, into: &cfg.gestureHaptics)
+            case "haptic_levels":
+                i += 1
+                var raw: [String: String] = [:]
+                parseHaptics(lines, from: &i, parentIndent: indent, into: &raw)
+                cfg.hapticLevels = raw.compactMapValues(Double.init)
             case "surface_feel", "surfacefeel":
                 i += 1; parseSurfaceFeel(lines, from: &i, parentIndent: indent, into: &cfg.surfaceFeel)
             case "app_switcher": i += 1; parseAppSwitcher(lines, from: &i, parentIndent: indent, into: &cfg.appSwitcher)
@@ -940,33 +1051,28 @@ enum GlideConfigParser {
             if trimmed.isEmpty || trimmed.hasPrefix("#") { i += 1; continue }
             let (ind, key, val) = tokenize(line)
             if ind <= parentIndent { return }
-            // Note: the gestures/materials sub-parsers leave `i` on the first
-            // unconsumed line, so those cases must not advance it again.
+            // Note: the materials sub-parser leaves `i` on the first
+            // unconsumed line, so that case must not advance it again.
             switch key {
             case "enabled":            sf.enabled          = boolVal(val)   ?? sf.enabled;          i += 1
+            case "contact_scope", "scope": sf.contactScope = stringVal(val) ?? sf.contactScope;    i += 1
             case "material":           sf.material         = stringVal(val) ?? sf.material;         i += 1
             case "intensity":          sf.intensity        = doubleVal(val) ?? sf.intensity;       i += 1
             case "press_size_scaling": sf.pressSizeScaling = boolVal(val)   ?? sf.pressSizeScaling; i += 1
-            case "gestures":
-                i += 1
-                parseSurfaceFeelGestures(lines, from: &i, parentIndent: ind, into: &sf.gestures)
+            case "sound_enabled":      sf.soundEnabled     = boolVal(val)   ?? sf.soundEnabled;     i += 1
+            case "sound_volume":       sf.soundVolume      = doubleVal(val) ?? sf.soundVolume;      i += 1
+            case "roughness":          sf.roughness        = doubleVal(val) ?? sf.roughness;        i += 1
+            case "pattern_spacing":    sf.patternSpacing   = doubleVal(val) ?? sf.patternSpacing;   i += 1
+            case "min_force":          sf.minForce         = doubleVal(val) ?? sf.minForce;         i += 1
+            case "max_force":          sf.maxForce         = doubleVal(val) ?? sf.maxForce;         i += 1
+            case "soft_response":      sf.softResponse     = doubleVal(val) ?? sf.softResponse;     i += 1
+            case "audio_profile":      sf.audioProfile     = stringVal(val) ?? sf.audioProfile;     i += 1
+            case "tone":               sf.tone             = doubleVal(val) ?? sf.tone;             i += 1
             case "materials":
                 i += 1
                 parseSurfaceFeelMaterials(lines, from: &i, parentIndent: ind, into: &sf.materials)
             default: i += 1
             }
-        }
-    }
-
-    private static func parseSurfaceFeelGestures(_ lines: [String], from i: inout Int, parentIndent: Int, into gestures: inout [String: String]) {
-        while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { i += 1; continue }
-            let (ind, key, val) = tokenize(line)
-            if ind <= parentIndent { return }
-            if let k = key, let v = stringVal(val) { gestures[k] = v }
-            i += 1
         }
     }
 
@@ -1087,6 +1193,14 @@ enum GlideConfigParser {
             case "bottom_edge": edge.bottomEdge = stringVal(val) ?? edge.bottomEdge
             case "left_edge":   edge.leftEdge   = stringVal(val) ?? edge.leftEdge
             case "right_edge":   edge.rightEdge    = stringVal(val) ?? edge.rightEdge
+            case "split_top":    edge.splitTop     = boolVal(val)   ?? edge.splitTop
+            case "split_bottom": edge.splitBottom  = boolVal(val)   ?? edge.splitBottom
+            case "split_left":   edge.splitLeft    = boolVal(val)   ?? edge.splitLeft
+            case "split_right":  edge.splitRight   = boolVal(val)   ?? edge.splitRight
+            case "top_edge_secondary": edge.topEdgeSecondary = stringVal(val) ?? edge.topEdgeSecondary
+            case "bottom_edge_secondary": edge.bottomEdgeSecondary = stringVal(val) ?? edge.bottomEdgeSecondary
+            case "left_edge_secondary": edge.leftEdgeSecondary = stringVal(val) ?? edge.leftEdgeSecondary
+            case "right_edge_secondary": edge.rightEdgeSecondary = stringVal(val) ?? edge.rightEdgeSecondary
             case "margin_mm":    edge.marginMm     = doubleVal(val) ?? edge.marginMm
             case "activation_travel_mm": edge.activationTravelMm = doubleVal(val) ?? edge.activationTravelMm
             case "scroll_speed": edge.scrollSpeed  = doubleVal(val) ?? edge.scrollSpeed
@@ -1130,7 +1244,32 @@ enum GlideConfigParser {
                 i += 1
                 parseEdgeMargin(lines, from: &i, parentIndent: marginIndent, into: &tuning)
                 continue
+            case "click_pressure", "force_pressure":
+                let blockIndent = ind
+                i += 1
+                if key == "click_pressure" {
+                    parsePressure(lines, from: &i, parentIndent: blockIndent, into: &tuning.clickPressure)
+                } else {
+                    parsePressure(lines, from: &i, parentIndent: blockIndent, into: &tuning.forcePressure)
+                }
+                continue
             default: break
+            }
+            i += 1
+        }
+    }
+
+    /// Parses `3: 0.5` / `4: 0.5` / `5: 0.5` into slots 0…2.
+    private static func parsePressure(_ lines: [String], from i: inout Int, parentIndent: Int, into values: inout [Float]) {
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { i += 1; continue }
+            let (ind, key, val) = tokenize(line)
+            if ind <= parentIndent { return }
+            if let key, let fingers = Int(key), (3...5).contains(fingers),
+               let v = floatVal(val), values.indices.contains(fingers - 3) {
+                values[fingers - 3] = v
             }
             i += 1
         }
@@ -1262,6 +1401,7 @@ enum GlideConfigParser {
             case "shortcut_name":     g.shortcutName    = stringVal(val)
             case "script":            g.script          = stringVal(val)
             case "haptic":            g.haptic          = stringVal(val)
+            case "haptic_intensity":  g.hapticIntensity = doubleVal(val)
             case "shortcut_modifiers":
                 let modIndent = ind
                 i += 1
@@ -1358,8 +1498,8 @@ enum GlideConfigParser {
 
     // ── Value converters ──
 
-    private static func floatVal(_ s: String?) -> Float?    { s.flatMap { Float($0) } }
-    private static func doubleVal(_ s: String?) -> Double?  { s.flatMap { Double($0) } }
+    private static func floatVal(_ s: String?) -> Float?    { s.flatMap { Float($0) }.flatMap { $0.isFinite ? $0 : nil } }
+    private static func doubleVal(_ s: String?) -> Double?  { s.flatMap { Double($0) }.flatMap { $0.isFinite ? $0 : nil } }
     private static func intVal(_ s: String?) -> Int?        { s.flatMap { Int($0) } }
 
     private static func boolVal(_ s: String?) -> Bool? {
@@ -1436,6 +1576,9 @@ final class GlideConfigStore {
     private var pendingSave: DispatchWorkItem?
     private var isDirty = false
     private let saveDebounceInterval: TimeInterval = 0.4
+    /// Self-test runs (`--test-*`) rewrite Settings freely and exit mid-test;
+    /// they must never reach the user's config.yaml.
+    private let isSelfTest = CommandLine.arguments.contains { $0.hasPrefix("--test-") }
 
     // MARK: Path
 
@@ -1477,6 +1620,7 @@ final class GlideConfigStore {
         pendingSave?.cancel()
         pendingSave = nil
         isDirty = false
+        guard !isSelfTest else { return true }
 
         let url = configURL
         do {

@@ -19,6 +19,11 @@ Applies to gestures configured with distinct Slow or Fast speed triggers. Two th
 ### Repeating Gestures
 For continuous gestures (see [Smart filters & conditions](02-filters-and-conditions.md)), this setting adjusts the rate at which repeated actions fire as fingers continue moving.
 
+### Click & Force Depth
+- **Haptics:** Pattern and intensity (0–100%) for each gesture kind (click, force click, tap & hold, each swipe direction) and finger count (3, 4, 5). Automatic picks by what the gesture does: quitting falls, snapping knocks, window moves tap, force clicks scale with depth. A gesture's own haptic setting overrides its cell. Intensity 40% plays a pattern as designed; 100% is 8× that, up to the trackpad's maximum.
+- **Click firmness:** Pressure threshold required before a multi-finger click registers. It does not change the click's haptic; set that in Haptics.
+- **Force click depth:** Pressure required to trigger deep-press actions. Feedback scales dynamically with the configured threshold from a crisp Tap through to Heavy Impact.
+
 ### Trackpad Regions
 - **Edge margins:** Establish border zones along each edge (0 to 20%, configured independently) where touches are excluded from gesture processing. This provides palm and thumb rejection. A **live visual preview** displays touch coordinates in real time: green denotes active tracking, while orange indicates an excluded margin.
 - **Corner Width** and **Corner Height** independently set the horizontal and vertical reach of single-finger Tap, Hold, Click and Force Click. Each slider ranges from 5% to 30% and defaults to 15% (2.25% of the pad per corner). The preview outlines these corners in purple. Hold is the first choice for a new one-finger binding. With Tap to Click enabled, a corner Tap can also click the item under the pointer.

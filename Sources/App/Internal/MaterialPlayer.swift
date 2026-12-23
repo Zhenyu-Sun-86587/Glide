@@ -1,15 +1,45 @@
 import Foundation
 
 // ─────────────────────────────────────────────
+// MARK: - TextureRenderParams
+// ─────────────────────────────────────────────
+
+/// The per-frame render parameters for the texture layer. Built on the main
+/// thread from `SurfaceFeelSettings`, snapshotted for the multitouch thread
+/// inside `SurfaceFeelSnapshot`.
+struct TextureRenderParams: Equatable {
+    /// Material key for `HapticField.sample` ("felt", "bouclé", …).
+    var fieldKey: String = "felt"
+    /// 0...1 — scales relief amplitude (roughness of the surface).
+    var roughness: Double = 1.0
+    /// 0.5...2 — divides the tooth spacing (pattern density).
+    var patternSpacing: Double = 1.0
+    /// App force units 0.10...19.00 — relief below this stays silent.
+    var minForce: Double = 0.10
+    /// App force units 0.10...19.00 — full-scale reference for strength.
+    var maxForce: Double = 19.0
+    /// 0 (crisp) ... 1 (soft) — temporal smoothing of the relief signal.
+    /// Crisp follows the field instantly; soft lengthens each transient.
+    var softResponse: Double = 0.35
+}
+
+// ─────────────────────────────────────────────
 // MARK: - MaterialPlayer
 // ─────────────────────────────────────────────
 
 /// Turns millimetres of finger travel into actuator pulses for one material.
 ///
-/// Shared by every surface-feel producer. Keeps one small state record per
-/// contact so each finger gets its own tooth phase, pressure calibration, and
-/// burst rhythm. Everything here runs on the multitouch thread: no locks, no
-/// main-thread hops, no per-frame allocations beyond dictionary bookkeeping.
+/// The renderer is a position-sampled field driving distance-spaced pulse
+/// trains: a tooth accumulator gates pulses on *travel* (so slow fingers
+/// keep spatial registration), and each emitted tick samples the material's
+/// relief field (`HapticField`) at the finger's position to pick the pulse
+/// strength. Relief at/above 0.85 reserves the strong tap — the actuator's
+/// strongest standard pattern.
+///
+/// Keeps one small state record per contact so each finger gets its own
+/// tooth phase, pressure calibration, and relief smoothing. Everything here
+/// runs on the multitouch thread: no locks, no main-thread hops, no
+/// per-frame allocations beyond dictionary bookkeeping.
 final class MaterialPlayer {
 
     private struct ContactState {
@@ -20,6 +50,8 @@ final class MaterialPlayer {
         var strengthIndex = 0
         var ticksInBurst = 0
         var swallowedTeeth = 0
+        /// Smoothed relief height (soft-response transient shaping).
+        var lastH: Float = 0
         // Pressure (Q1): rolling per-contact calibration of touch size.
         var sizeSmoothed: Float = 0
         var sizeMin: Float = 0
@@ -29,6 +61,11 @@ final class MaterialPlayer {
 
     /// Hard cap on tracked contacts (mirrors the NEXT-STEPS fixed-buffer rule).
     private static let maxContacts = 32
+
+    /// Relief height at/above this reserves the strong tap.
+    private static let strongTapThreshold: Float = 0.85
+    /// App force full-scale: relief h maps to h × forceScale force units.
+    private static let forceScale = 19.0
 
     private var contacts: [Int32: ContactState] = [:]
     private var frameID: UInt64 = 0
@@ -41,10 +78,13 @@ final class MaterialPlayer {
     }
 
     /// Feeds one contact's new position (normalised 0...1 coordinates).
+    /// `hapticsOn` gates the actuator pulses; the texture voice plays
+    /// whenever its own toggle is on, independent of the haptic master.
     func consume(contactID: Int32, x: Float, y: Float, size: Float,
                  mmPerUnitX: Double, mmPerUnitY: Double,
                  material: Material, intensity: Double, pressSizeScaling: Bool,
-                 timestamp: TimeInterval) {
+                 render: TextureRenderParams,
+                 hapticsOn: Bool, timestamp: TimeInterval) {
         var st = contacts[contactID] ?? ContactState()
         st.frameID = frameID
 
@@ -67,6 +107,8 @@ final class MaterialPlayer {
 
         // ── Travel in millimetres.
         var deltaMM = 0.0
+        let prevX = st.hasLastPosition ? st.lastX : x
+        let prevY = st.hasLastPosition ? st.lastY : y
         if st.hasLastPosition {
             let dx = Double(x - st.lastX) * mmPerUnitX
             let dy = Double(y - st.lastY) * mmPerUnitY
@@ -76,22 +118,24 @@ final class MaterialPlayer {
         st.lastY = y
         st.hasLastPosition = true
 
-        // ── Tooth for this material.
+        // ── Tooth for this material, scaled by the pattern-spacing control.
         var cfg = TickConfiguration()
-        cfg.stepSize = max(material.toothMM, 0.5)
+        cfg.stepSize = max(material.toothMM / max(render.patternSpacing, 0.1), 0.5)
         cfg.maximumTickRate = max(material.maxTickRate, 1)
         cfg.maximumTicksPerSample = 3
         cfg.attenuationVelocity = 400  // fast swipes tick softer, not harder
+        cfg.idleTimeout = 2.0          // Give ample time for finger pauses during single-finger cursor movement
         st.accumulator.configuration = cfg
 
         defer { contacts[contactID] = st }
         guard deltaMM > 0 else { return }
 
-        // ── Jitter: perturb the fed distance so tooth spacing feels irregular.
+        // ── Jitter: perturb the fed distance so tooth spacing feels irregular
+        //    (stick-slip is stochastic, not metronomic).
         var fed = deltaMM
         if material.jitter > 0 {
             let j = (Double.random(in: 0...1) * 2 - 1) * material.jitter
-            fed = max(deltaMM * (1 + j), 0)
+            fed = max(fed * (1 + j), 0)
         }
 
         let outcome = st.accumulator.consume(delta: fed, timestamp: timestamp,
@@ -106,10 +150,59 @@ final class MaterialPlayer {
             emitCount -= swallowed
         }
 
-        let strengths = material.effectiveStrengths
-        for _ in 0..<emitCount {
-            var strength = strengths[st.strengthIndex % strengths.count]
+        let presetStrengths = material.effectiveStrengths
+        for k in stride(from: 1, through: emitCount, by: 1) {
+            // ── Sample the relief field where this tooth falls along the
+            //    frame's stroke, so thin features (grid lines, grit) between
+            //    MT frames are still hit.
+            let t = Float(k) / Float(emitCount)
+            let (h, _) = HapticField.sample(material: render.fieldKey,
+                                            x: prevX + (x - prevX) * t,
+                                            y: prevY + (y - prevY) * t)
+
+            // ── Soft response: temporal smoothing of the relief signal.
+            //    Crisp follows the field instantly; soft lengthens each
+            //    material-specific transient. The minimum movement distance
+            //    (the tooth gate above) is unchanged.
+            let hs: Float
+            if render.softResponse > 0.01 {
+                let a = Float(render.softResponse) * 0.7
+                hs = st.lastH * a + h * (1 - a)
+            } else {
+                hs = h
+            }
+            st.lastH = hs
+
+            // ── Roughness scales the relief amplitude; the audio follows the
+            //    same scaled sample.
+            let hr = hs * Float(0.35 + 0.65 * render.roughness)
+
+            // ── App force units; the ceiling acts as sensitivity: a lower
+            //    maximum force drives a hotter response.
+            let force = Double(hr) * Self.forceScale
+
+            // ── Minimum force: relief below the floor stays silent.
+            guard force >= render.minForce else { continue }
+
+            // ── Strength from the force map and material preset rhythm.
+            let norm = min(force / max(render.maxForce, 0.1), 1)
+            var strength: HapticStrength
+            if hr >= Self.strongTapThreshold {
+                strength = .strong
+            } else if norm >= 0.28 {
+                strength = .medium
+            } else {
+                strength = .weak
+            }
+
+            let presetPreferred = presetStrengths[st.strengthIndex % presetStrengths.count]
             st.strengthIndex += 1
+            if presetPreferred == .strong && hr > 0.55 {
+                strength = .strong
+            } else if presetPreferred == .medium && strength == .weak && hr > 0.18 {
+                strength = .medium
+            }
+
             if pressSizeScaling {
                 let pressure = pressure01(smoothed: st.sizeSmoothed,
                                           minimum: st.sizeMin, maximum: st.sizeMax)
@@ -117,7 +210,10 @@ final class MaterialPlayer {
             }
             strength = intensityCapped(strength, intensity: intensity)
             if outcome.isAttenuated { strength = weakened(strength) }
-            engine.pulse(strength)
+            if hapticsOn { engine.pulse(strength) }
+            // The texture's voice, if enabled — one short lock inside. It
+            // follows the same relief sample, even when haptics are off.
+            TextureSound.shared.play(strength: strength, h: Double(hr))
         }
 
         if material.burst > 1 {
@@ -158,14 +254,14 @@ final class MaterialPlayer {
     /// Normalised press 0...1 from the rolling size calibration.
     private func pressure01(smoothed: Float, minimum: Float, maximum: Float) -> Double {
         let span = maximum - minimum
-        guard span > 0.0001 else { return 0.5 }
+        guard span > 0.35 else { return 0.5 }
         return Double(min(max((smoothed - minimum) / span, 0), 1))
     }
 
     /// Firmer press shifts the pick one step stronger; light press weaker.
-    /// The material's rhythm (strength cycle) is preserved.
     private func pressureBiased(_ s: HapticStrength, pressure: Double) -> HapticStrength {
         switch s {
+        case .release: return .release
         case .weak:   return pressure > 0.66 ? .medium : .weak
         case .medium: return pressure > 0.66 ? .strong : (pressure < 0.33 ? .weak : .medium)
         case .strong: return pressure < 0.33 ? .medium : .strong
@@ -182,6 +278,7 @@ final class MaterialPlayer {
     /// Fast movement ticks softer rather than harder.
     private func weakened(_ s: HapticStrength) -> HapticStrength {
         switch s {
+        case .release: return .release
         case .weak:   return .weak
         case .medium: return .weak
         case .strong: return .medium

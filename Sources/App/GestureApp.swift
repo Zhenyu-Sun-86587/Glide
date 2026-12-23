@@ -26,6 +26,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             runEdgeControlsVerification(forceFailure: true)
             exit(0)
         }
+        if CommandLine.arguments.contains("--test-click-haptics") {
+            runClickHapticVerification(forceFailure: false)
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--test-click-haptics-fail") {
+            runClickHapticVerification(forceFailure: true)
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--test-haptic-reacquire") {
+            runHapticReacquireVerification()
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--test-click-pressure") {
+            runClickPressureVerification(forceFailure: false)
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--test-click-pressure-fail") {
+            runClickPressureVerification(forceFailure: true)
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--test-click-hold") {
+            runClickHoldVerification(forceFailure: false)
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--test-click-hold-fail") {
+            runClickHoldVerification(forceFailure: true)
+            exit(0)
+        }
 
         EngineBridge.shared.startEngine()
         if OnboardingController.shouldShow {
@@ -486,6 +517,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[TEST-EDGE] Pre-commit cursor drift is undone on commit.")
         }
 
+        // 2f. Pre-commit cursor lock & bidirectional scrubbing
+        if let originalCursor = CGEvent(source: nil)?.location {
+            CursorDriver.shared.warp(to: originalCursor)
+            usleep(60_000)
+            let baseLoc = CGEvent(source: nil)?.location ?? originalCursor
+
+            let lockEngine = EdgeGestureEngine(config: EdgeGestureEngine.Configuration(
+                isEnabled: true,
+                topAction: .none, bottomAction: .none, leftAction: .none, rightAction: .volume,
+                marginMm: 12.0,
+                activationTravelMm: 4.0
+            ))
+            let landTouch = GLDTouchPoint(identifier: 48, state: 3, x: 0.99, y: 0.5, vx: 0, vy: 0, size: 1)
+            lockEngine.consume(touch: landTouch, contacts: 1, timestamp: now + 1.15)
+            assert(lockEngine.isSuppressingPointer, "Must suppress pointer immediately on edge touch")
+
+            let preCommitSlide = GLDTouchPoint(identifier: 48, state: 4, x: 0.99, y: 0.52, vx: 0, vy: 0, size: 1)
+            lockEngine.consume(touch: preCommitSlide, contacts: 1, timestamp: now + 1.16)
+            assert(!lockEngine.hasCommittedGesture, "Must not have committed yet")
+            assert(lockEngine.isSuppressingPointer, "Must maintain pointer suppression while trying to trigger")
+
+            usleep(60_000)
+            let midLoc = CGEvent(source: nil)?.location ?? baseLoc
+            let driftPreCommit = hypot(midLoc.x - baseLoc.x, midLoc.y - baseLoc.y)
+            assert(driftPreCommit < 3.0, "Cursor must not move while trying to trigger gesture, drifted \(driftPreCommit)")
+
+            let commitSlide = GLDTouchPoint(identifier: 48, state: 4, x: 0.99, y: 0.56, vx: 0, vy: 0, size: 1)
+            lockEngine.consume(touch: commitSlide, contacts: 1, timestamp: now + 1.17)
+            assert(lockEngine.hasCommittedGesture, "Must be committed")
+            assert(lockEngine.isSuppressingPointer, "Must stay suppressed after commit")
+
+            let scrubBack = GLDTouchPoint(identifier: 48, state: 4, x: 0.985, y: 0.48, vx: 0, vy: 0, size: 1)
+            lockEngine.consume(touch: scrubBack, contacts: 1, timestamp: now + 1.18)
+            assert(lockEngine.hasCommittedGesture, "Must stay committed when scrubbing back across start position")
+            assert(lockEngine.isSuppressingPointer, "Pointer must stay suppressed until gesture finishes")
+
+            lockEngine.consume(touch: nil, contacts: 0, timestamp: now + 1.19)
+            assert(!lockEngine.isSuppressingPointer, "Pointer must be released when gesture finishes")
+            CursorDriver.shared.warp(to: originalCursor)
+            print("[TEST-EDGE] Pre-commit cursor lock and bidirectional scrubbing passed.")
+        }
+
         // 3. Verify App Switcher customization on different edges
         engine.config.topAction = .appSwitcher
         let topEdgePoint = GLDTouchPoint(identifier: 3, state: 3, x: 0.5, y: 0.98, vx: 0, vy: 0, size: 1)
@@ -697,8 +770,894 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         assert(!EdgeControlsSettings().usesScroll, "Default settings assign no scroll edge")
         print("[TEST-EDGE] Scroll speed clamping passed.")
 
+        // 10. Verify Split Edge (Half-Half) configuration, YAML serialization, and detection
+        var splitConfig = GlideConfig()
+        splitConfig.edgeControls.enabled = true
+        splitConfig.edgeControls.rightEdge = "volume"
+        splitConfig.edgeControls.splitRight = true
+        splitConfig.edgeControls.rightEdgeSecondary = "brightness"
+        splitConfig.edgeControls.topEdge = "app_switcher"
+        splitConfig.edgeControls.splitTop = true
+        splitConfig.edgeControls.topEdgeSecondary = "scroll"
+
+        let splitYaml = GlideConfigSerializer.serialize(splitConfig)
+        guard let parsedSplit = GlideConfigParser.parse(yaml: splitYaml) else {
+            fatalError("Failed to parse YAML with split edge controls")
+        }
+        assert(parsedSplit.edgeControls.splitRight == true, "split_right must round-trip")
+        assert(parsedSplit.edgeControls.rightEdgeSecondary == "brightness", "right_edge_secondary must round-trip")
+        assert(parsedSplit.edgeControls.splitTop == true, "split_top must round-trip")
+        assert(parsedSplit.edgeControls.topEdgeSecondary == "scroll", "top_edge_secondary must round-trip")
+
+        let splitSettings = parsedSplit.toEdgeControls()
+        assert(splitSettings.isSplit(.right), "isSplit(.right) must be true")
+        assert(splitSettings.primaryAction(for: .right) == .volume)
+        assert(splitSettings.secondaryAction(for: .right) == .brightness)
+        assert(splitSettings.isSplit(.top), "isSplit(.top) must be true")
+        assert(splitSettings.primaryAction(for: .top) == .appSwitcher)
+        assert(splitSettings.secondaryAction(for: .top) == .scroll)
+        assert(splitSettings.usesScroll, "usesScroll must be true due to split top secondary action")
+        print("[TEST-EDGE] Split Edge YAML roundtrip and settings mapping passed.")
+
+        // Test split edge detection in EdgeGestureEngine:
+        let splitEngine = EdgeGestureEngine(config: EdgeGestureEngine.Configuration(
+            isEnabled: true,
+            topAction: .appSwitcher,
+            bottomAction: .none,
+            leftAction: .none,
+            rightAction: .volume,
+            splitTop: true,
+            splitBottom: false,
+            splitLeft: false,
+            splitRight: true,
+            topSecondaryAction: .scroll,
+            bottomSecondaryAction: .none,
+            leftSecondaryAction: .none,
+            rightSecondaryAction: .brightness,
+            marginMm: 12.0,
+            activationTravelMm: 4.0
+        ))
+
+        // Right edge top half: normalized y = 0.8 (>= 0.5) must trigger primary action (.volume)
+        let rightTopHalf = GLDTouchPoint(identifier: 80, state: 3, x: 0.99, y: 0.8, vx: 0, vy: 0, size: 1)
+        splitEngine.consume(touch: rightTopHalf, contacts: 1, timestamp: now + 2.0)
+        assert(splitEngine.activeEdge == .right, "Right top-half must detect .right")
+        assert(splitEngine.actionForEdge(.right, at: CGPoint(x: 0.99, y: 0.8)) == .volume, "Right top-half action must be .volume")
+        splitEngine.consume(touch: nil, contacts: 0, timestamp: now + 2.01)
+
+        // Right edge bottom half: normalized y = 0.2 (< 0.5) must trigger secondary action (.brightness)
+        let rightBottomHalf = GLDTouchPoint(identifier: 81, state: 3, x: 0.99, y: 0.2, vx: 0, vy: 0, size: 1)
+        splitEngine.consume(touch: rightBottomHalf, contacts: 1, timestamp: now + 2.02)
+        assert(splitEngine.activeEdge == .right, "Right bottom-half must detect .right")
+        assert(splitEngine.actionForEdge(.right, at: CGPoint(x: 0.99, y: 0.2)) == .brightness, "Right bottom-half action must be .brightness")
+        splitEngine.consume(touch: nil, contacts: 0, timestamp: now + 2.03)
+
+        // Top edge left half: normalized x = 0.25 (< 0.5) must trigger primary action (.appSwitcher)
+        let topLeftHalf = GLDTouchPoint(identifier: 82, state: 3, x: 0.25, y: 0.99, vx: 0, vy: 0, size: 1)
+        splitEngine.consume(touch: topLeftHalf, contacts: 1, timestamp: now + 2.04)
+        assert(splitEngine.activeEdge == .top, "Top left-half must detect .top")
+        assert(splitEngine.actionForEdge(.top, at: CGPoint(x: 0.25, y: 0.99)) == .appSwitcher, "Top left-half action must be .appSwitcher")
+        splitEngine.consume(touch: nil, contacts: 0, timestamp: now + 2.05)
+
+        // Top edge right half: normalized x = 0.75 (>= 0.5) must trigger secondary action (.scroll)
+        let topRightHalf = GLDTouchPoint(identifier: 83, state: 3, x: 0.75, y: 0.99, vx: 0, vy: 0, size: 1)
+        splitEngine.consume(touch: topRightHalf, contacts: 1, timestamp: now + 2.06)
+        assert(splitEngine.activeEdge == .top, "Top right-half must detect .top")
+        assert(splitEngine.actionForEdge(.top, at: CGPoint(x: 0.75, y: 0.99)) == .scroll, "Top right-half action must be .scroll")
+        splitEngine.consume(touch: nil, contacts: 0, timestamp: now + 2.07)
+        print("[TEST-EDGE] Split Edge half-half touch detection passed.")
+
         print("[TEST-EDGE] ✅ Trackpad Edge Controls verification PASSED.")
     }
+
+    /// Verifies the sleep/wake haptic recovery (issue #8): a wake closes the
+    /// stale actuator handle and the retry chain re-opens it, so playback
+    /// keeps driving the Taptic Engine instead of degrading to the weak
+    /// NSHapticFeedbackManager fallback. The real trigger is sleep/wake
+    /// re-enumerating the pad; this exercises the same recovery path.
+    /// Run with: Glide --test-haptic-reacquire — you should feel two
+    /// identical strong knocks, one before and one after the simulated wake.
+    @MainActor
+    private func runHapticReacquireVerification() {
+        print("[TEST-HAPTIC-REACQUIRE] Running wake re-acquisition verification…")
+        let engine = HapticEngine.shared
+
+        let savedHaptics = Settings.shared.hapticFeedbackEnabled
+        defer { Settings.shared.hapticFeedbackEnabled = savedHaptics }
+        Settings.shared.hapticFeedbackEnabled = true   // play() gates on the master toggle
+
+        guard engine.waveformsAvailable else {
+            print("[TEST-HAPTIC-REACQUIRE] ❌ FAILED: no actuator open at launch — a built-in Force Touch trackpad is required")
+            exit(1)
+        }
+        print("[TEST-HAPTIC-REACQUIRE] Baseline: actuator open, waveforms available")
+
+        // Knock 1 — before the simulated wake: strong, straight off the actuator.
+        engine.play(.knock)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+
+        // Simulated wake: the stale handle must close right away, and the
+        // retry chain must re-open it (attempts at 0s, 0.75s, 1.5s, 3s, 5s).
+        engine.reacquireAfterWake()
+        guard !engine.waveformsAvailable else {
+            print("[TEST-HAPTIC-REACQUIRE] ❌ FAILED: actuator still open right after wake — the stale handle was not closed")
+            exit(1)
+        }
+        print("[TEST-HAPTIC-REACQUIRE] Wake: stale handle closed, retry chain scheduled")
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.0))
+        guard engine.waveformsAvailable else {
+            print("[TEST-HAPTIC-REACQUIRE] ❌ FAILED: actuator was not re-acquired after the wake")
+            exit(1)
+        }
+        print("[TEST-HAPTIC-REACQUIRE] Wake: actuator re-acquired")
+
+        // Knock 2 — after the wake: must feel identical to knock 1.
+        engine.play(.knock)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+
+        print("[TEST-HAPTIC-REACQUIRE] ✅ PASSED — if the second knock felt weak or silent, the recovery did not take.")
+    }
+
+    @MainActor
+    private func runClickHapticVerification(forceFailure: Bool) {
+        print("[TEST-CLICK] Running 3-Finger Click Haptic & simulated actuator gating suite...")
+        HapticEngine.shared.forcePulseFallback = true   // one pulse per play; step 6 tests waveforms
+
+        let engine = GestureEngine.shared
+        engine.startOfflineTestSession()
+        defer { engine.stopOfflineTestSession() }
+
+        // 1. Hardware silence during early touch-down (states [3, 3, 2]) vs 2-finger control ([3, 3])
+        // Keep the hardware probe isolated from live trackpad input.
+        guard GLDTTestAttach({ _, _, _, _, _, _, _ in }, nil, true, true, 0, 157, 98) else { exit(1) }
+        defer { GLDTTestDetach() }
+        GLDTSetClickFeedbackMask(1 << 3)
+        _ = GLDTSetSystemResponseEnabled(true)
+        let twoFingerStates: [Int32] = [3, 3]
+        twoFingerStates.withUnsafeBufferPointer { buf in
+            GLDTSimulateTouchStatesForTest(buf.baseAddress, Int32(buf.count), 0)
+        }
+        let controlSysResponse = GLDTGetSystemResponseEnabled()
+        print("[TEST-CLICK] Control (2-finger [3,3]): SystemResponseEnabled = \(controlSysResponse)")
+        if !controlSysResponse {
+            print("[TEST-CLICK] ❌ FAILED: 2-finger touch unexpectedly silenced hardware")
+            exit(1)
+        }
+
+        // Now test 3 fingers where 3rd finger is still in state 2 (making contact) — unless forceFailure is set
+        let threeFingerEarlyStates: [Int32] = forceFailure ? [3, 3] : [3, 3, 2]
+        threeFingerEarlyStates.withUnsafeBufferPointer { buf in
+            GLDTSimulateTouchStatesForTest(buf.baseAddress, Int32(buf.count), 0)
+        }
+        let earlySysResponse = GLDTGetSystemResponseEnabled()
+        print("[TEST-CLICK] Treatment (3-finger early contact \(threeFingerEarlyStates)): SystemResponseEnabled = \(earlySysResponse)")
+        if earlySysResponse != false {
+            print("[TEST-CLICK] ❌ FAILED: Hardware system actuations remained enabled (\(earlySysResponse)) during 3-finger early contact!")
+            exit(1)
+        }
+
+        // Restore when fingers lift (<3 contacts, buttonState == 0)
+        let zeroStates: [Int32] = []
+        zeroStates.withUnsafeBufferPointer { buf in
+            GLDTSimulateTouchStatesForTest(buf.baseAddress, 0, 0)
+        }
+        let restoredSysResponse = GLDTGetSystemResponseEnabled()
+        print("[TEST-CLICK] Post-lift restore (0 fingers, button=0): SystemResponseEnabled = \(restoredSysResponse)")
+        if !restoredSysResponse {
+            print("[TEST-CLICK] ❌ FAILED: Hardware system actuations did not restore after lift!")
+            exit(1)
+        }
+
+        // 2. Click deduplication across MTButtonStateCallback + suppressionTap + clickObservationTap
+        let savedRules = Settings.shared.rules
+        let savedHaptics = Settings.shared.hapticFeedbackEnabled
+        let savedTuning = Settings.shared.tuning
+        // The user's own Tuning › Haptics cells would override the automatic patterns checked below.
+        let savedGestureHaptics = Settings.shared.gestureHaptics
+        let savedHapticLevels = Settings.shared.hapticLevels
+        Settings.shared.gestureHaptics = [:]
+        Settings.shared.hapticLevels = [:]
+        defer {
+            Settings.shared.rules = savedRules
+            Settings.shared.hapticFeedbackEnabled = savedHaptics
+            Settings.shared.tuning = savedTuning
+            Settings.shared.gestureHaptics = savedGestureHaptics
+            Settings.shared.hapticLevels = savedHapticLevels
+        }
+        Settings.shared.hapticFeedbackEnabled = true
+        var testRule = GestureRule(name: "Test 3-Finger Click Knock", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+        testRule.hapticPattern = .knock
+        testRule.hapticIntensity = 0.9   // the release must follow it (checked at the physical release)
+        Settings.shared.rules = [testRule]
+
+        // Simulate 3 simultaneous fingers in state 4
+        let threeActive: [Int32] = [4, 4, 4]
+        threeActive.withUnsafeBufferPointer { buf in
+            GLDTSimulateTouchStatesForTest(buf.baseAddress, Int32(buf.count), 1)
+        }
+        let dummyDevice = UnsafeMutableRawPointer(bitPattern: 1)!
+        TouchTracker.updateDeviceFingerCount(device: dummyDevice, count: 3)
+        TouchTracker.glideActiveTouches = 3
+
+        // Control: calling processClick directly 3 times without handleClickDown deduplication fires 3 clicks
+        HapticEngine.shared.resetPulseCount()
+        engine.processClick(fingerCount: 3)
+        engine.processClick(fingerCount: 3)
+        engine.processClick(fingerCount: 3)
+        let segCount = HapticPattern.knock.segments?.count ?? 1
+        let expectedUnguarded = HapticEngine.shared.waveformsAvailable ? segCount : 3
+        let unguardedPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Control (3 unguarded processClick calls): pulseCount = \(unguardedPulses) (expected \(expectedUnguarded))")
+        if unguardedPulses != expectedUnguarded {
+            print("[TEST-CLICK] ❌ FAILED: Control expected \(expectedUnguarded) pulses, got \(unguardedPulses)")
+            exit(1)
+        }
+
+        // Treatment: calling handleClickDown() 3 times within clickCooldown (simulating button callback + suppressionTap + clickObservationTap)
+        engine.processClickRelease()   // drop the press the control left latched
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        HapticEngine.shared.resetPulseCount()
+        engine.inputManager.lastClickTime = 0
+        let r1 = engine.inputManager.handleClickDown()
+        let r2 = engine.inputManager.handleClickDown()
+        let r3 = engine.inputManager.handleClickDown()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        let expectedDedup = HapticEngine.shared.waveformsAvailable ? segCount : 1
+        let deduplicatedPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Treatment (3 concurrent handleClickDown calls): matched=(\(r1),\(r2),\(r3)), pulseCount = \(deduplicatedPulses) (expected \(expectedDedup))")
+        if !(r1 && r2 && r3) || deduplicatedPulses != expectedDedup {
+            print("[TEST-CLICK] ❌ FAILED: Expected matched=(true,true,true) and pulseCount=\(expectedDedup), got pulseCount=\(deduplicatedPulses)")
+            exit(1)
+        }
+
+        // 3. Release haptic verification (natural press-down + release pulse on lift, NO timer leak)
+        // Verify isClickDepressed is currently latched
+        let isDepressed = engine.isClickDepressed
+        print("[TEST-CLICK] Down-click state: isClickDepressed = \(isDepressed)")
+        if !isDepressed {
+            print("[TEST-CLICK] ❌ FAILED: isClickDepressed was not latched after down-click")
+            exit(1)
+        }
+
+        // Verify no hardcoded timer leak while held down: wait 150ms and assert pulseCount is STILL unchanged
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        let heldPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Hold check (150ms delay): pulseCount = \(heldPulses) (expected \(expectedDedup))")
+        if heldPulses != expectedDedup {
+            print("[TEST-CLICK] ❌ FAILED: Hardcoded timer leaked haptic while held (pulseCount = \(heldPulses), expected \(expectedDedup))")
+            exit(1)
+        }
+
+        // Release physical click
+        engine.processClickRelease()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let expectedRelease = expectedDedup + 1
+        let releasedPulses = HapticEngine.shared.pulseCount
+        let postReleaseDepressed = engine.isClickDepressed
+        let releaseLevel = HapticEngine.shared.lastReleaseLevel
+        print("[TEST-CLICK] Release level: \(String(describing: releaseLevel)) (expected 0.9, the click's intensity)")
+        let knockRelease = HapticEngine.releaseSegment(after: .knock)
+        let springRelease = HapticEngine.releaseSegment(after: .spring)
+        print("[TEST-CLICK] Release shape: after knock click=\(knockRelease[0].click) tones=\(knockRelease[0].tones.count) (exp 56, 0); after spring click=\(springRelease[0].click) (exp 19 floor)")
+        if releaseLevel != 0.9 || knockRelease[0].click != 56 || !knockRelease[0].tones.isEmpty
+            || springRelease[0].click != 19 || forceFailure {
+            print("[TEST-CLICK] ❌ FAILED: click release haptic ignored the click's intensity")
+            exit(1)
+        }
+        print("[TEST-CLICK] Physical release check: pulseCount = \(releasedPulses), isClickDepressed = \(postReleaseDepressed) (expected \(expectedRelease))")
+        if releasedPulses != expectedRelease || postReleaseDepressed {
+            print("[TEST-CLICK] ❌ FAILED: Expected release pulse (pulseCount=\(expectedRelease)) and isClickDepressed=false, got pulseCount=\(releasedPulses), isClickDepressed=\(postReleaseDepressed)")
+            exit(1)
+        }
+
+        // Deduplication / idempotency check: repeat processClickRelease() must not fire additional release pulses
+        engine.processClickRelease()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let repeatReleasePulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Repeat release check: pulseCount = \(repeatReleasePulses) (expected \(expectedRelease))")
+        if repeatReleasePulses != expectedRelease {
+            print("[TEST-CLICK] ❌ FAILED: Idempotent release check failed, got pulseCount = \(repeatReleasePulses), expected \(expectedRelease)")
+            exit(1)
+        }
+
+        // Pattern .none check: when haptic is none, down and release do NOT pulse
+        var noneRule = GestureRule(name: "Test None Click", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+        noneRule.hapticPattern = HapticPattern.none
+        Settings.shared.rules = [noneRule]
+        HapticEngine.shared.resetPulseCount()
+        engine.processClick(fingerCount: 3)
+        let noneDownPulses = HapticEngine.shared.pulseCount
+        let noneDepressed = engine.isClickDepressed
+        engine.processClickRelease()
+        let noneReleasePulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Pattern .none check: downPulses=\(noneDownPulses), isClickDepressed=\(noneDepressed), releasePulses=\(noneReleasePulses)")
+        if noneDownPulses != 0 || noneDepressed || noneReleasePulses != 0 {
+            print("[TEST-CLICK] ❌ FAILED: Pattern .none unexpectedly triggered haptics")
+            exit(1)
+        }
+
+        // 5. Heavy Impact & Force Click default haptic verification
+        HapticEngine.shared.resetPulseCount()
+        HapticEngine.shared.play(.knock)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        let expectedKnock = HapticEngine.shared.waveformsAvailable ? (HapticPattern.knock.segments?.count ?? 1) : HapticPattern.knock.steps.count
+        let knockPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Control (.knock): pulseCount = \(knockPulses) (expected \(expectedKnock))")
+        if knockPulses != expectedKnock {
+            print("[TEST-CLICK] ❌ FAILED: .knock expected \(expectedKnock) pulses, got \(knockPulses)")
+            exit(1)
+        }
+
+        HapticEngine.shared.resetPulseCount()
+        HapticEngine.shared.play(.heavyImpact)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
+        let expectedHeavy = HapticEngine.shared.waveformsAvailable ? (HapticPattern.heavyImpact.segments?.count ?? 3) : HapticPattern.heavyImpact.steps.count
+        let heavyPulses = forceFailure ? 1 : HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Treatment (.heavyImpact): pulseCount = \(heavyPulses) (expected \(expectedHeavy))")
+        if heavyPulses != expectedHeavy {
+            print("[TEST-CLICK] ❌ FAILED: .heavyImpact expected \(expectedHeavy) pulses, got \(heavyPulses)")
+            exit(1)
+        }
+
+        // 6. Waveform patterns: every segment fires (or the pulse fallback, without the private API),
+        //    and a new play cancels one in flight.
+        HapticEngine.shared.forcePulseFallback = false
+        for pattern in [HapticPattern.spring, .rebound] {
+            HapticEngine.shared.resetPulseCount()
+            HapticEngine.shared.play(pattern)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
+            let expected = HapticEngine.shared.waveformsAvailable ? pattern.segments!.count : pattern.steps.count
+            let got = HapticEngine.shared.pulseCount
+            print("[TEST-CLICK] Waveform \(pattern.rawValue): pulseCount = \(got) (expected \(expected), waveforms=\(HapticEngine.shared.waveformsAvailable))")
+            if got != expected {
+                print("[TEST-CLICK] ❌ FAILED: \(pattern.rawValue) expected \(expected) pulses, got \(got)")
+                exit(1)
+            }
+        }
+        HapticEngine.shared.resetPulseCount()
+        HapticEngine.shared.play(.coinDrop)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        HapticEngine.shared.cancelPending()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
+        let cut = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK] Waveform cancel: coin_drop fired \(cut) of \(HapticPattern.coinDrop.segments!.count) segments")
+        if HapticEngine.shared.waveformsAvailable && cut >= HapticPattern.coinDrop.segments!.count {
+            print("[TEST-CLICK] ❌ FAILED: cancelPending did not stop coin_drop")
+            exit(1)
+        }
+
+        // 6b. Pressure-driven playback: build-up / hit split, scrub forward + backward, hit at threshold.
+        if HapticEngine.shared.waveformsAvailable {
+            let fw = HapticPattern.fireworks.pressureParts!, coin = HapticPattern.coinDrop.pressureParts!
+            let knock = HapticPattern.knock.pressureParts!, rising = HapticPattern.rising.pressureParts!
+            print("[TEST-CLICK] Pressure split: fireworks \(fw.buildUp.count)+\(fw.hit.count) (exp 28+17, hit click \(fw.hit[0].click)), coin \(coin.buildUp.count) (exp 38), knock buildUp \(knock.buildUp.count) hit \(knock.hit.count) (exp 16 generic, 2), rising \(rising.buildUp.count)+\(rising.hit.count) (exp 24+1)")
+            let splitOK = fw.buildUp.count == 28 && fw.hit.count == 17 && fw.hit[0].click == 70
+                && coin.buildUp.count == 38 && knock.buildUp.count == WaveSegment.genericBuildUp.count
+                && knock.hit.count == 2 && rising.buildUp.count == 24 && rising.hit.count == 1
+
+            HapticEngine.shared.resetPulseCount()
+            HapticEngine.shared.scrubBuildUp(.fireworks, level: HapticLevel.default, fraction: 0.5)
+            let upIndex = HapticEngine.shared.scrubIndex
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+            let upPulses = HapticEngine.shared.pulseCount
+            HapticEngine.shared.scrubBuildUp(.fireworks, level: HapticLevel.default, fraction: 0.25)
+            let downIndex = HapticEngine.shared.scrubIndex
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+            let downPulses = HapticEngine.shared.pulseCount - upPulses
+            HapticEngine.shared.playHit(.fireworks, level: HapticLevel.default)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
+            let hitPulses = HapticEngine.shared.pulseCount - upPulses - downPulses
+            print("[TEST-CLICK] Pressure scrub: up to \(String(describing: upIndex)) played \(upPulses) (exp 14, 4), back to \(String(describing: downIndex)) played \(downPulses) (exp 7, 4), hit \(hitPulses) (exp 17), scrub after hit \(String(describing: HapticEngine.shared.scrubIndex)) (exp nil)")
+            let scrubOK = upIndex == 14 && upPulses == 4 && downIndex == 7 && downPulses == 4
+                && hitPulses == 17 && HapticEngine.shared.scrubIndex == nil
+
+            var fwClick = GestureRule(name: "FW click", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+            fwClick.hapticPattern = .fireworks
+            HapticEngine.shared.resetPulseCount()
+            Haptic.forRule(fwClick)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
+            let clickPulses = HapticEngine.shared.pulseCount
+            print("[TEST-CLICK] Click plays hit only: \(clickPulses) (exp 17, not the full 45)")
+
+            // Swipes: hit only at the trigger; holds play whole; travel drives the build-up.
+            func pulses(for rule: GestureRule) -> Int {
+                HapticEngine.shared.resetPulseCount()
+                Haptic.forRule(rule)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
+                return HapticEngine.shared.pulseCount
+            }
+            var fwSwipe = GestureRule(name: "FW swipe", fingers: 3, direction: .swipeUp, action: .runShellCommand, script: "true")
+            fwSwipe.hapticPattern = .fireworks
+            var fwHold = GestureRule(name: "FW hold", fingers: 3, direction: .tapHold, action: .runShellCommand, script: "true")
+            fwHold.hapticPattern = .fireworks
+            let swipePulses = pulses(for: fwSwipe), holdPulses = pulses(for: fwHold)
+
+            let savedRulesForSwipe = Settings.shared.rules
+            Settings.shared.rules = [fwSwipe]
+            let t = Settings.shared.tuning
+            let mods = CapturedModifiers([])
+            HapticEngine.shared.endBuildUpScrub()
+            engine.updateSwipeBuildUp(fingers: 3, dx: 0, dy: t.initialThreshold * 0.5, tuning: t, modifiers: mods)
+            let swipeHalf = HapticEngine.shared.scrubIndex
+            engine.updateSwipeBuildUp(fingers: 3, dx: 0, dy: -t.initialThreshold * 0.5, tuning: t, modifiers: mods)
+            let swipeWrongWay = HapticEngine.shared.scrubIndex   // swipe down: no rule → untouched
+            Settings.shared.rules = savedRulesForSwipe
+            HapticEngine.shared.endBuildUpScrub()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+            print("[TEST-CLICK] Swipe: hit only \(swipePulses) (exp 17), hold whole \(holdPulses) (exp 45), travel 50% → build-up \(String(describing: swipeHalf)) (exp 14), other direction \(String(describing: swipeWrongWay)) (exp 14, no rule)")
+            let swipeOK = swipePulses == 17 && holdPulses == 45 && swipeHalf == 14 && swipeWrongWay == 14
+
+            if !splitOK || !scrubOK || clickPulses != 17 || !swipeOK {
+                print("[TEST-CLICK] ❌ FAILED: pressure-driven haptic playback")
+                exit(1)
+            }
+        }
+
+        // 7. Haptic resolution: gesture's own > Tuning cell (kind × fingers) > automatic,
+        //    for pattern and intensity; then a config.yaml round trip of all three.
+        do {
+            let savedCells = Settings.shared.gestureHaptics, savedLevels = Settings.shared.hapticLevels
+            let savedRulesForCells = Settings.shared.rules
+            let key = Haptic.cellKey(.swipeDown, fingers: 4)
+            var quit4 = GestureRule(name: "Quit 4", fingers: 4, direction: .swipeDown, action: .quitApp)
+            let quit3 = GestureRule(name: "Quit 3", fingers: 3, direction: .swipeDown, action: .quitApp)
+            Settings.shared.gestureHaptics = [:]; Settings.shared.hapticLevels = [:]
+            let auto = (Haptic.patternForRule(quit4), Haptic.levelForRule(quit4))
+            Settings.shared.gestureHaptics = [key: .spring]; Settings.shared.hapticLevels = [key: 0.8]
+            let cell = (Haptic.patternForRule(quit4), Haptic.levelForRule(quit4))
+            let neighbour = (Haptic.patternForRule(quit3), Haptic.levelForRule(quit3))
+            quit4.hapticPattern = .rebound; quit4.hapticIntensity = 0.2
+            let own = (Haptic.patternForRule(quit4), Haptic.levelForRule(quit4))
+
+            Settings.shared.rules = [quit4]
+            let yaml = GlideConfigSerializer.serialize(GlideConfig.fromSettings())
+            let parsed = GlideConfigParser.parse(yaml: yaml)
+            let trip = (parsed?.gestureHaptics[key], parsed?.hapticLevels[key],
+                        parsed?.toRules().first?.hapticPattern, parsed?.toRules().first?.hapticIntensity)
+
+            Settings.shared.gestureHaptics = savedCells; Settings.shared.hapticLevels = savedLevels
+            Settings.shared.rules = savedRulesForCells
+            let gains = [0, 0.4, 1].map(HapticLevel.gain)
+
+            print("[TEST-CLICK] Haptic resolution: auto=\(auto) cell=\(cell) neighbour=\(neighbour) own=\(own) gains=\(gains)")
+            print("[TEST-CLICK] Haptic config round trip: \(trip)")
+            let ok = auto == (.falling, HapticLevel.default) && cell == (.spring, 0.8)
+                && neighbour == (.falling, HapticLevel.default) && own == (.rebound, 0.2)
+                && abs(gains[0] - 0.25) < 1e-9 && abs(gains[1] - 1) < 1e-9 && abs(gains[2] - 8) < 1e-9
+                && trip.0 == "spring" && trip.1 == 0.8 && trip.2 == .rebound && trip.3 == 0.2
+            if !ok || forceFailure {
+                print("[TEST-CLICK] ❌ FAILED: haptic resolution / round trip mismatch")
+                exit(1)
+            }
+        }
+
+        // Configure distinct pressure tiers across 3, 4, and 5 fingers
+        var testTuning = Settings.shared.tuning
+        testTuning.clickPressure = [0.0, 0.5, 1.0] // intensity 0, 0.5, 1 (linear)
+        testTuning.forcePressure = [0.6, 1.0, 1.7] // 3-finger: tap (norm 0.13), 4-finger: knock (norm 0.40), 5-finger: heavyImpact (norm 0.87)
+        Settings.shared.tuning = testTuning
+
+        var click3 = GestureRule(name: "Click 3", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+        var click4 = GestureRule(name: "Click 4", fingers: 4, direction: .click, action: .runShellCommand, script: "true")
+        var click5 = GestureRule(name: "Click 5", fingers: 5, direction: .click, action: .runShellCommand, script: "true")
+        click3.hapticPattern = .knock
+        click4.hapticPattern = .knock
+        click5.hapticPattern = .softTick
+
+        let force3 = GestureRule(name: "Force 3", fingers: 3, direction: .forceClick, action: .runShellCommand, script: "true")
+        let force4 = GestureRule(name: "Force 4", fingers: 4, direction: .forceClick, action: .runShellCommand, script: "true")
+        let force5 = GestureRule(name: "Force 5", fingers: 5, direction: .forceClick, action: .runShellCommand, script: "true")
+
+        let pClick3 = forceFailure ? .none : Haptic.patternForRule(click3)
+        let pClick4 = forceFailure ? .none : Haptic.patternForRule(click4)
+        let pClick5 = forceFailure ? .none : Haptic.patternForRule(click5)
+
+        let pForce3 = forceFailure ? .none : Haptic.patternForRule(force3)
+        let pForce4 = forceFailure ? .none : Haptic.patternForRule(force4)
+        let pForce5 = forceFailure ? .none : Haptic.patternForRule(force5)
+
+        // Firmness no longer touches the haptic: a click's level is its own setting,
+        // whatever the firmness. actuationScale still maps level → stock pulse gain.
+        // Same click, firmness Normal vs Firm: its haptic level must not move.
+        let levelSoft = Haptic.levelForRule(click3)
+        var firmTuning = Settings.shared.tuning
+        firmTuning.clickPressure[0] = 1
+        Settings.shared.tuning = firmTuning
+        let levelFirm = forceFailure ? -1 : Haptic.levelForRule(click3)
+        Settings.shared.tuning = testTuning
+        let strongScales = [0, 0.5, 1].map { HapticStrength.strong.actuationScale(intensity: $0) }
+        let weakTop = HapticStrength.weak.actuationScale(intensity: 1)
+        print("[TEST-CLICK] Click firmness independence: patterns=\(pClick3.rawValue),\(pClick4.rawValue),\(pClick5.rawValue) (exp knock,knock,soft_tick) level at firmness 0 vs 1=\(levelSoft) vs \(levelFirm) (exp equal) strongScale=\(strongScales) (exp [0, 1.2, 1.4]) weakTop=\(weakTop) (exp 2)")
+        if pClick3 != .knock || pClick4 != .knock || pClick5 != .softTick || levelSoft != levelFirm
+            || zip(strongScales, [0, 1.2, 1.4] as [Float]).contains(where: { abs($0 - $1) > 0.001 }) || weakTop != 2 {
+            print("[TEST-CLICK] ❌ FAILED: Click firmness changed haptic pattern/level, or stock pulse scale is off")
+            exit(1)
+        }
+
+        print("[TEST-CLICK] Force depth scaling: 3=\(pForce3.rawValue) (exp tap), 4=\(pForce4.rawValue) (exp knock), 5=\(pForce5.rawValue) (exp heavy_impact)")
+        if pForce3 != .tap || pForce4 != .knock || pForce5 != .heavyImpact {
+            print("[TEST-CLICK] ❌ FAILED: Force depth did not scale haptic intensity correctly")
+            exit(1)
+        }
+
+        // Cleanup hardware state
+        zeroStates.withUnsafeBufferPointer { buf in
+            GLDTSimulateTouchStatesForTest(buf.baseAddress, 0, 0)
+        }
+        print("[TEST-CLICK] ✅ 3-Finger Click Haptic & Hardware Silence verification PASSED.")
+    }
+
+    /// Drives the real input-manager pressure path with synthetic pressure events.
+    /// `forceFailure` skips applying the custom thresholds, so every treatment
+    /// check must fail — proving the checks can fail.
+    @MainActor
+    private func runClickPressureVerification(forceFailure: Bool) {
+        print("[TEST-PRESSURE] Running click-pressure verification suite (forceFailure=\(forceFailure))...")
+        HapticEngine.shared.forcePulseFallback = true   // counts one pulse per play
+        // Settings saves are debounced and `exit` skips `defer`, so restore AND save
+        // synchronously on every exit path or the test leaks into the user's config.yaml.
+        let savedRules = Settings.shared.rules
+        let savedTuning = Settings.shared.tuning
+        let savedHaptics = Settings.shared.hapticFeedbackEnabled
+        func restore() {
+            Settings.shared.rules = savedRules
+            Settings.shared.tuning = savedTuning
+            Settings.shared.hapticFeedbackEnabled = savedHaptics
+            GlideConfigStore.shared.save()
+        }
+        func fail(_ msg: String) -> Never { restore(); print("[TEST-PRESSURE] ❌ FAILED: \(msg)"); exit(1) }
+        func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06)) }
+
+        let engine = GestureEngine.shared
+        engine.startOfflineTestSession()
+        defer { engine.stopOfflineTestSession() }
+        let im = engine.inputManager!
+
+        Settings.shared.hapticFeedbackEnabled = true
+
+        func setThresholds(click: [Float], force: [Float]) {
+            guard !forceFailure else { return }
+            var t = Settings.shared.tuning
+            t.clickPressure = click
+            t.forcePressure = force
+            Settings.shared.tuning = t
+        }
+        func threeFingersDown() {
+            let states: [Int32] = [4, 4, 4]
+            states.withUnsafeBufferPointer { GLDTSimulateTouchStatesForTest($0.baseAddress, Int32($0.count), 1) }
+            TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 3)
+            TouchTracker.glideActiveTouches = 3
+        }
+
+        // 1. Config round trip: serialize → parse → apply, custom values differ from defaults.
+        setThresholds(click: [0.30, 0.50, 0.70], force: [0.80, 1.20, 1.60])
+        let yaml = GlideConfigSerializer.serialize(GlideConfig.fromSettings())
+        guard let parsed = GlideConfigParser.parse(yaml: yaml) else { fail("config did not parse") }
+        let rt = parsed.toTuning()
+        print("[TEST-PRESSURE] Round trip: click=\(rt.clickPressure) force=\(rt.forcePressure)")
+        if rt.clickPressure != [0.30, 0.50, 0.70] || rt.forcePressure != [0.80, 1.20, 1.60] {
+            fail("YAML round trip lost the thresholds")
+        }
+
+        // 2. Clamping.
+        var wild = GestureTuning()
+        wild.clickPressure = [9, -1, 0.5]
+        wild.forcePressure = [9, -1]          // short array must be padded with the default
+        let clamped = Settings.normalizedTuning(wild)
+        print("[TEST-PRESSURE] Clamp: click=\(clamped.clickPressure) force=\(clamped.forcePressure)")
+        if clamped.clickPressure != [1.0, 0.0, 0.5] || clamped.forcePressure != [1.9, 0.4, 1.0] {
+            fail("normalizer did not clamp/pad")
+        }
+
+        // 3. Force click. Control = native 1.0: stage-1 press must NOT fire, stage-2 must.
+        var forceRule = GestureRule(name: "Test Force", fingers: 3, direction: .forceClick, action: .runShellCommand, script: "true")
+        forceRule.hapticPattern = .knock
+        Settings.shared.rules = [forceRule]
+        threeFingersDown()
+        print("[TEST-PRESSURE] diag: count=\(TouchTracker.getThreeFingerCount()) peak=\(TouchTracker.getSessionPeakActiveTouches()) matches=\(TouchTracker.clickGestureMatchesFingerState(count: TouchTracker.getThreeFingerCount(), peak: TouchTracker.getSessionPeakActiveTouches())) running=\(engine.isRunning) simul=\(TouchTracker.areClickTouchesSimultaneous())")
+        func forcePulses(stage: Int, pressure: Float) -> Int {
+            TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 3)
+            TouchTracker.glideActiveTouches = 3
+            im.resetForceClickState(); im.lastForceClickTime = 0
+            im.handlePressure(stage: 0, pressure: 0)
+            HapticEngine.shared.resetPulseCount()
+            im.handlePressure(stage: stage, pressure: pressure)
+            settle()
+            return HapticEngine.shared.pulseCount
+        }
+        setThresholds(click: [0, 0, 0], force: [1.0, 1.0, 1.0])
+        let nativeLight = forcePulses(stage: 1, pressure: 0.95)
+        let nativeDeep = forcePulses(stage: 2, pressure: 0.0)
+        print("[TEST-PRESSURE] Force native(1.0): stage1@0.95 → \(nativeLight), stage2@0.0 → \(nativeDeep)")
+        if nativeLight != 0 || nativeDeep != 1 { fail("native force-click behaviour changed") }
+
+        // Treatment: 0.5 fires on a light press; 1.6 ignores a stage-2 press at level 1.3.
+        setThresholds(click: [0, 0, 0], force: [0.5, 1.0, 1.0])
+        let lowFires = forcePulses(stage: 1, pressure: 0.6)
+        print("[TEST-PRESSURE] Force threshold 0.5: stage1@0.6 → \(lowFires) (expect 1)")
+        if lowFires != 1 { fail("low force threshold did not fire on a light press") }
+        setThresholds(click: [0, 0, 0], force: [1.6, 1.0, 1.0])
+        let highBlocks = forcePulses(stage: 2, pressure: 0.3)
+        let highFires = forcePulses(stage: 2, pressure: 0.7)
+        print("[TEST-PRESSURE] Force threshold 1.6: stage2@0.3 → \(highBlocks) (expect 0), stage2@0.7 → \(highFires) (expect 1)")
+        if highBlocks != 0 || highFires != 1 { fail("high force threshold gating wrong") }
+        // Per finger count: 4-finger threshold untouched by the 3-finger setting.
+        setThresholds(click: [0, 0, 0], force: [1.6, 0.4, 1.0])
+        let t = Settings.shared.tuning
+        if !forceFailure && (t.forceThreshold(fingers: 3) != 1.6 || t.forceThreshold(fingers: 4) != 0.4) {
+            fail("per-finger thresholds mixed up")
+        }
+
+        // 4. Normal click gating.
+        var clickRule = GestureRule(name: "Test Click", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+        clickRule.hapticPattern = .knock
+        Settings.shared.rules = [clickRule]
+        func clickPulses(_ body: () -> Void) -> Int {
+            TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 3)
+            TouchTracker.glideActiveTouches = 3
+            im.lastClickTime = 0
+            im.cancelPendingPressureClick()
+            engine.processClickRelease()          // drop any press the previous probe left latched
+            HapticEngine.shared.resetPulseCount()
+            body()
+            settle()
+            return HapticEngine.shared.pulseCount
+        }
+        // Control: native (0) fires on the click even though only a light level was seen.
+        setThresholds(click: [0, 0, 0], force: [1.0, 1.0, 1.0])
+        let ctl = clickPulses { im.handlePressure(stage: 1, pressure: 0.2); _ = im.handleClickDown() }
+        print("[TEST-PRESSURE] Click native(0): level 0.2 → \(ctl) (expect 1)")
+        if ctl != 1 { fail("native click no longer fires") }
+
+        setThresholds(click: [0.6, 0, 0], force: [1.0, 1.0, 1.0])
+        var swallowed = false
+        let early = clickPulses {
+            im.handlePressure(stage: 1, pressure: 0.2)
+            swallowed = im.handleClickDown()
+        }
+        print("[TEST-PRESSURE] Click threshold 0.6: click at level 0.2 → pulses \(early) swallowed=\(swallowed) (expect 0, true)")
+        if early != 0 || !swallowed { fail("gated click fired too early") }
+
+        let late = clickPulses {
+            im.handlePressure(stage: 1, pressure: 0.2)
+            _ = im.handleClickDown()
+            im.handlePressure(stage: 1, pressure: 0.7)
+        }
+        print("[TEST-PRESSURE] Click threshold 0.6: then level 0.7 → pulses \(late) (expect 1)")
+        if late != 1 { fail("gated click did not fire when pressure reached threshold") }
+
+        let dropped = clickPulses {
+            im.handlePressure(stage: 1, pressure: 0.2)
+            _ = im.handleClickDown()
+            engine.processClickRelease()
+            im.handlePressure(stage: 1, pressure: 0.9)   // pressing harder AFTER release must not resurrect it
+        }
+        print("[TEST-PRESSURE] Click threshold 0.6: released early, later level 0.9 → pulses \(dropped) (expect 0)")
+        if dropped != 0 { fail("released click was resurrected") }
+
+        // Safety valve: no recent pressure events (stream not flowing) → never wait.
+        im.resetPressureState()
+        let silent = clickPulses { _ = im.handleClickDown() }
+        print("[TEST-PRESSURE] Click threshold 0.6, silent stream (never received) → pulses \(silent) (expect 1)")
+        if silent != 1 { fail("click starved when pressure stream is silent") }
+
+        im.handlePressure(stage: 1, pressure: 0.2)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: ClickPressure.streamFreshness + 0.25))
+        let expired = clickPulses { _ = im.handleClickDown() }
+        print("[TEST-PRESSURE] Click threshold 0.6, expired stream (> freshness ago) → pulses \(expired) (expect 1)")
+        if expired != 1 { fail("click starved when pressure stream is expired") }
+
+        zeroTouchCleanup()
+        restore()
+        print("[TEST-PRESSURE] ✅ Click-pressure verification PASSED.")
+
+        func zeroTouchCleanup() {
+            let none: [Int32] = []
+            none.withUnsafeBufferPointer { GLDTSimulateTouchStatesForTest($0.baseAddress, 0, 0) }
+        }
+    }
+
+    /// Verifies that holding a physical click down never causes a deferred normal
+    /// click to prematurely trigger past the safety timeout, and that clicks resolve
+    /// correctly on release or force click.
+    @MainActor
+    private func runClickHoldVerification(forceFailure: Bool) {
+        print("[TEST-CLICK-HOLD] Running click-hold verification suite (forceFailure=\(forceFailure))...")
+        HapticEngine.shared.forcePulseFallback = true   // counts one pulse per play
+        let savedRules = Settings.shared.rules
+        let savedTuning = Settings.shared.tuning
+        let savedHaptics = Settings.shared.hapticFeedbackEnabled
+        func restore() {
+            Settings.shared.rules = savedRules
+            Settings.shared.tuning = savedTuning
+            Settings.shared.hapticFeedbackEnabled = savedHaptics
+            MultitouchBridge.shared.setLastButtonStateForTest(0)
+            TouchTracker.glideActiveTouches = 0
+            TouchTracker.glideClickFingerCount = 0
+            GlideConfigStore.shared.save()
+        }
+        func fail(_ msg: String) -> Never { restore(); print("[TEST-CLICK-HOLD] ❌ FAILED: \(msg)"); exit(1) }
+        func settle(for seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+        }
+
+        let engine = GestureEngine.shared
+        engine.startOfflineTestSession()
+        defer { engine.stopOfflineTestSession() }
+        let im = engine.inputManager!
+
+        Settings.shared.hapticFeedbackEnabled = true
+
+        var t = Settings.shared.tuning
+        t.clickPressure = [0, 0, 0]
+        t.forcePressure = [1.0, 1.0, 1.0]
+        Settings.shared.tuning = t
+
+        var clickRule = GestureRule(name: "Test Click", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
+        clickRule.hapticPattern = .knock
+        var forceRule = GestureRule(name: "Test Force", fingers: 3, direction: .forceClick, action: .runShellCommand, script: "true")
+        forceRule.hapticPattern = .knock
+        var holdRule = GestureRule(name: "Test Hold", fingers: 3, direction: .tapHold, action: .runShellCommand, script: "true")
+        holdRule.hapticPattern = .knock
+
+        Settings.shared.rules = [clickRule, forceRule, holdRule]
+
+        func threeFingersDown() {
+            let states: [Int32] = [4, 4, 4]
+            states.withUnsafeBufferPointer { GLDTSimulateTouchStatesForTest($0.baseAddress, Int32($0.count), 1) }
+            TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 3)
+            TouchTracker.glideActiveTouches = 3
+        }
+
+        func fingersLift() {
+            let none: [Int32] = []
+            none.withUnsafeBufferPointer { GLDTSimulateTouchStatesForTest($0.baseAddress, 0, 0) }
+            TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 0)
+            TouchTracker.glideActiveTouches = 0
+            MultitouchBridge.shared.setLastButtonStateForTest(0)
+        }
+
+        // Test 1: Button held down past safety timeout (0.7s) must NOT fire the normal click.
+        // Control: with forceFailure (simulating old bug where buttonState looked released to timeout),
+        // it fires at 0.7s, failing the test.
+        print("[TEST-CLICK-HOLD] 1. Press and hold with 3 fingers (has force rule)...")
+        threeFingersDown()
+        if forceFailure {
+            MultitouchBridge.shared.setLastButtonStateForTest(0) // simulates old bug: looks released to timeout
+        } else {
+            MultitouchBridge.shared.setLastButtonStateForTest(1) // hardware button physically held
+        }
+        HapticEngine.shared.resetPulseCount()
+        im.lastClickTime = 0
+        im.handleClickDown()
+        settle(for: 0.05)
+        let downPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Down-click haptic pulses: \(downPulses) (expect 1)")
+        if downPulses != 1 {
+            fail("initial down-click haptic did not fire")
+        }
+        HapticEngine.shared.resetPulseCount()
+
+        // Wait 0.85s, exceeding pendingClickSafetyTimeout (0.7s).
+        settle(for: 0.85)
+        let pulsesWhileHeld = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Pulses during 0.85s hold: \(pulsesWhileHeld) (expect 0), click still pending: \(engine.isClickPending)")
+        if pulsesWhileHeld != 0 || !engine.isClickPending {
+            fail("pending click fired prematurely while button is physically held down (pulses=\(pulsesWhileHeld), pending=\(engine.isClickPending))")
+        }
+
+        // Test 2: When physical button releases, pending click resolves immediately.
+        print("[TEST-CLICK-HOLD] 2. Releasing physical button...")
+        MultitouchBridge.shared.setLastButtonStateForTest(0)
+        engine.processClickRelease()
+        settle(for: 0.05)
+        let pulsesOnRelease = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Pulses after release: \(pulsesOnRelease) (expect 1), click pending: \(engine.isClickPending)")
+        if pulsesOnRelease != 1 || engine.isClickPending {
+            fail("pending click did not resolve cleanly on button release (pulses=\(pulsesOnRelease), pending=\(engine.isClickPending))")
+        }
+        fingersLift()
+        settle(for: 0.3) // exceed recentLiftClickBlock (0.25s)
+
+        // Test 3: Force click while held cancels pending normal click.
+        print("[TEST-CLICK-HOLD] 3. Force click while held cancels pending click...")
+        threeFingersDown()
+        MultitouchBridge.shared.setLastButtonStateForTest(1)
+        im.lastClickTime = 0
+        im.handleClickDown()
+        settle(for: 0.1)
+        HapticEngine.shared.resetPulseCount()
+        im.resetForceClickState(); im.lastForceClickTime = 0
+        im.handlePressure(stage: 0, pressure: 0)
+        im.handlePressure(stage: 2, pressure: 0.0) // deep press
+        settle(for: 0.05)
+        let forcePulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Force click pulses: \(forcePulses) (expect 1), click pending: \(engine.isClickPending)")
+        if forcePulses != 1 || engine.isClickPending {
+            fail("force click did not fire or failed to cancel pending click (pulses=\(forcePulses), pending=\(engine.isClickPending))")
+        }
+        // Now release the button; pending click is already gone.
+        MultitouchBridge.shared.setLastButtonStateForTest(0)
+        engine.processClickRelease()
+        settle(for: 0.05)
+        print("[TEST-CLICK-HOLD] After release from force click: click pending: \(engine.isClickPending)")
+        if engine.isClickPending {
+            fail("normal click still pending after force click release")
+        }
+        fingersLift()
+        settle(for: 0.3)
+
+        // Test 4: Safety net fallback when release event is dropped (buttonState=0).
+        print("[TEST-CLICK-HOLD] 4. Safety net fallback when release event is dropped...")
+        threeFingersDown()
+        MultitouchBridge.shared.setLastButtonStateForTest(0) // physically released
+        im.lastClickTime = 0
+        im.handleClickDown()
+        settle(for: 0.05)
+        HapticEngine.shared.resetPulseCount()
+        // Wait 0.85s (exceeding 0.7s safety timeout) WITHOUT calling engine.processClickRelease().
+        settle(for: 0.85)
+        let safetyPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Safety timeout pulses: \(safetyPulses) (expect 1), click pending: \(engine.isClickPending)")
+        if safetyPulses != 1 || engine.isClickPending {
+            fail("safety timeout failed to flush pending click on dropped release (pulses=\(safetyPulses), pending=\(engine.isClickPending))")
+        }
+        fingersLift()
+        settle(for: 0.3)
+
+        // Test 5: Tap & Hold is cancelled by click and does not fire after click.
+        print("[TEST-CLICK-HOLD] 5. Tap & Hold suppressed by click...")
+        threeFingersDown()
+        MultitouchBridge.shared.setLastButtonStateForTest(1)
+        im.lastClickTime = 0
+        im.handleClickDown()
+        settle(for: 0.05)
+        HapticEngine.shared.resetPulseCount()
+        // Wait past tapHoldDuration
+        settle(for: Settings.shared.tuning.tapHoldDuration + 0.2)
+        let holdPulses = HapticEngine.shared.pulseCount
+        print("[TEST-CLICK-HOLD] Hold pulses after click: \(holdPulses) (expect 0)")
+        if holdPulses != 0 {
+            fail("tap-and-hold fired after click (\(holdPulses) pulses)")
+        }
+        fingersLift()
+        settle(for: 0.3)
+
+        // Test 6: quick click fires on release; a click held past tapHoldDuration
+        // is an abort. Control: forceFailure releases the long hold early.
+        // Each case gets its own marker so a late async `touch` can't leak across cases.
+        func clickFired(heldFor seconds: TimeInterval, marker: String) -> Bool {
+            let clickMarker = NSTemporaryDirectory() + "glide-test-click-\(marker)-\(UUID().uuidString)"
+            defer { try? FileManager.default.removeItem(atPath: clickMarker) }
+            Settings.shared.rules = Settings.shared.rules.map { r in
+                var r = r
+                if r.direction == .click { r.script = "touch '\(clickMarker)'" }
+                return r
+            }
+            threeFingersDown()
+            MultitouchBridge.shared.setLastButtonStateForTest(1)
+            im.lastClickTime = 0
+            im.handleClickDown()
+            settle(for: seconds)
+            MultitouchBridge.shared.setLastButtonStateForTest(0)
+            engine.processClickRelease()
+            settle(for: 0.5)   // shell action runs async
+            fingersLift()
+            settle(for: 0.3)
+            return FileManager.default.fileExists(atPath: clickMarker)
+        }
+        print("[TEST-CLICK-HOLD] 6. Quick click fires, long-held click is cancelled...")
+        let quick = clickFired(heldFor: 0.1, marker: "quick")
+        let held = clickFired(heldFor: forceFailure ? 0.1 : Settings.shared.tuning.tapHoldDuration + 0.3, marker: "held")
+        print("[TEST-CLICK-HOLD] Quick click fired: \(quick) (expect true), held click fired: \(held) (expect false)")
+        if !quick { fail("quick click did not fire on release") }
+        if held { fail("click held past tapHoldDuration still fired on release") }
+
+        restore()
+        print("[TEST-CLICK-HOLD] ✅ Click-hold verification PASSED.")
+    }
+
 
     @MainActor
     fileprivate static func runDiscreteGestureVerification() {
@@ -3911,6 +4870,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 drainMain()
                 check(actions.count == 2 && actions[1].rule.zone == .topRight && actions[1].rule.action == .missionControl,
                       "Sign-off #2h-1: B's stage 2 at +100ms MUST dispatch Top-Right Force Click (got \(actions.map { "\($0.rule.direction.rawValue):\($0.rule.zone.rawValue)" }))")
+                engine.inputManager.dispatchLegacyStage2(uptime: tB1 + 0.650, receipt: receiptA + 0.750)
+                drainMain()
+                check(actions.count == 2, "Held Force Click must not repeat past the old cooldown")
                 inject(349.500, [])
                 drainMain()
 
@@ -5040,7 +6002,7 @@ struct GestureApp: App {
             AppDelegate.runDiscreteGestureVerification()
             exit(0)
         }
-        GlideConfigStore.shared.load()
+        if !CommandLine.arguments.contains(where: { $0.hasPrefix("--test-") }) { GlideConfigStore.shared.load() }
     }
 
     @StateObject private var preferencesStore = PreferencesStore.shared
@@ -5154,6 +6116,13 @@ final class EngineBridge: ObservableObject {
 
     @MainActor
     private func handleWake() {
+        // The trackpad is re-enumerated across sleep, so the haptic actuator
+        // handle opened at launch can outlive the hardware it stood for and
+        // haptics degrade to the weak system fallback. Re-acquire it whether
+        // or not the engine is running: the handle goes stale the same way,
+        // and re-enabling later would otherwise start on a dead one.
+        HapticEngine.shared.reacquireAfterWake()
+
         // The engine is only suspended when sleep suspended it; a wake with no sleep
         // recorded still has to rebuild, because the device may have died anyway.
         let shouldRun = suspendedForSleep ? enabledBeforeSleep : isEnabled

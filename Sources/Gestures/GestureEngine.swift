@@ -182,6 +182,7 @@ final class GestureEngine {
 
     // MARK: - Observable state
     private(set) var currentPhaseName: String = "Idle"
+    private var appNapActivity: NSObjectProtocol? = nil
     private(set) var currentFingerCount: Int = 0
     private(set) var isReciprocalActive: Bool = false
     private(set) var currentCentroidX: Float = 0.5
@@ -239,6 +240,7 @@ final class GestureEngine {
         TrackPointController.shared.applySettings()
         EdgeControlsController.shared.applySettings()
         syncDiscreteGestureSettings()
+        SurfaceFeelEngine.settingsDidChange()
         inputManager.setupTaps()
         MultitouchBridge.shared.start(callback: glideMTCallback)
         refreshTrackpadAspectScale()
@@ -251,6 +253,12 @@ final class GestureEngine {
         AppSwitcherState.shared.startMRUTracking()
 
         isRunning = true
+        if appNapActivity == nil {
+            appNapActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "Glide Realtime Gesture Engine"
+            )
+        }
         updateObservableState()
         AppLogger.diagnostic("[Engine] Started")
         AppLogger.logDiagnosticSnapshot(reason: "Engine started")
@@ -381,6 +389,10 @@ final class GestureEngine {
         loggedSession = nil
         discreteRecognizer.reset(newBridgeGeneration: TouchTracker.currentBridgeGeneration())
         isRunning = false
+        if let activity = appNapActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            appNapActivity = nil
+        }
         AppSwitcherState.shared.stopMRUTracking()
         updateObservableState()
         AppLogger.diagnostic("[Engine] Stopped")
@@ -446,6 +458,8 @@ final class GestureEngine {
             ? PhysicalSessionKey(bridgeGeneration: frame.bridgeGeneration, sessionStartUptime: frame.sessionStartUptime)
             : nil
         if frame.rawActiveCount == 0 {
+            // The HID release or safety timer resolves a pending click. Raw
+            // lift can precede delivery of the same press's deep-pressure event.
             if frameKey == nil || discreteClaimedSession == frameKey {
                 discreteClaimedSession = nil
             }
@@ -678,7 +692,7 @@ final class GestureEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + Settings.shared.tuning.tapHoldDuration, execute: work)
     }
 
-    private func cancelHoldTimer() {
+    func cancelHoldTimer() {
         holdWorkItem?.cancel()
         holdWorkItem = nil
         holdArmedFingerCount = 0
@@ -696,6 +710,7 @@ final class GestureEngine {
               (expectedSession == nil || expectedSession == currentActiveSessionKey),
               TouchTracker.glideActiveTouches == Int32(n),
               TouchTracker.glideClickFingerCount == 0,
+              MultitouchBridge.shared.lastButtonState == 0,
               NSEvent.pressedMouseButtons & 1 == 0,   // physical press → click/force-click path
               !isSystemZoomSession,
               discreteClaimedSession == nil,
@@ -1457,6 +1472,7 @@ final class GestureEngine {
     }
 
     private func clearAllPendingClicks() {
+        depressedClick = nil
         for item in pendingClicks { item.timeout?.cancel() }
         pendingClicks.removeAll()
     }
@@ -1525,17 +1541,15 @@ final class GestureEngine {
         let capturedCX = cx ?? sessionRecord?.cx ?? currentCentroidX
         let capturedCY = cy ?? sessionRecord?.cy ?? currentCentroidY
 
-        // A Force Touch trackpad emits this normal click (stage 1) *before* the deep
-        // press (stage 2). If a force-click rule is also configured for this finger
-        // count, we can't yet tell whether this is a normal or force click. Defer it
-        // keyed by originating session & cycle identity so a late release from session A
-        // can never overwrite, flush, or claim a newer session B (Defect #2).
-        let hasForceRule = GestureRuleResolver.bestRule(fingers: n, direction: .forceClick, modifiers: modifiers) != nil
-        if testActionObserver == nil { Haptic.forRule(rule) }
-        if n >= 3 && belongsToCurrent {
-            touchSessionHadDiscreteAction = true
+        // Fire on release so a deep press can supersede a normal click, or
+        // the user can abort by holding. Keep distinct sessions independent.
+        cancelHoldTimer()
+        if testActionObserver == nil {
+            rememberPressFeedback(rule, at: downUptime)
+            Haptic.forRule(rule)
         }
-        if hasForceRule {
+        if n >= 3 && belongsToCurrent { touchSessionHadDiscreteAction = true }
+        do {
             nextLegacyClickCycleID &+= 1
             let cycleID = nextLegacyClickCycleID
             let pressTime = downUptime ?? ProcessInfo.processInfo.systemUptime
@@ -1565,9 +1579,90 @@ final class GestureEngine {
             )
             pendingClicks.append(entry)
             armPendingClickSafetyTimeout(forCycleID: cycleID)
-        } else {
-            fireClickRule(rule, label: "Click", fingerCount: n, sessionKey: resolvedKey,
-                          eventUptime: downUptime, capturedZoom: capturedZoom)
+        }
+    }
+
+    private var depressedClick: (time: TimeInterval, level: Double, pattern: HapticPattern)?
+    var isClickDepressed: Bool { depressedClick != nil }
+    var isClickPending: Bool { !pendingClicks.isEmpty }
+
+    private func rememberPressFeedback(_ rule: GestureRule, at time: TimeInterval?) {
+        let time = time ?? ProcessInfo.processInfo.systemUptime
+        guard time >= (depressedClick?.time ?? 0) else { return }
+        let pattern = Haptic.patternForRule(rule)
+        if Settings.shared.hapticFeedbackEnabled && pattern != .none {
+            depressedClick = (time, Haptic.levelForRule(rule), pattern)
+        }
+    }
+
+    /// Pressure → the build-up of the haptic this press is heading for: the click while
+    /// it waits on click firmness, then the force click up to its depth. The hit itself
+    /// plays from processClick / processForceClick at the threshold (`Haptic.forRule`).
+    /// Pressure only flows once the pad has physically clicked, so the build-up spans
+    /// physical click → threshold; a click at Normal firmness has no range and just hits.
+    func updatePressureHaptic(level: Float) {
+        guard Settings.shared.hapticFeedbackEnabled else { return }
+        let n = TouchTracker.getThreeFingerCount()
+        guard n >= 3 else { return }
+        let tuning = Settings.shared.tuning
+        let clickT = tuning.clickThreshold(fingers: n), forceT = tuning.forceThreshold(fingers: n)
+        let modifiers = captureModifiers()
+        if inputManager.isPressureClickPending, clickT > 0,
+           let rule = GestureRuleResolver.bestRule(fingers: n, direction: .click, modifiers: modifiers) {
+            HapticEngine.shared.scrubBuildUp(Haptic.patternForRule(rule), level: Haptic.levelForRule(rule),
+                                              fraction: Double(level / clickT))
+            return
+        }
+        let start = min(clickT, forceT)
+        guard !inputManager.isForceClickLatched, level < forceT, forceT > start,
+              let rule = GestureRuleResolver.forceClickRule(
+                fingers: n, cx: currentCentroidX, cy: currentCentroidY,
+                margin: tuning.forceClickMargin, modifiers: modifiers) else { return }
+        HapticEngine.shared.scrubBuildUp(Haptic.patternForRule(rule), level: Haptic.levelForRule(rule),
+                                          fraction: Double((level - start) / (forceT - start)))
+    }
+
+    /// Swipe travel → the build-up of the haptic the swipe is heading for; the hit plays
+    /// when the swipe fires (`Haptic.forRule`). Called per frame on the multitouch thread
+    /// while the swipe is short of its trigger distance.
+    func updateSwipeBuildUp(fingers: Int, dx: Float, dy: Float, tuning: GestureTuning,
+                            modifiers: CapturedModifiers) {
+        guard Settings.shared.hapticFeedbackEnabled else { return }
+        let degrees = atan2(dy, dx) * (180 / .pi)
+        guard let direction = GestureDirection.fromAngle(degrees < 0 ? degrees + 360 : degrees,
+                                                         tolerance: tuning.swipeAngleTolerance) else { return }
+        // Rule matching queries window state over Accessibility — too slow per frame, so
+        // resolve once per direction and reuse it while the swipe keeps heading that way.
+        let now = ProcessInfo.processInfo.systemUptime
+        if swipeBuildUpRule == nil || swipeBuildUpRule!.fingers != fingers
+            || swipeBuildUpRule!.direction != direction || now - swipeBuildUpRule!.at > 0.3 {
+            // ponytail: speed isn't known yet, so the last matching rule stands in for bestRule.
+            let rule = GestureRuleResolver.matchingRules(fingers: fingers, direction: direction, modifiers: modifiers)
+                .last { !$0.continuous }
+            swipeBuildUpRule = (fingers, direction, rule, now)
+        }
+        swipeBuildUpRule!.at = now
+        guard let rule = swipeBuildUpRule!.rule, tuning.initialThreshold > 0 else { return }
+        HapticEngine.shared.scrubBuildUp(Haptic.patternForRule(rule), level: Haptic.levelForRule(rule),
+                                         fraction: Double((dx * dx + dy * dy).squareRoot() / tuning.initialThreshold))
+    }
+
+    /// Multitouch thread only (see updateSwipeBuildUp).
+    private var swipeBuildUpRule: (fingers: Int, direction: GestureDirection, rule: GestureRule?, at: TimeInterval)?
+
+    func processClickRelease(at uptime: TimeInterval? = nil,
+                             sessionBridgeGeneration: UInt64? = nil,
+                             sessionStartUptime: TimeInterval? = nil,
+                             cycleID: UInt64? = nil) {
+        let time = uptime ?? ProcessInfo.processInfo.systemUptime
+        inputManager.cancelPendingPressureClick(at: time)
+        flushPendingClick(at: time, sessionBridgeGeneration: sessionBridgeGeneration,
+                          sessionStartUptime: sessionStartUptime, cycleID: cycleID)
+        guard let press = depressedClick, time >= press.time else { return }
+        depressedClick = nil
+        HapticEngine.shared.endBuildUpScrub()
+        if Settings.shared.hapticFeedbackEnabled {
+            HapticEngine.shared.playRelease(level: press.level, after: press.pattern)
         }
     }
 
@@ -1577,11 +1672,17 @@ final class GestureEngine {
         pendingClicks[idx].timeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
             guard let self,
-                  self.pendingClicks.contains(where: { $0.cycleID == cycleID }) else { return }
-            if NSEvent.pressedMouseButtons & 1 != 0 {
+                  let pending = self.pendingClicks.first(where: { $0.cycleID == cycleID }) else { return }
+            if (NSEvent.pressedMouseButtons & 1 != 0 || GLDTGetLastButtonState() != 0),
+               TouchTracker.glideActiveTouches >= Int32(pending.fingers),
+               pending.sessionKey == nil || pending.sessionKey == self.currentActiveSessionKey {
                 self.armPendingClickSafetyTimeout(forCycleID: cycleID)
             } else {
-                self.flushPendingClick(cycleID: cycleID)
+                if self.pendingClicks.last?.cycleID == cycleID {
+                    self.processClickRelease(cycleID: cycleID)
+                } else {
+                    self.flushPendingClick(at: ProcessInfo.processInfo.systemUptime, cycleID: cycleID)
+                }
             }
         }
         pendingClicks[idx].timeout = timeout
@@ -1625,6 +1726,10 @@ final class GestureEngine {
            discreteClaimedSession == key || completedLegacyClickSessions.contains(key) { return }
         if pc.sessionKey == nil, discreteClaimedSession != nil { return }
         recordCompletedLegacyPress(key: pc.sessionKey, downUptime: pc.downUptime, endUptime: upUptime ?? pc.downUptime)
+        if let upUptime, upUptime - pc.downUptime > Settings.shared.tuning.tapHoldDuration {
+            recordCompletedLegacySession(pc.sessionKey)
+            return
+        }
         fireClickRule(pc.rule, label: "Click", fingerCount: pc.fingers, sessionKey: pc.sessionKey,
                       eventUptime: pc.downUptime, capturedZoom: pc.capturedZoom)
     }
@@ -1750,7 +1855,10 @@ final class GestureEngine {
             pendingClicks.removeAll { $0.sessionKey == key }
         }
 
-        if testActionObserver == nil { Haptic.forRule(rule) }   // at the deep press itself
+        if testActionObserver == nil {
+            rememberPressFeedback(rule, at: eventUptime)
+            Haptic.forRule(rule)
+        }
         fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: resolvedKey,
                       eventUptime: eventUptime, capturedZoom: resolvedZoomCapture)
     }
@@ -1796,6 +1904,8 @@ final class GestureEngine {
     }
 
     private func finishIfNeeded() {
+        inputManager?.resetForceClickState()
+        swipeBuildUpRule = nil
         if case .switchingApps(let data) = phase { commitAppSwitcher(data: data) }
         if case .continuousSwipe(let data) = phase { executeContinuousEndAction(for: data) }
         phase = .idle
@@ -1926,7 +2036,7 @@ final class GestureEngine {
                 )
             } else {
                 selectedApp?.unhide()
-                selectedApp?.activate(options: .activateIgnoringOtherApps)
+                selectedApp?.activate(options: [])
             }
         } else {
             // Releasing Command confirms the selection in the native Cmd+Tab panel.

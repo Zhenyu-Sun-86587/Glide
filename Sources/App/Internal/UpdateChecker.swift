@@ -63,9 +63,9 @@ final class UpdateChecker: ObservableObject {
     // MARK: - Config
 
     private static let latestReleaseAPI =
-        URL(string: "https://api.github.com/repos/Vatsal057/Glide/releases/latest")!
+        URL(string: "https://api.github.com/repos/Zhenyu-Sun-86587/Glide/releases/latest")!
     private static let releasesPage =
-        URL(string: "https://github.com/Vatsal057/Glide/releases/latest")!
+        URL(string: "https://github.com/Zhenyu-Sun-86587/Glide/releases/latest")!
 
     /// How long a "you're up to date" answer stays good enough for the
     /// automatic check that runs when Preferences opens.

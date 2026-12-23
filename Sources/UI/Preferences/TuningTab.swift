@@ -13,187 +13,101 @@ import SwiftUI
 struct TuningTab: View {
     @EnvironmentObject var store: PreferencesStore
     @State private var showAdvanced = false
+    @State private var selectedPressureFingers: Int = 3
+    @State private var selectedHapticFingers: Int = 3
 
     var body: some View {
-        let _ = store.language
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+        PreferencesPage(symbol: "slider.horizontal.3",
+                        title: L("Tuning", "灵敏度调校"),
+                        summary: L("How gestures feel under your fingers.", "调整手势的灵敏度、触感与识别区域。")) {
 
-                presetsCard
+            presetsCard
 
-                TuningSection(title: L("Swipes", "轻扫"), icon: "hand.draw") {
-                    FriendlySlider(
-                        title: L("Sensitivity", "灵敏度"),
-                        subtitle: L("How far your fingers travel before a swipe counts.",
-                                    "手指需要移动多远才判定为一次轻扫。"),
-                        leftLabel: L("Deliberate", "沉稳"), rightLabel: L("Featherlight", "轻敏"),
-                        value: mapped(\.initialThreshold, range: (0.035, 0.006))
-                    )
-                    Divider().padding(.horizontal, 12)
-                    FriendlySlider(
-                        title: L("Diagonal strictness", "方向严格度"),
-                        subtitle: L("Stricter means a swipe must be clearly up, down, left, or right — sloppy diagonals are ignored.",
-                                    "越严格则要求手势更接近正上下左右，斜向滑动会被忽略。"),
-                        leftLabel: L("Easygoing", "宽松"), rightLabel: L("Strict", "严格"),
-                        value: mapped(\.swipeAngleTolerance, range: (45, 25))
-                    )
-                    AngleToleranceCompass(angleDegrees: Double(store.tuning.swipeAngleTolerance))
-                        .frame(height: 180)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
+            Section(L("Feel", "手感调校")) {
+                FriendlySlider(
+                    title: L("Swipe sensitivity", "轻扫灵敏度"),
+                    info: L("How far your fingers travel before a swipe counts.", "手指需要移动多远才判定为一次轻扫。"),
+                    leftLabel: L("Deliberate", "沉稳"), rightLabel: L("Light", "轻快"),
+                    value: mapped(\.initialThreshold, range: (0.035, 0.006))
+                )
+                FriendlySlider(
+                    title: L("Accident protection", "防误触"),
+                    info: L("Stops pinches, zooms, and resting fingers from being read as swipes. Raise it if gestures fire by accident; lower it if real swipes get ignored.", "减少将捏合、缩放或静置手指误判为轻扫。误触多时调高，漏识别时调低。"),
+                    leftLabel: L("Low", "低"), rightLabel: L("High", "高"),
+                    value: protectionBinding
+                )
+                FriendlySlider(
+                    title: L("Repeat speed", "重复速度"),
+                    info: L("For continuous gestures like volume or brightness: how quickly the action repeats as you keep swiping.", "控制音量、亮度等连续手势的重复频率。"),
+                    leftLabel: L("Relaxed", "轻松"), rightLabel: L("Rapid", "快速"),
+                    value: repeatRateBinding
+                )
+            }
+
+            Section(L("Clicks", "点按")) {
+                Picker(L("Fingers", "手指数"), selection: $selectedPressureFingers) {
+                    Text("3").tag(3)
+                    Text("4").tag(4)
+                    Text("5").tag(5)
                 }
+                .pickerStyle(.segmented)
 
-                TuningSection(title: L("Accident Protection", "防误触保护"), icon: "hand.raised.slash") {
-                    FriendlySlider(
-                        title: L("Protection level", "防护等级"),
-                        subtitle: L("Stops zooms, pinches, and resting fingers from being mistaken for swipes. Turn it up if gestures fire when you don't mean them to; turn it down if your real swipes get ignored.",
-                                    "避免捏合缩放和手指停放被误判为轻扫。频繁误触请调高；正常轻扫容易丢失请调低。"),
-                        leftLabel: L("Off-ish", "宽松"), rightLabel: L("Paranoid", "严格"),
-                        value: protectionBinding
-                    )
+                FriendlySlider(
+                    title: L("Click firmness", "点按力度"),
+                    info: L("How hard to press before a multi-finger click fires. All the way left is the trackpad's normal click.", "多指点按所需的力度。最左侧为触控板原生点按。"),
+                    leftLabel: L("Normal", "正常"), rightLabel: L("Firm", "较重"),
+                    value: friendlyClickPressureBinding(fingers: selectedPressureFingers)
+                )
+                FriendlySlider(
+                    title: L("Force click depth", "用力按压深度"),
+                    info: L("How deep a force click must press. The middle is close to the macOS default.", "触发用力按压所需的深度。中间位置接近系统默认值。"),
+                    leftLabel: L("Light", "轻快"), rightLabel: L("Deep", "深"),
+                    value: friendlyForcePressureBinding(fingers: selectedPressureFingers)
+                )
+            }
+
+            if store.hapticFeedbackEnabled { hapticsSection }
+
+            Section(L("Trackpad Edges", "触控板边缘")) {
+                percentSlider(L("Corner Width", "单指角落宽度"), \.singleFingerCornerWidth, range: 0.05...0.30)
+                percentSlider(L("Corner Height", "单指角落高度"), \.singleFingerCornerHeight, range: 0.05...0.30)
+                TrackpadPreview(
+                    singleCornerWidth: Double(store.tuning.singleFingerCornerWidth),
+                    singleCornerHeight: Double(store.tuning.singleFingerCornerHeight),
+                    edgeLeft:   store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.left) : 0,
+                    edgeRight:  store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.right) : 0,
+                    edgeTop:    store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.top) : 0,
+                    edgeBottom: store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.bottom) : 0,
+                    forceLeft:  Double(store.tuning.forceClickMargin.left),
+                    forceRight: Double(store.tuning.forceClickMargin.right),
+                    forceTop:   Double(store.tuning.forceClickMargin.top),
+                    forceBottom: Double(store.tuning.forceClickMargin.bottom)
+                )
+                .frame(height: 180)
+                .padding(.vertical, 4)
+
+                Toggle(isOn: tuningBinding(\.edgeMarginEnabled)) {
+                    RowLabel(title: L("Ignore touches at the edges", "忽略边缘触摸"),
+                             info: L("Helps when your palm or thumb brushes the rim. Fingers that start inside keep working.", "减少掌根或拇指碰到边缘时的误触。"))
                 }
-
-                TuningSection(title: L("Swipe Speed", "轻扫速度分级"), icon: "speedometer") {
-                    explainer(L("Only matters for gestures you've set to trigger on a Fast or Slow swipe.",
-                                "仅对设置了“快速”或“慢速”触发条件的手势生效。"))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker(L("Detection method", "判定算法"), selection: speedLogicBinding) {
-                            Text(SpeedLogic.simple.localizedName).tag(SpeedLogic.simple)
-                            Text(SpeedLogic.classic.localizedName).tag(SpeedLogic.classic)
-                        }
-                        .pickerStyle(.segmented)
-                        Text(store.tuning.speedLogic == .simple
-                             ? L("Simple: one average-speed reading decides the tier. Predictable and consistent.",
-                                 "简洁模式：按触发距离内的平均速度判定，稳定且可预测。")
-                             : L("Classic: reads peak speed, acceleration, and timing. Snappier flicks, more nuanced but less consistent.",
-                                 "经典模式：综合峰值速度、加速度与耗时，轻弹更敏锐但略有波动。"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                    Divider().padding(.horizontal, 12)
+                if store.tuning.edgeMarginEnabled {
                     FriendlySlider(
-                        title: L("Flick detection", "快速轻弹判定"),
-                        subtitle: L("How easily a quick flick counts as a “fast” swipe.",
-                                    "调节快速轻扫被识别为“快速”档位的难易程度。"),
-                        leftLabel: L("Needs a real flick", "需明显快滑"), rightLabel: L("Easily fast", "容易触发"),
-                        value: mapped(\.fastVelocityThreshold, range: (0.016, 0.005))
+                        title: L("Edge size", "边缘宽度"),
+                        leftLabel: L("Thin", "窄"), rightLabel: L("Wide", "宽"),
+                        value: edgeSizeBinding
                     )
-                    Divider().padding(.horizontal, 12)
-                    FriendlySlider(
-                        title: L("Slow swipe detection", "慢速轻扫判定"),
-                        subtitle: L("How gentle a swipe can be and still count as “slow”.",
-                                    "调节轻缓滑动被识别为“慢速”档位的门槛。"),
-                        leftLabel: L("Very gentle only", "仅极慢滑动"), rightLabel: L("Easily slow", "容易触发"),
-                        value: mapped(\.slowVelocityThreshold, range: 0.002...0.007)
-                    )
-                }
-
-                TuningSection(title: L("Repeating Gestures", "连续触发手势"), icon: "repeat") {
-                    explainer(L("For continuous gestures — ones that keep firing while you hold and swipe, like volume or brightness.",
-                                "适用于按住并持续滑动时反复触发的连续手势（例如音量或亮度调节）。"))
-                    FriendlySlider(
-                        title: L("Repeat rate", "重复频率"),
-                        subtitle: L("How rapidly the action repeats as you keep swiping.",
-                                    "持续滑动时动作重复执行的快慢。"),
-                        leftLabel: L("Relaxed", "舒缓"), rightLabel: L("Rapid-fire", "高频"),
-                        value: repeatRateBinding
-                    )
-                }
-
-                TuningSection(title: L("Trackpad Regions", "触控板区域"), icon: "rectangle.inset.filled") {
-                    Toggle(L("Ignore touches that start near the edges", "忽略从触控板边缘起始的误触"),
-                           isOn: tuningBinding(\.edgeMarginEnabled))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-
-                    if store.tuning.edgeMarginEnabled {
-                        explainer(L("Helps when your palm or thumb brushes the trackpad rim. Fingers already inside keep working normally.",
-                                    "防止掌心或拇指蹭到触控板边缘触发手势。已在中央区域的手指不受影响。"))
-                        FriendlySlider(
-                            title: L("Dead zone size", "防误触边缘宽度"),
-                            subtitle: L("Set each edge separately under Advanced.",
-                                        "可在下方“高级”中分别设置四条边的防误触范围。"),
-                            leftLabel: L("Sliver", "窄"), rightLabel: L("Wide", "宽"),
-                            value: edgeSizeBinding
-                        )
-                    }
-
-                    Divider().padding(.horizontal, 12).padding(.vertical, 4)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L("One-Finger Corner Zones", "单指角落热区（紫色框）"))
-                            .font(.body.weight(.medium))
-                        Text(L("Adjust the horizontal width and vertical height independently for 1-finger corner Tap, Hold, Click, and Force Click. Outlined in purple below.",
-                               "可独立调整单指角落热区的水平宽度与垂直高度比例，适用于单指轻点、轻触长按、点按与用力按压。下图以紫色框显示。"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12)
-
-                    marginSlider(
-                        label: L("Corner Width", "角落宽度（水平）"),
-                        keyPath: \.singleFingerCornerWidth,
-                        range: 5...30,
-                        hint: L("Horizontal reach of each single-finger corner.", "单指角落热区占触控板宽度的比例。")
-                    )
-                    marginSlider(
-                        label: L("Corner Height", "角落高度（垂直）"),
-                        keyPath: \.singleFingerCornerHeight,
-                        range: 5...30,
-                        hint: L("Vertical reach of each single-finger corner.", "单指角落热区占触控板高度的比例。")
-                    )
-
-                    Divider().padding(.horizontal, 12).padding(.vertical, 4)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L("Multi-Finger Force Click Zones", "多指用力按压分区（蓝色区）"))
-                            .font(.body.weight(.medium))
-                        Text(L("Set the corner and edge reach for force-clicks with two or more fingers.",
-                               "设置两指及以上“用力按压”的角落与边缘分区范围。"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12)
-
-                    marginSlider(label: L("Left Zone", "左侧区域"),   keyPath: \.forceClickMargin.left, range: 15...45,
-                                 hint: L("Left gesture zone reach.", "左侧分区覆盖比例。"))
-                    marginSlider(label: L("Right Zone", "右侧区域"),  keyPath: \.forceClickMargin.right, range: 15...45,
-                                 hint: L("Right gesture zone reach.", "右侧分区覆盖比例。"))
-                    marginSlider(label: L("Top Zone", "顶部区域"),    keyPath: \.forceClickMargin.top, range: 15...45,
-                                 hint: L("Top gesture zone reach.", "顶部分区覆盖比例。"))
-                    marginSlider(label: L("Bottom Zone", "底部区域"), keyPath: \.forceClickMargin.bottom, range: 15...45,
-                                 hint: L("Bottom gesture zone reach.", "底部分区覆盖比例。"))
-
-                    TrackpadPreview(
-                        singleCornerWidth:  Double(store.tuning.singleFingerCornerWidth),
-                        singleCornerHeight: Double(store.tuning.singleFingerCornerHeight),
-                        edgeLeft:   store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.left) : 0,
-                        edgeRight:  store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.right) : 0,
-                        edgeTop:    store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.top) : 0,
-                        edgeBottom: store.tuning.edgeMarginEnabled ? Double(store.tuning.edgeMargin.bottom) : 0,
-                        forceLeft:  Double(store.tuning.forceClickMargin.left),
-                        forceRight: Double(store.tuning.forceClickMargin.right),
-                        forceTop:   Double(store.tuning.forceClickMargin.top),
-                        forceBottom: Double(store.tuning.forceClickMargin.bottom)
-                    )
-                    .frame(height: 170)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-                }
-
-                advancedSection
-
-                HStack {
-                    Spacer()
-                    Button(L("Reset All to Defaults", "全部恢复默认")) {
-                        withAnimation { store.resetTuning() }
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
-            .padding()
+
+            Section {
+                Toggle(L("Show advanced settings", "显示高级设置"), isOn: $showAdvanced.animation(.easeOut(duration: 0.2)))
+            }
+
+            if showAdvanced {
+                advancedSections
+            }
+
+            ResetSection(title: L("Reset to Defaults", "恢复默认")) { store.resetTuning() }
         }
     }
 
@@ -210,7 +124,7 @@ struct TuningTab: View {
     private var presets: [Preset] {
         [
             Preset(name: L("Relaxed", "轻松"), icon: "leaf",
-                   blurb: L("Easy to trigger, forgiving of sloppy swipes.", "触发门槛低，容忍略微偏移的轻扫。"),
+                   blurb: L("Forgiving", "宽松"),
                    apply: { t in
                        t.initialThreshold = 0.010
                        t.swipeCoherenceThreshold = 0.20
@@ -221,7 +135,7 @@ struct TuningTab: View {
                    },
                    matches: { t in abs(t.initialThreshold - 0.010) < 0.0015 && t.candidateFrames == 2 }),
             Preset(name: L("Balanced", "均衡"), icon: "circle.lefthalf.filled",
-                   blurb: L("The default. Works for most hands.", "默认推荐，适合大多数使用习惯。"),
+                   blurb: L("Recommended", "推荐"),
                    apply: { t in
                        t.initialThreshold = 0.014
                        t.swipeCoherenceThreshold = 0.30
@@ -232,7 +146,7 @@ struct TuningTab: View {
                    },
                    matches: { t in abs(t.initialThreshold - 0.014) < 0.0015 && t.candidateFrames == 3 && abs(t.pinchSpreadThreshold - 0.015) < 0.004 }),
             Preset(name: L("Precise", "精准"), icon: "scope",
-                   blurb: L("Only deliberate, clean gestures fire.", "仅在明确、标准的手势下触发。"),
+                   blurb: L("Deliberate", "沉稳"),
                    apply: { t in
                        t.initialThreshold = 0.020
                        t.swipeCoherenceThreshold = 0.45
@@ -246,43 +160,42 @@ struct TuningTab: View {
     }
 
     private var presetsCard: some View {
-        TuningSection(title: L("Quick Setup", "快速预设"), icon: "wand.and.stars") {
+        Section {
             HStack(spacing: 10) {
                 ForEach(presets, id: \.name) { preset in
                     let active = preset.matches(store.tuning)
                     Button {
-                        withAnimation { store.updateTuning(preset.apply) }
+                        withAnimation(.easeOut(duration: 0.2)) { store.updateTuning(preset.apply) }
                     } label: {
                         VStack(spacing: 6) {
                             Image(systemName: preset.icon)
-                                .font(.title3)
+                                .font(.title2)
+                                .foregroundStyle(active ? Color.accentColor : Color.secondary)
                             Text(preset.name)
                                 .font(.headline)
                             Text(preset.blurb)
                                 .font(.caption)
-                                .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity)
+                                .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 6)
-                        .frame(maxWidth: .infinity, minHeight: 96)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity)
                         .background(
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(active ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(.quaternary.opacity(0.5)))
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(active ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
                         )
-                        .foregroundStyle(active ? .white : .primary)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.08),
+                                              lineWidth: active ? 1.5 : 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .help(preset.blurb)
+                    .accessibilityAddTraits(active ? [.isSelected] : [])
                 }
             }
-            .padding(10)
-            Text(L("Pick a starting point — every slider below fine-tunes from there.",
-                   "先选一个基础方案，再通过下方滑块微调细节。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
+            .padding(.vertical, 4)
         }
     }
 
@@ -377,202 +290,230 @@ struct TuningTab: View {
         )
     }
 
-    @ViewBuilder
-    private func explainer(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
+    private func friendlyClickPressureBinding(fingers: Int) -> Binding<Double> {
+        let i = ClickPressure.index(fingers: fingers)
+        return Binding<Double>(
+            get: { Double(store.tuning.clickThreshold(fingers: fingers)) },
+            set: { v in store.updateTuning { t in t.clickPressure[i] = Float(v) } }
+        )
+    }
+
+    private func friendlyForcePressureBinding(fingers: Int) -> Binding<Double> {
+        let i = ClickPressure.index(fingers: fingers)
+        return Binding<Double>(
+            get: {
+                let raw = store.tuning.forceThreshold(fingers: fingers)
+                let span = ClickPressure.forceRange.upperBound - ClickPressure.forceRange.lowerBound
+                return Double((raw - ClickPressure.forceRange.lowerBound) / span)
+            },
+            set: { v in
+                let oldPattern = Haptic.patternForPressure(direction: .forceClick, fingers: fingers)
+                let span = ClickPressure.forceRange.upperBound - ClickPressure.forceRange.lowerBound
+                let raw = Float(ClickPressure.forceRange.lowerBound + Float(v) * span)
+                store.updateTuning { t in
+                    t.forcePressure[i] = raw
+                }
+                let newPattern = Haptic.patternForPressure(direction: .forceClick, fingers: fingers)
+                if newPattern != oldPattern {
+                    HapticEngine.shared.play(newPattern)
+                }
+            }
+        )
+    }
+
+    // MARK: - Haptics
+
+    /// Pattern + intensity per gesture kind × finger count. A gesture's own
+    /// haptic setting overrides its cell.
+    private var hapticsSection: some View {
+        Section {
+            Picker(L("Fingers", "手指数"), selection: $selectedHapticFingers) {
+                ForEach(1...5, id: \.self) { Text("\($0)").tag($0) }
+            }
+            .pickerStyle(.segmented)
+
+            ForEach(GestureDirection.allCases.filter { $0.supportedFingers.contains(selectedHapticFingers) }, id: \.self) { direction in
+                let key = Haptic.cellKey(direction, fingers: selectedHapticFingers)
+                HapticRow(
+                    title: direction.localizedName,
+                    automaticLabel: L("Automatic", "自动"),
+                    pattern: Binding(get: { store.gestureHaptics[key] },
+                                     set: { store.updateGestureHaptic($0, for: key) }),
+                    level: Binding(get: { store.hapticLevel(for: key) },
+                                   set: { store.updateHapticLevel($0, for: key) }),
+                    resolved: { store.gestureHaptics[key] ?? automaticPreview(direction, fingers: selectedHapticFingers) })
+            }
+
+            HStack {
+                Spacer()
+                Button(L("Reset Haptics", "重置触感")) { store.resetGestureHaptics() }
+            }
+        } header: {
+            Text(L("Haptics", "触感反馈"))
+        } footer: {
+            Text(L("Automatic picks by what the gesture does: quitting falls, snapping knocks, window moves tap. A gesture's own haptic setting overrides this.", "自动模式根据动作选择触感。可在具体手势中单独覆盖。"))
+        }
+    }
+
+    /// What Automatic plays for this cell: the last matching gesture's automatic
+    /// pattern, else a tap (force clicks: by depth).
+    private func automaticPreview(_ direction: GestureDirection, fingers: Int) -> HapticPattern {
+        if let rule = store.rules.last(where: { $0.fingers == fingers && $0.direction == direction }) {
+            return Haptic.automaticPattern(for: rule)
+        }
+        return direction == .forceClick ? Haptic.patternForPressure(direction: .forceClick, fingers: fingers) : .tap
     }
 
     // MARK: - Advanced
 
-    private var advancedSection: some View {
-        DisclosureGroup(isExpanded: $showAdvanced) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 0) {
-                    SliderRow(label: L("Initial Threshold", "触发距离阈值"), value: tuningBinding(\.initialThreshold),
-                              range: 0.005...0.05, format: "%.3f",
-                              hint: L("How far fingers must travel before registering as a swipe.", "判定为轻扫所需的最小位移。"))
-                    SliderRow(label: L("Fast Velocity Threshold", "快速速度阈值"), value: tuningBinding(\.fastVelocityThreshold),
-                              range: 0.004...0.02, format: "%.3f",
-                              hint: L("Base threshold for flick intent.", "识别为快速轻弹的速度基准。"))
-                    SliderRow(label: L("Slow Velocity Threshold", "慢速速度阈值"), value: tuningBinding(\.slowVelocityThreshold),
-                              range: 0.001...0.008, format: "%.3f",
-                              hint: L("Base threshold for controlled slow intent.", "识别为慢速滑动的速度基准。"))
-                    SliderRow(label: L("Angle Tolerance", "方向角度容差"), value: tuningBinding(\.swipeAngleTolerance),
-                              range: 20...45, format: "%.0f°",
-                              hint: L("Half-width of the direction cone. Lower = stricter.", "方向扇区半角，数值越小越严格。"))
-                    StepperRow(label: L("Candidate Frames", "候选采样帧数"), value: tuningBinding(\.candidateFrames),
-                               range: 1...12, hint: L("Frames analyzed before committing to a swipe.", "提交轻扫前需要分析的触控帧数。"))
-                    SliderRow(label: L("Pinch Spread Threshold", "捏合扩散阈值"), value: tuningBinding(\.pinchSpreadThreshold),
-                              range: 0.005...0.2, format: "%.3f",
-                              hint: L("Total finger-spread change that cancels a swipe as a pinch.", "指距总变化超过该值则判为捏合并取消轻扫。"))
-                    SliderRow(label: L("Pinch Frame Spread", "单帧捏合变化"), value: tuningBinding(\.pinchFrameSpreadThreshold),
-                              range: 0.003...0.1, format: "%.3f",
-                              hint: L("Per-frame spread change that cancels instantly.", "单帧指距变化超过该值立即取消轻扫。"))
-                    SliderRow(label: L("Swipe Coherence", "多指同向一致性"), value: tuningBinding(\.swipeCoherenceThreshold),
-                              range: 0.1...1.0, format: "%.2f",
-                              hint: L("How uniformly fingers must move. 1.0 = perfectly aligned.", "多指移动方向的一致程度，1.0 表示完全一致。"))
-                    SliderRow(label: L("Tap & Hold Duration", "轻触长按时长"), value: tuningBinding(\.tapHoldDuration),
-                              range: 0.3...3.0, format: "%.2fs",
-                              hint: L("How long fingers must rest motionless to fire a Tap & Hold.", "手指静止停放多久后触发“轻触长按”。"))
-
-                    SliderRow(label: L("Continuous Step", "连续步进距离"), value: tuningBinding(\.continuousStepThreshold),
-                              range: 0.005...0.08, format: "%.3f",
-                              hint: L("Distance per repeat of a continuous action.", "连续手势每重复一次所需的位移。"))
-                    SliderRow(label: L("Continuous Debounce", "连续触发间隔"), value: tuningBinding(\.continuousDebounce),
-                              range: 0.0...0.25, format: "%.2fs",
-                              hint: L("Minimum time between repeats.", "连续重复触发之间的最短间隔时间。"))
-                    if store.tuning.edgeMarginEnabled {
-                        marginSlider(label: L("Left Edge", "左边缘防误触"),   keyPath: \.edgeMargin.left)
-                        marginSlider(label: L("Right Edge", "右边缘防误触"),  keyPath: \.edgeMargin.right)
-                        marginSlider(label: L("Top Edge", "上边缘防误触"),    keyPath: \.edgeMargin.top)
-                        marginSlider(label: L("Bottom Edge", "下边缘防误触"), keyPath: \.edgeMargin.bottom)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-        } label: {
-            Label(L("Advanced — raw values", "高级 — 原始参数"), systemImage: "gearshape.2")
-                .font(.headline)
-        }
-    }
-
-    /// Margin stored as fraction 0.0–0.20, slider displays 0–20 %.
     @ViewBuilder
-    private func marginSlider(label: String, keyPath: WritableKeyPath<GestureTuning, Float>, range: ClosedRange<Double> = 0...20, hint: String = "") -> some View {
-        let resolvedHint = hint.isEmpty ? L("Ignore touches starting in this edge zone.", "忽略从该边缘区域开始的触碰。") : hint
-        let percentBinding = Binding<Double>(
-            get: { Double(store.tuning[keyPath: keyPath]) * 100 },
-            set: { newValue in store.updateTuning { $0[keyPath: keyPath] = Float(newValue / 100) } }
-        )
-        SliderRow(
-            label: label,
-            value: percentBinding,
-            range: range,
-            format: "%.0f%%",
-            hint: resolvedHint
-        )
-    }
-}
+    private var advancedSections: some View {
+        Section(L("Direction", "方向")) {
+            FriendlySlider(
+                title: L("Diagonal strictness", "方向严格度"),
+                info: L("Stricter means a swipe must be clearly up, down, left, or right. Sloppy diagonals are ignored.", "越严格，越需要沿水平或垂直方向轻扫，斜向移动会被忽略。"),
+                leftLabel: L("Easygoing", "宽松"), rightLabel: L("Strict", "严格"),
+                value: mapped(\.swipeAngleTolerance, range: (45, 25))
+            )
+            AngleToleranceCompass(angleDegrees: Double(store.tuning.swipeAngleTolerance))
+                .frame(height: 160)
+                .accessibilityLabel(L("Direction cones, \(Int(store.tuning.swipeAngleTolerance)) degrees either side", "每个方向允许偏移 \(Int(store.tuning.swipeAngleTolerance)) 度"))
+        }
 
-// MARK: - Friendly Slider
+        Section(L("Swipe Speed", "轻扫速度分级")) {
+            Picker(selection: speedLogicBinding) {
+                Text(L("Simple", "简洁模式")).tag(SpeedLogic.simple)
+                Text(L("Classic", "经典模式")).tag(SpeedLogic.classic)
+            } label: {
+                RowLabel(title: L("Detection", "识别方式"),
+                         info: L("Only matters for gestures set to Fast or Slow.\n\nSimple: one average-speed reading. Predictable.\nClassic: peak speed, acceleration, and timing. Snappier, less consistent.", "仅适用于设为快速或慢速的手势。简洁模式根据平均速度判断，经典模式综合峰值速度、加速度与时间。"))
+            }
+            .pickerStyle(.segmented)
+            FriendlySlider(
+                title: L("Fast swipes", "快速轻扫"),
+                info: L("How easily a quick flick counts as Fast.", "将轻扫识别为快速的难易程度。"),
+                leftLabel: L("Real flick", "需快速甩动"), rightLabel: L("Easy", "容易"),
+                value: mapped(\.fastVelocityThreshold, range: (0.016, 0.005))
+            )
+            FriendlySlider(
+                title: L("Slow swipes", "慢速轻扫"),
+                info: L("How gentle a swipe can be and still count as Slow.", "将轻扫识别为慢速的难易程度。"),
+                leftLabel: L("Very gentle", "需缓慢滑动"), rightLabel: L("Easy", "容易"),
+                value: mapped(\.slowVelocityThreshold, range: 0.002...0.007)
+            )
+        }
 
-/// Plain-language 0–1 slider: a title, one sentence of context, and words
-/// instead of numbers at the ends.
-struct FriendlySlider: View {
-    let title: String
-    let subtitle: String
-    let leftLabel: String
-    let rightLabel: String
-    @Binding var value: Double
+        Section(L("Protection Details", "防误触详情")) {
+            FriendlySlider(
+                title: L("Pinch rejection", "排除捏合"),
+                info: L("How readily a swipe is cancelled when your fingers spread or close, as in a pinch or zoom.", "手指张开或收拢时取消轻扫的灵敏度。"),
+                leftLabel: L("Lenient", "宽松"), rightLabel: L("Strict", "严格"),
+                value: pinchRejectionBinding
+            )
+            FriendlySlider(
+                title: L("Finger alignment", "手指同步性"),
+                info: L("How closely all fingers must move together for a swipe to count.", "手指移动方向需保持一致的程度。"),
+                leftLabel: L("Loose", "宽松"), rightLabel: L("Tight", "严格"),
+                value: mapped(\.swipeCoherenceThreshold, range: 0.1...1.0)
+            )
+            FriendlySlider(
+                title: L("Decision time", "判断时间"),
+                info: L("How long Glide watches your fingers before deciding a swipe is real. Longer is more careful but feels slower.", "识别轻扫前的观察时间。时间越长，判断越谨慎，响应越慢。"),
+                leftLabel: L("Instant", "即时"), rightLabel: L("Careful", "谨慎"),
+                value: candidateFramesBinding
+            )
+        }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.body.weight(.medium))
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
-                Text(leftLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 90, alignment: .trailing)
-                Slider(value: $value, in: 0...1)
-                Text(rightLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 90, alignment: .leading)
+        Section(L("Timing", "时间设置")) {
+            FriendlySlider(
+                title: L("Tap & hold time", "轻触长按时长"),
+                info: L("How long fingers must rest still to fire a Tap & Hold gesture.", "手指静止多久后触发长按。"),
+                leftLabel: L("Quick", "短"), rightLabel: L("Long", "长"),
+                valueText: String(format: "%.1f s", store.tuning.tapHoldDuration),
+                value: secondsBinding(\.tapHoldDuration, range: 0.3...3.0)
+            )
+            FriendlySlider(
+                title: L("Repeat spacing", "重复间距"),
+                info: L("For continuous gestures: how far you swipe between each repeat.", "连续手势每次重复所需的滑动距离。"),
+                leftLabel: L("Wide", "宽"), rightLabel: L("Tight", "严格"),
+                value: mapped(\.continuousStepThreshold, range: (0.08, 0.005))
+            )
+            FriendlySlider(
+                title: L("Repeat pause", "重复间隔"),
+                info: L("For continuous gestures: the shortest gap between repeats.", "连续手势两次触发之间的最短时间。"),
+                leftLabel: L("None", "无"), rightLabel: L("Long", "长"),
+                valueText: String(format: "%.2f s", store.tuning.continuousDebounce),
+                value: secondsBinding(\.continuousDebounce, range: 0...0.25)
+            )
+        }
+
+        Section {
+            percentSlider(L("Left", "左"),   \.forceClickMargin.left,   range: 0.15...0.45)
+            percentSlider(L("Right", "右"),  \.forceClickMargin.right,  range: 0.15...0.45)
+            percentSlider(L("Top", "顶部"),    \.forceClickMargin.top,    range: 0.15...0.45)
+            percentSlider(L("Bottom", "底部"), \.forceClickMargin.bottom, range: 0.15...0.45)
+        } header: {
+            HStack(spacing: 4) {
+                Text(L("Force-Click Zones", "用力按压分区"))
+                InfoButton(text: L("How much of the trackpad each edge zone covers, for force clicks set to a zone. Shown on the trackpad picture above.", "设置各边缘用力按压分区的覆盖范围，可在上方预览。"))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-}
 
-// MARK: - Tuning Section
-
-struct TuningSection<Content: View>: View {
-    let title: String
-    let icon: String
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: icon)
-                .font(.headline)
-                .padding(.bottom, 2)
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 0) {
-                    content()
-                }
-                .frame(maxWidth: .infinity)
-            }
-        }
-    }
-}
-
-// MARK: - Slider Row (advanced)
-
-struct SliderRow<T: BinaryFloatingPoint>: View {
-    let label: String
-    @Binding var value: T
-    let range: ClosedRange<T>
-    let format: String
-    let hint: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(label)
-                    .frame(width: 190, alignment: .leading)
-                Slider(value: Binding(get: { Double(value) }, set: { value = T($0) }), in: Double(range.lowerBound)...Double(range.upperBound))
-                    .frame(maxWidth: 260)
-                Text(String(format: format, Double(value)))
-                    .monospacedDigit()
-                    .frame(width: 75, alignment: .trailing)
-            }
-            Text(hint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 194)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-}
-
-// MARK: - Stepper Row (advanced)
-
-struct StepperRow: View {
-    let label: String
-    @Binding var value: Int
-    let range: ClosedRange<Int>
-    let hint: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(label)
-                    .frame(width: 190, alignment: .leading)
-                Stepper(value: $value, in: range) {
-                    Text("\(value)")
-                        .monospacedDigit()
-                        .frame(width: 30)
+        if store.tuning.edgeMarginEnabled {
+            Section {
+                percentSlider(L("Left", "左"),   \.edgeMargin.left,   range: 0...0.20)
+                percentSlider(L("Right", "右"),  \.edgeMargin.right,  range: 0...0.20)
+                percentSlider(L("Top", "顶部"),    \.edgeMargin.top,    range: 0...0.20)
+                percentSlider(L("Bottom", "底部"), \.edgeMargin.bottom, range: 0...0.20)
+            } header: {
+                HStack(spacing: 4) {
+                    Text(L("Ignored Edges", "忽略的边缘"))
+                    InfoButton(text: L("Set each edge separately. Touches that start in these strips are ignored.", "分别调整各边缘忽略触摸的宽度。"))
                 }
             }
-            Text(hint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 194)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+    }
+
+    // MARK: - Advanced bindings
+
+    /// Pinch spread and its per-frame twin move together, as the protection knob does.
+    private var pinchRejectionBinding: Binding<Double> {
+        Binding<Double>(
+            get: {
+                let t = (0.2 - Double(store.tuning.pinchSpreadThreshold)) / (0.2 - 0.005)
+                return min(max(t, 0), 1)
+            },
+            set: { t in
+                store.updateTuning { tuning in
+                    tuning.pinchSpreadThreshold      = Float(0.2 - (0.2 - 0.005) * t)
+                    tuning.pinchFrameSpreadThreshold = max(0.003, tuning.pinchSpreadThreshold * 0.55)
+                }
+            }
+        )
+    }
+
+    private var candidateFramesBinding: Binding<Double> {
+        Binding<Double>(
+            get: { Double(store.tuning.candidateFrames - 1) / 11 },
+            set: { t in store.updateTuning { $0.candidateFrames = 1 + Int((t * 11).rounded()) } }
+        )
+    }
+
+    private func secondsBinding(_ keyPath: WritableKeyPath<GestureTuning, TimeInterval>,
+                                range: ClosedRange<Double>) -> Binding<Double> {
+        let span = range.upperBound - range.lowerBound
+        return Binding<Double>(
+            get: { min(max((store.tuning[keyPath: keyPath] - range.lowerBound) / span, 0), 1) },
+            set: { t in store.updateTuning { $0[keyPath: keyPath] = range.lowerBound + span * t } }
+        )
+    }
+
+    /// A share of the trackpad, shown as a whole percentage.
+    private func percentSlider(_ title: String, _ keyPath: WritableKeyPath<GestureTuning, Float>,
+                               range: ClosedRange<Float>) -> some View {
+        FriendlySlider(title: title,
+                       valueText: "\(Int((store.tuning[keyPath: keyPath] * 100).rounded()))%",
+                       value: mapped(keyPath, range: range))
     }
 }
 
@@ -589,10 +530,10 @@ struct AngleToleranceCompass: View {
 
     private var directions: [DirectionInfo] {
         [
-            DirectionInfo(angle:  .pi / 2, label: L("Up", "上"),    color: .blue),
-            DirectionInfo(angle: -.pi / 2, label: L("Down", "下"),  color: .purple),
-            DirectionInfo(angle:  .pi,     label: L("Left", "左"),  color: .green),
-            DirectionInfo(angle:  0,       label: L("Right", "右"), color: .orange),
+            DirectionInfo(angle:  .pi / 2, label: L("Up", "上"),    color: .accentColor),
+            DirectionInfo(angle: -.pi / 2, label: L("Down", "下"),  color: .accentColor),
+            DirectionInfo(angle:  .pi,     label: L("Left", "左"),  color: .accentColor),
+            DirectionInfo(angle:  0,       label: L("Right", "右"), color: .accentColor),
         ]
     }
 
@@ -607,15 +548,15 @@ struct AngleToleranceCompass: View {
             ZStack {
                 // Outer circle background
                 Circle()
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .overlay(Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
+                    .fill(Color.primary.opacity(0.05))
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
                     .frame(width: size * 0.84, height: size * 0.84)
 
                 // Direction cones
                 ForEach(Array(directions.enumerated()), id: \.offset) { _, dir in
                     coneSlice(center: center, radius: radius,
-                              midAngle: dir.angle, halfArc: rad,
-                              color: dir.color.opacity(0.30))
+                               midAngle: dir.angle, halfArc: rad,
+                               color: dir.color.opacity(0.28))
                 }
 
                 // Dead zone diagonals
@@ -623,8 +564,8 @@ struct AngleToleranceCompass: View {
                     let diagonals: [Double] = [45, 135, -45, -135].map { $0 * .pi / 180 }
                     ForEach(diagonals, id: \.self) { mid in
                         coneSlice(center: center, radius: radius,
-                                  midAngle: mid, halfArc: halfDead,
-                                  color: Color.secondary.opacity(0.10))
+                                   midAngle: mid, halfArc: halfDead,
+                                   color: Color.secondary.opacity(0.10))
                     }
                 }
 
@@ -654,8 +595,8 @@ struct AngleToleranceCompass: View {
                 ForEach(Array(directions.enumerated()), id: \.offset) { _, dir in
                     let labelR = radius + 16.0
                     Text(dir.label)
-                        .font(.caption2.bold())
-                        .foregroundStyle(dir.color)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                         .position(
                             x: center.x + labelR * cos(dir.angle),
                             y: center.y - labelR * sin(dir.angle)
@@ -666,8 +607,8 @@ struct AngleToleranceCompass: View {
                 if halfDead > 0.06 {
                     let dzAngle = 45.0 * .pi / 180
                     let dzR = radius * 0.62
-                    Text(L("Dead\nZone", "盲区"))
-                        .font(.system(size: 8))
+                    Text(L("Ignored", "忽略"))
+                        .font(.caption2)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
                         .position(
