@@ -16,6 +16,9 @@ enum GestureDirection: String, Codable, CaseIterable {
     case tipTapRight = "TipTap Right"
     case rotateLeft = "Rotate Left"
     case rotateRight = "Rotate Right"
+    case circleClockwise = "Draw Circle Clockwise"
+    case circleCounterclockwise = "Draw Circle Counterclockwise"
+    case polyline = "Draw Polyline"
     case swipeLeftRight  = "Left / Right"
     case swipeUpDown     = "Up / Down"
     case swipeLeft       = "Swipe Left"
@@ -23,10 +26,13 @@ enum GestureDirection: String, Codable, CaseIterable {
     case swipeUp         = "Swipe Up"
     case swipeDown       = "Swipe Down"
 
-    /// True for discrete non-swipe gestures (tap, click, force click, tap & hold,
-    /// pinch, spread) that have no swipe axis, speed tier, reciprocal or continuous mode.
+    var isDrawing: Bool {
+        self == .circleClockwise || self == .circleCounterclockwise || self == .polyline
+    }
+
+    /// Discrete gestures have no speed tier, reciprocal or continuous mode.
     var isClickLike: Bool {
-        self == .tap || self == .click || self == .forceClick || self == .tapHold
+        isDrawing || self == .tap || self == .click || self == .forceClick || self == .tapHold
             || self == .pinch || self == .spread || self == .doubleTap
             || self == .tipTapLeft || self == .tipTapRight || self == .rotateLeft || self == .rotateRight
     }
@@ -37,6 +43,8 @@ enum GestureDirection: String, Codable, CaseIterable {
     /// Legal finger counts for this gesture type.
     var supportedFingers: [Int] {
         switch self {
+        case .circleClockwise, .circleCounterclockwise, .polyline:
+            return [1, 2]
         case .tap:
             return [1, 3, 4, 5]
         case .doubleTap:
@@ -368,6 +376,7 @@ enum GestureAction: String, Codable, CaseIterable {
 struct GestureMatchSignature: Hashable {
     let fingers: Int
     let direction: GestureDirection
+    let strokeCode: String?
     let zone: TrackpadZone
     let speed: GestureSpeed
     let appFilter: String?
@@ -381,6 +390,9 @@ struct GestureRule: Codable, Identifiable, Equatable {
     var name:      String?
     var fingers:   Int              = 3
     var direction: GestureDirection = .click
+    /// Ordered cardinal segments in trackpad coordinates, e.g. DR or LUR.
+    var strokeCode: String?
+    var polylineCode: String { strokeCode ?? "DR" }
     /// Force Click may use any zone. Single-finger Tap and Hold require a corner.
     var zone:      TrackpadZone     = .any
     var speed:     GestureSpeed     = .normal
@@ -457,6 +469,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         if !isEnabled || isDraft { return false }
         if isKeyboardBinding && !triggerIsRegisterable { return false }
         if !isKeyboardBinding {
+            if direction == .polyline && !StrokePattern.isValid(polylineCode) { return false }
             guard direction.supportedFingers.contains(fingers),
                   direction.availableZones(forFingers: fingers).contains(zone) else { return false }
         }
@@ -507,6 +520,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         GestureMatchSignature(
             fingers: fingers,
             direction: direction,
+            strokeCode: direction == .polyline ? polylineCode : nil,
             zone: direction.supportsZone(forFingers: fingers) ? zone : .any,
             speed: (speed == .any || !direction.hasSpeed) ? .normal : speed,
             appFilter: appFilter,

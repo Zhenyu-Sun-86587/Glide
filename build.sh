@@ -416,7 +416,7 @@ if [[ "${1:-}" == "--dmg" ]]; then
     ln -s /Applications "$DMG_STAGE/Applications"
 
     cat > "$DMG_STAGE/READ ME - How to Install.txt" <<'EOF'
-Glide 2.6 · macOS 27
+Glide · macOS 27
 ====================
 
 Quit Glide, then drag Glide.app to Applications. This build uses an ad-hoc

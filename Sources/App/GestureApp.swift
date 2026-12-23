@@ -135,7 +135,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let newPreviews: [(GestureDirection, Int)] = [
             (.tapHold, 2), (.tap, 3), (.doubleTap, 4), (.tipTapLeft, 2), (.tipTapRight, 3),
-            (.rotateLeft, 2), (.rotateRight, 3), (.pinch, 4), (.spread, 5)
+            (.rotateLeft, 2), (.rotateRight, 3), (.pinch, 4), (.spread, 5),
+            (.circleClockwise, 1), (.circleCounterclockwise, 2), (.polyline, 1), (.polyline, 2)
         ]
         for (direction, fingers) in newPreviews {
             samples.append(("\(direction.rawValue)-\(fingers).png", direction, fingers, .any, .any, .normal, false, .middleClick))
@@ -3884,6 +3885,93 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 var fired: [GestureDirection] { actions.map { $0.rule.direction } }
                 engine.testTrackpadZoomEnabled = false
                 defer { engine.testTrackpadZoomEnabled = nil }
+                // Drawings share the live bridge and rule filters, including the
+                // two-contact floor when no singleton rule needs raw input.
+                do {
+                    StrokeVerification.run(check)
+                    func pathRule(_ count: Int, _ code: String) -> GestureRule {
+                        var rule = chordRule(count, .polyline)
+                        rule.strokeCode = code
+                        return rule
+                    }
+                    var time = 800.0
+                    func draw(_ path: [StrokeVerification.XY], _ count: Int, stagger: Bool = false,
+                              distort: (Int, inout [GLDTouchPoint]) -> Void = { _, _ in }) {
+                        let before = actions.count
+                        var last: [GLDTouchPoint] = []
+                        for (i, point) in path.enumerated() {
+                            let y = 0.5 + point.y / 0.60
+                            var contacts = [pt(111, 0.5 + point.x - (count == 2 ? 0.065 : 0), y)]
+                            if count == 2 {
+                                if stagger && i == 0 { sample(time - 0.04, contacts) }
+                                contacts.append(pt(112, 0.565 + point.x, y))
+                                if !i.isMultiple(of: 2) { contacts.reverse() }
+                            }
+                            distort(i, &contacts)
+                            inject(time, contacts)
+                            if i.isMultiple(of: 8) { drainMain() }
+                            time += 0.016
+                            last = contacts
+                        }
+                        drainMain()
+                        if stagger { sample(time, [last[0]]); time += 0.032 }
+                        check(actions.count == before, "A drawing may only commit after all contacts lift")
+                        sample(time, [])
+                        time += 0.20
+                    }
+
+                    for n in 1...2 {
+                        let rules = [chordRule(n, .circleClockwise), chordRule(n, .circleCounterclockwise),
+                                     pathRule(n, "DR"), pathRule(n, "DRU"), pathRule(n, "LURDL")]
+                        setupEngine(rules: rules)
+                        check(GestureRuleResolver.minimumDiscreteRuleFingers(in: rules) == n, "Drawing contact floor")
+                        draw(StrokeVerification.circle(-1), n, stagger: n == 2)
+                        draw(StrokeVerification.circle(1), n)
+                        draw(StrokeVerification.legs("DRU"), n)
+                        draw(StrokeVerification.legs("DR"), n)
+                        draw(StrokeVerification.legs("LURDL"), n)
+                        check(fired == [.circleClockwise, .circleCounterclockwise, .polyline, .polyline, .polyline] &&
+                              actions.compactMap { $0.rule.strokeCode } == ["DRU", "DR", "LURDL"],
+                              "Drawing direction, exact path or staggered lift failed for (n) fingers: (fired)")
+                        draw(StrokeVerification.legs("R"), n)
+                        draw(StrokeVerification.legs("DL"), n)
+                        draw(StrokeVerification.legs("DRUL"), n)
+                        draw(StrokeVerification.circle(1, radius: 0.04), n)
+                        draw(StrokeVerification.circle(1, turns: 0.7), n)
+                        draw(StrokeVerification.circle(-1, turns: 2), n)
+                        draw(StrokeVerification.legs("DR"), n) { i, p in if i == 7 { p[0].identifier = 900 } }
+                        draw(StrokeVerification.circle(1), n) { i, p in if i == 18 { p[0].size = 3.2 } }
+                        if n == 2 {
+                            draw(StrokeVerification.circle(-1), 2) { i, p in if i == 17 { p[0].y += 0.12 } }
+                            draw(StrokeVerification.legs("DR"), 2) { i, p in if i == 10 { p.append(pt(113, 0.7, 0.5)) } }
+                        }
+                        check(fired.count == 5, "Reject line, wrong turn, square, partial/tiny/double loop, ID change, palm, twist or extra finger")
+                        var cfg = GlideConfig()
+                        cfg.gestures = GlideConfig.gestures(from: rules)
+                        let restored = GlideConfigParser.parse(yaml: GlideConfigSerializer.serialize(cfg))?.toRules() ?? []
+                        check(restored.map(\.matchSignature) == rules.map(\.matchSignature) &&
+                              Set(restored.map(\.matchSignature)).count == 5, "Distinct paths must survive YAML and conflict checks")
+                        cfg.gestures[2].direction = "DU"
+                        check(!cfg.toRules()[2].isActive, "An invalid path cannot activate a different action")
+                    }
+
+                    var filtered = pathRule(1, "DR")
+                    filtered.modifierFilter = .optionHeld
+                    setupEngine(rules: [filtered, chordRule(2, .circleClockwise), chordRule(2, .pinch),
+                                        chordRule(2, .rotateRight), chordRule(1, .circleCounterclockwise)])
+                    engine.testModifiersOverride = CapturedModifiers([])
+                    draw(StrokeVerification.legs("DR"), 1)
+                    check(fired.isEmpty, "Drawing must honor modifier filters")
+                    engine.testModifiersOverride = CapturedModifiers(.option)
+                    draw(StrokeVerification.legs("DR"), 1)
+                    engine.testModifiersOverride = CapturedModifiers([])
+                    draw(StrokeVerification.circle(-1), 2, stagger: true)
+                    draw(StrokeVerification.circle(1), 1)
+                    check(fired == [.polyline, .circleClockwise, .circleCounterclockwise],
+                          "Mixed singleton and pair rules must arbitrate with pinch and rotation")
+                    print("[TEST-DISCRETE] Drawing direction, polygons, contact floors, staggered lifts, cancellation and rule filters passed.")
+                }
+
                 for n in 3...5 {
                     // A double-tap rule for a different count cannot delay this single.
                     setupEngine(rules: [chordRule(n, .tap), chordRule(2, .doubleTap)])

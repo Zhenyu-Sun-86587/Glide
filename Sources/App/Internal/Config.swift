@@ -125,8 +125,8 @@ struct GlideConfig {
 
     struct Gesture {
         var name: String? = nil     // user-given label
-        var type: String            // "swipe" | "click"
-        var direction: String?      // "up" | "down" | "left" | "right" — nil for click
+        var type: String            // Stable gesture identifier, e.g. "swipe" or "polyline"
+        var direction: String?      // Swipe direction or ordered polyline segments
         var fingers: Int
         var speed: String?          // "slow" | "normal" | "fast" — nil for click
         var action: String
@@ -341,17 +341,21 @@ extension GlideConfig {
             case .doubleTap: typeStr = "double_tap"
             case .tipTapLeft: typeStr = "tip_tap_left"
             case .tipTapRight: typeStr = "tip_tap_right"
+            case .circleClockwise: typeStr = "circle_cw"
+            case .circleCounterclockwise: typeStr = "circle_ccw"
+            case .polyline: typeStr = "polyline"
             case .rotateLeft: typeStr = "rotate_left"
             case .rotateRight: typeStr = "rotate_right"
             case .spread:               typeStr = "spread"
             default:                    typeStr = "swipe"
             }
-            let hasDirection = !rule.direction.isClickLike
+            let direction = rule.direction == .polyline ? rule.polylineCode :
+                (rule.direction.hasSpeed ? yamlDirection(rule.direction) : nil)
             let normalized = GestureRule.migratingLegacyAppFilter(rule)
             var gesture = GlideConfig.Gesture(
                 name:        rule.name,
                 type:        typeStr,
-                direction:   hasDirection ? yamlDirection(rule.direction) : nil,
+                direction:   direction,
                 fingers:     rule.fingers,
                 speed:       rule.direction.hasSpeed ? rule.speed.rawValue.lowercased() : nil,
                 action:      rule.action.rawValue,
@@ -541,6 +545,12 @@ extension GlideConfig {
                 direction = .tipTapLeft
             } else if g.type == "tip_tap_right" {
                 direction = .tipTapRight
+            } else if g.type == "circle_cw" {
+                direction = .circleClockwise
+            } else if g.type == "circle_ccw" {
+                direction = .circleCounterclockwise
+            } else if g.type == "polyline" {
+                direction = .polyline
             } else if g.type == "rotate_left" {
                 direction = .rotateLeft
             } else if g.type == "rotate_right" {
@@ -598,6 +608,11 @@ extension GlideConfig {
                 triggerShortcut:   KeyboardShortcut(yamlKeyCode: g.triggerShortcutKeyCode,
                                                     modifiers: g.triggerShortcutModifiers)
             )
+            if direction == .polyline {
+                let code = g.direction?.uppercased() ?? ""
+                if StrokePattern.isValid(code) { rule.strokeCode = code }
+                else { rule.isEnabled = false }
+            }
             rule.hapticPattern = g.haptic.flatMap(HapticPattern.init(rawValue:))
             rule.hapticIntensity = g.hapticIntensity.map { min(max($0, 0), 1) }
             if direction.supportsZone(forFingers: g.fingers) {
@@ -628,6 +643,7 @@ extension GlideConfig {
         case .forceClick: return "none"
         case .tapHold:    return "none"
         case .pinch:      return "none"
+        case .circleClockwise, .circleCounterclockwise, .polyline: return "none"
         case .spread, .doubleTap, .tipTapLeft, .tipTapRight, .rotateLeft, .rotateRight: return "none"
         }
     }
@@ -1384,7 +1400,7 @@ enum GlideConfigParser {
             switch key {
             case "type":       g.type      = stringVal(val) ?? g.type
             case "name":       g.name      = stringVal(val)
-            case "direction":  g.direction = val
+            case "direction":  g.direction = stringVal(val)
             case "fingers":    g.fingers   = intVal(val) ?? g.fingers
             case "speed":      g.speed     = val
             case "action":     g.action    = mapActionSynonym(stringVal(val) ?? g.action)

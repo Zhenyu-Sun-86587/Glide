@@ -884,9 +884,18 @@ final class GestureEngine {
             reserveHold: reserved || stick.reservesHold,
             legacySwipeClaimed: swipeClaimed,
             zoomRetouch: zoomRetouch,
+            edgeReserved: EdgeControlsController.shared.isSuppressingPointer,
             canCommitTrigger: { [weak self] trigger in
                 guard let self else { return false }
                 switch trigger {
+                case .drawing(let fingers, let pattern):
+                    guard self.isAXTrustedOrTest() else { return false }
+                    if case .switchingApps = self.phase { return false }
+                    precommittedRule = GestureRuleResolver.matchingRules(
+                        fingers: fingers, direction: pattern.direction, modifiers: self.captureModifiers(),
+                        bundleIDOverride: self.testBundleIDOverride
+                    ).last { StrokePattern($0) == pattern }
+                    return precommittedRule != nil
                 case .chord(let fingers, let direction):
                     guard self.isAXTrustedOrTest() else { return false }
                     if case .switchingApps = self.phase { return false }
@@ -1346,7 +1355,7 @@ final class GestureEngine {
             PhysicalSessionKey(bridgeGeneration: $0.bridgeGeneration, sessionStartUptime: $0.sessionStartUptime)
         } ?? currentActiveSessionKey
         switch trigger {
-        case .chord(_, _):
+        case .chord, .drawing:
             guard let rule = precommittedRule else { return }
             discreteClaimedSession = sessionKey
             touchSessionHadDiscreteAction = true

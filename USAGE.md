@@ -16,5 +16,6 @@ Complete reference for all Glide capabilities, organized into topic guides. Star
 10. [Permissions Glide asks for](docs/10-permissions.md): Accessibility, Screen Recording, and Automation requirements.
 11. [Troubleshooting](docs/11-troubleshooting.md): Common configuration issues and solutions.
 12. [Trackpad Edge Controls](docs/12-edge-controls.md): Physical rim sliders for volume, brightness, backlight, scrolling, and app switching.
+13. [Drawing gestures · 画圈与折线](docs/13-drawing-gestures.md) covers single-finger and two-finger paths, direction editing and YAML examples.
 
 Each guide links to the preceding and following topics for step-by-step reading.

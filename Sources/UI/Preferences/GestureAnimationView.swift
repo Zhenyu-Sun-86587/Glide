@@ -21,6 +21,7 @@ import SwiftUI
 
 struct GestureAnimationView: View {
     var direction: GestureDirection
+    var strokeCode = "DR"
     var fingerCount: Int
     var zone: TrackpadZone
     var modifierFilter: ModifierFilter
@@ -47,6 +48,7 @@ struct GestureAnimationView: View {
         showLabel: Bool = true
     ) {
         self.direction = rule.direction
+        self.strokeCode = rule.polylineCode
         self.fingerCount = rule.fingers
         self.zone = rule.zone
         self.modifierFilter = rule.modifierFilter
@@ -320,9 +322,16 @@ struct GestureAnimationView: View {
 
     @ViewBuilder
     private func animatedGestureContent(progress: Double) -> some View {
-        let state = computeMotionState(progress: progress)
+        if direction.isDrawing {
+            strokePreview(progress: progress)
+        } else {
+            fingerMotion(progress: progress)
+        }
+    }
 
-        ZStack {
+    private func fingerMotion(progress: Double) -> some View {
+        let state = computeMotionState(progress: progress)
+        return ZStack {
             // Ripple effects for clicks and taps
             if state.rippleRadius > 0 && state.rippleOpacity > 0 {
                 Circle()
@@ -381,6 +390,8 @@ struct GestureAnimationView: View {
         let verticalSpan: CGFloat = isZoned ? 10.0 : 22.0
 
         switch direction {
+        case .circleClockwise, .circleCounterclockwise, .polyline:
+            break // strokePreview owns both the trail and the moving cluster.
         case .tipTapLeft, .tipTapRight:
             state.tipOpacity = max(0, sin(progress * 4 * .pi))
         case .rotateLeft, .rotateRight:
@@ -783,17 +794,79 @@ struct GestureAnimationView: View {
     // MARK: - Reduce Motion Static Fallback
     // ─────────────────────────────────────────────────────────────────────────
 
+    @ViewBuilder
     private var staticGestureContent: some View {
-        ZStack {
-            fingerCluster(scale: 1.0, opacity: 1.0)
-                .offset(x: zoneCenterOffset.width, y: zoneCenterOffset.height)
-
-            // Directional glyph overlay when motion is reduced
-            Image(systemName: direction.iconName)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .offset(x: zoneCenterOffset.width, y: zoneCenterOffset.height + 26)
+        if direction.isDrawing {
+            strokePreview(progress: nil)
+        } else {
+            ZStack {
+                fingerCluster(scale: 1.0, opacity: 1.0)
+                    .offset(x: zoneCenterOffset.width, y: zoneCenterOffset.height)
+                Image(systemName: direction.iconName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .offset(x: zoneCenterOffset.width, y: zoneCenterOffset.height + 26)
+            }
         }
+    }
+
+    private var strokePath: Path {
+        var path = Path()
+        if direction != .polyline {
+            let sign: Double = direction == .circleClockwise ? 1 : -1
+            path.move(to: CGPoint(x: 0, y: -39))
+            path.addArc(center: .zero, radius: 39, startAngle: .degrees(-90),
+                        endAngle: .degrees(-90 + sign * 360), clockwise: sign < 0)
+            return path
+        }
+        var vertices: [CGPoint] = [.zero]
+        var point = CGPoint.zero
+        for step in strokeCode {
+            switch step {
+            case "U": point.y -= 1
+            case "D": point.y += 1
+            case "L": point.x -= 1
+            default: point.x += 1
+            }
+            vertices.append(point)
+        }
+        path.addLines(vertices)
+        let box = path.boundingRect
+        let scale = min(72, 136 / max(1, box.width), 78 / max(1, box.height))
+        return path.applying(CGAffineTransform(scaleX: scale, y: scale)
+            .translatedBy(x: -box.midX, y: -box.midY))
+    }
+
+    private func strokePreview(progress: Double?) -> some View {
+        let path = strokePath
+        let phase = progress ?? 0.86
+        let fraction = CGFloat(max(0.001, min(1, (phase - 0.06) / 0.78)))
+        let trail = path.trimmedPath(from: 0, to: fraction)
+        let tip = trail.currentPoint ?? .zero
+        let start = path.trimmedPath(from: 0, to: 0.001).currentPoint ?? .zero
+        return ZStack {
+            Canvas { context, size in
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                context.stroke(path, with: .color(.secondary.opacity(0.45)),
+                               style: StrokeStyle(lineWidth: 2, dash: [3, 4]))
+                context.stroke(trail, with: .color(.accentColor),
+                               style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            }
+            Circle().fill(Color.accentColor).frame(width: 7, height: 7).offset(x: start.x, y: start.y)
+            if progress == nil {
+                let mark: CGFloat = direction == .polyline ? 0.96 : 0.25
+                let previous = path.trimmedPath(from: 0, to: mark - 0.03).currentPoint ?? .zero
+                let end = path.trimmedPath(from: 0, to: mark).currentPoint ?? .zero
+                Image(systemName: "arrow.right").font(.body.bold()).foregroundStyle(Color.accentColor)
+                    .rotationEffect(.radians(atan2(end.y - previous.y, end.x - previous.x)))
+                    .offset(x: end.x, y: end.y)
+            } else {
+                fingerCluster(scale: 1, opacity: min(1, phase * 14, max(0, (0.94 - phase) * 12)))
+                    .offset(x: tip.x, y: tip.y)
+            }
+        }
+        .frame(width: trackpadWidth, height: trackpadHeight)
+        .opacity(min(1, (1 - phase) * 12))
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -850,6 +923,9 @@ struct GestureAnimationView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
 
+                if direction == .polyline {
+                    Text(StrokePattern.arrows(strokeCode)).font(.caption.weight(.medium))
+                }
                 if direction.hasSpeed {
                     Text("•")
                         .font(.system(size: 10))

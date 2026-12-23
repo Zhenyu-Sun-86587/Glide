@@ -107,7 +107,7 @@ final class MultitouchBridge {
             rotationMask |= 1 << count
         }
         GLDTSetMinimumContactCount(Int32(min(existingFloor, caps.minimumRequiredFingers ?? 3)), caps.isActive,
-                                   radialMask, rotationMask, !caps.chords.isEmpty)
+                                   radialMask, rotationMask, !caps.chords.isEmpty || caps.drawings[2] != nil)
     }
     // MARK: - System Response Control
 

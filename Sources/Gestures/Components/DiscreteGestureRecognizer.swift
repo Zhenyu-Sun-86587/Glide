@@ -93,6 +93,7 @@ struct DiscreteGestureCapabilities: Equatable {
     var threeFingerPinch: Bool = false
     var threeFingerSpread: Bool = false
 
+    var drawings: [Int: Set<StrokePattern>] = [:]
     var chords: [Int: Set<GestureDirection>] = [:]
 
     var needsOneFinger: Bool {
@@ -101,14 +102,15 @@ struct DiscreteGestureCapabilities: Equatable {
     var needsTwoFingerPinch: Bool { twoFingerPinch || twoFingerSpread }
     var needsTwoFingers: Bool { !twoFingerForceZones.isEmpty || needsTwoFingerPinch }
     var needsThreeFingerPinch: Bool { threeFingerPinch || threeFingerSpread }
-    var isActive: Bool { needsOneFinger || needsTwoFingers || needsThreeFingerPinch || !chords.isEmpty }
-    var observesPressActions: Bool { !clickZones.isEmpty || !forceClickZones.isEmpty || !twoFingerForceZones.isEmpty }
+    var isActive: Bool { needsOneFinger || needsTwoFingers || needsThreeFingerPinch || !chords.isEmpty || !drawings.isEmpty }
+    var observesPressActions: Bool { !drawings.isEmpty || !clickZones.isEmpty || !forceClickZones.isEmpty || !twoFingerForceZones.isEmpty }
     /// Keep listen-only pressure observation active whenever any discrete rule is active so
     /// physical presses (`stage >= 1`) cancel armed 2F/3F pinch/spread sessions even in pinch-only configs.
     var observesPressureInput: Bool { isActive }
 
     var minimumRequiredFingers: Int? {
         var floor = needsOneFinger ? 1 : needsTwoFingers ? 2 : needsThreeFingerPinch ? 3 : nil
+        if let n = drawings.keys.min() { floor = min(floor ?? n, n) }
         for (count, directions) in chords {
             let tip = directions.contains(.tipTapLeft) || directions.contains(.tipTapRight)
             let required = tip ? count - 1 : count
@@ -215,6 +217,7 @@ enum DiscreteGestureTrigger: Equatable {
     case tapHold(fingers: Int, zone: TrackpadZone)
     case click(fingers: Int, zone: TrackpadZone)
     case forceClick(fingers: Int, zone: TrackpadZone, cx: Float, cy: Float)
+    case drawing(fingers: Int, pattern: StrokePattern)
     case chord(fingers: Int, direction: GestureDirection)
     case pinch(fingers: Int)
     case spread(fingers: Int)
@@ -415,6 +418,7 @@ final class DiscreteGestureRecognizer {
     var capabilities: DiscreteGestureCapabilities
     var configuration: DiscreteGestureConfiguration
 
+    private var stroke = StrokeRecognizer()
     private(set) var chord = ChordGestureRecognizer()
     private var phase: Phase = .idle
     private var lastConsumedStart: TimeInterval?
@@ -429,6 +433,7 @@ final class DiscreteGestureRecognizer {
     // Only these phases are irreversible until all-up. In particular, a
     // leading singleton can still become a two-finger Force Click candidate.
     var finishedSessionStart: TimeInterval? {
+        if !capabilities.drawings.isEmpty && !stroke.finished { return nil }
         if !capabilities.chords.isEmpty && !chord.finished { return nil }
         switch phase {
         case .rejected, .consumed: return latestSessionStart
@@ -444,6 +449,7 @@ final class DiscreteGestureRecognizer {
 
     /// Clears all state and advances the accepted bridge generation.
     func reset(newBridgeGeneration: UInt64) {
+        stroke = StrokeRecognizer()
         chord = ChordGestureRecognizer()
         lastConsumedStart = nil
         currentBridgeGeneration = newBridgeGeneration
@@ -460,6 +466,7 @@ final class DiscreteGestureRecognizer {
     }
 
     private func consumeSession() {
+        stroke.cancel()
         lastConsumedStart = latestSessionStart
         phase = .consumed
     }
@@ -494,18 +501,30 @@ final class DiscreteGestureRecognizer {
                 reserveHold: Bool = false,
                 legacySwipeClaimed: Bool = false,
                 zoomRetouch: Bool = false,
+                edgeReserved: Bool = false,
                 canCommitTrigger: ((DiscreteGestureTrigger) -> Bool)? = nil) -> DiscreteRecognitionResult {
         guard frame.bridgeGeneration == currentBridgeGeneration, frame.sessionStartUptime >= latestSessionStart else { return .init() }
         var result = ingestLegacy(frame: frame, externalOwnerActive: externalOwnerActive, reserveTap: reserveTap,
                                   reserveHold: reserveHold, legacySwipeClaimed: legacySwipeClaimed || zoomRetouch,
                                   canCommitTrigger: canCommitTrigger)
-        guard !capabilities.chords.isEmpty else { return result }
+        guard !capabilities.chords.isEmpty || !capabilities.drawings.isEmpty else { return result }
         let blocked = externalOwnerActive || legacySwipeClaimed || result.trigger != nil
             || lastUnassociatedPress >= frame.sessionStartUptime
-        if let candidate = chord.ingest(frame, rules: capabilities.chords, geometry: self, blocked: blocked,
+        if !capabilities.chords.isEmpty, let candidate = chord.ingest(frame, rules: capabilities.chords, geometry: self, blocked: blocked,
                                         reserveHold: reserveHold, zoomRetouch: zoomRetouch, result: &result),
            canCommitTrigger?(candidate) != false {
             chord.commit(candidate)
+            consumeSession()
+            result.cancelHold = true
+            result.cancelPressTimeout = true
+            result.trigger = candidate
+        }
+        if !capabilities.drawings.isEmpty,
+           let candidate = stroke.ingest(frame, rules: capabilities.drawings, scale: configuration.verticalScale,
+                                         blocked: blocked || zoomRetouch || edgeReserved || result.trigger != nil ||
+                                             lastConsumedStart == frame.sessionStartUptime),
+           canCommitTrigger?(candidate) != false {
+            chord.cancel()
             consumeSession()
             result.cancelHold = true
             result.cancelPressTimeout = true
@@ -1250,6 +1269,7 @@ final class DiscreteGestureRecognizer {
     func cancelCandidate(reason: String = "external owner committed") -> DiscreteRecognitionResult {
         var result = DiscreteRecognitionResult()
         chord.cancel()
+        stroke.cancel()
         switch phase {
         case .singleCornerCandidate(let session):
             result.cancelHold = true
@@ -1295,6 +1315,7 @@ final class DiscreteGestureRecognizer {
               eventUptime.isFinite,
               eventUptime >= sessionStartUptime else { return .init() }
         chord.cancel()
+        stroke.cancel()
         if externalOwnerActive { return cancelCandidate() }
         guard case .twoFingerForceCandidate(var session) = phase else { return .init() }
         let releaseFloor = max(session.lastCompletedCycleReleaseUptime, session.lastSecondaryUpUptime)
@@ -1352,6 +1373,7 @@ final class DiscreteGestureRecognizer {
         if externalOwnerActive { return cancelCandidate() }
         if stage == 0 { return releasePress(at: eventUptime, isStage0: true, secondary: nil) }
         chord.cancel()
+        stroke.cancel()
         if let deadline = pressTimeout?.deadlineUptime, eventUptime >= deadline { return cancelCandidate(reason: "press deadline elapsed") }
         var result = DiscreteRecognitionResult()
         switch phase {

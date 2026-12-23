@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.7.0 · Unreleased
+
+- Added clockwise and counterclockwise circles for one or two fingers. Parallel movement of the pair traces a loop, while turning the fingers around their midpoint still uses the rotation rules.
+- Added a two-to-five-segment polyline editor with directional arrows and animated previews. Matching on lift lets short and long paths coexist.
+- Drawing rules are opt-in and support the existing app and window filters, modifiers, custom feedback and YAML import/export. See the [drawing guide](docs/13-drawing-gestures.md).
+
 ## 2.6.0 · macOS 27 fork
 
 - Integrated upstream 2.5.0 with the Stage 1–5 gesture recognizers, native zoom, middle click, corner zones, TrackPoint and English / Simplified Chinese preferences.

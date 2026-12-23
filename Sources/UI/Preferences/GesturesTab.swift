@@ -30,6 +30,8 @@ struct GesturesTab: View {
             || rule.displayName.lowercased().contains(q)
             || rule.action.rawValue.lowercased().contains(q)
             || rule.direction.rawValue.lowercased().contains(q)
+            || (rule.direction == .polyline && (rule.polylineCode.lowercased() == q ||
+                StrokePattern.arrows(rule.polylineCode).contains(q)))
             || (rule.triggerShortcut?.displayString.lowercased().contains(q) ?? false)
     }
 
@@ -225,6 +227,7 @@ struct RuleRow: View {
             parts.append(rule.triggerShortcut?.displayString ?? L("No shortcut set", "未设置快捷键"))
         } else {
             parts.append([modifierSymbol, rule.direction.localizedName].compactMap { $0 }.joined(separator: " "))
+            if rule.direction == .polyline { parts.append(StrokePattern.arrows(rule.polylineCode)) }
             if rule.direction.supportsZone(forFingers: rule.fingers) && rule.zone != .any { parts.append(rule.zone.localizedName) }
             if rule.direction.hasSpeed && rule.speed != .any { parts.append(rule.speed.localizedName) }
         }
@@ -504,6 +507,10 @@ struct RuleEditor: View {
                             }
                         }
 
+                        if rule.direction == .polyline {
+                            StrokeEditor(code: Binding(get: { rule.polylineCode }, set: { rule.strokeCode = $0 }))
+                        }
+
                         Picker(L("Modifier", "修饰键"), selection: Binding(
                             get: { rule.modifierFilter },
                             set: { modifier in
@@ -578,6 +585,22 @@ struct RuleEditor: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        } else if rule.direction.isDrawing {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if rule.direction == .polyline {
+                                    Text(L("Draw 2–5 straight segments with right-angle turns. Lift at the end.",
+                                           "连续画 2 至 5 段直线，每次转直角，画完抬手。"))
+                                } else {
+                                    Text(L("Trace one full circle from any point, then lift. Aim for a diameter of at least 2–3 cm.",
+                                           "从任意位置起笔，画完一整圈再抬手。建议直径至少 2 至 3 厘米。"))
+                                }
+                                Text(rule.fingers == 2
+                                    ? L("Move both fingers together without twisting. Scrolling stays on. Use a modifier to avoid accidental triggers.",
+                                        "两指保持间距一起移动，避免原地旋转。系统滚动仍然有效，建议搭配修饰键防误触。")
+                                    : L("Start away from edge sliders. The pointer still moves. Use a modifier to avoid accidental triggers.",
+                                        "请避开边缘滑条起笔。指针仍会移动，建议搭配修饰键防误触。"))
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
                         } else if rule.fingers == 2 && rule.direction == .tapHold && store.trackPoint.enabled && store.trackPoint.activationMode == .twoFingerHold {
                             Text(L("TrackPoint uses this hold. Choose another TrackPoint activation to use this binding.", "小红点指针已占用双指长按。更改小红点激活方式即可使用此绑定。"))
                                 .font(.caption).foregroundStyle(.secondary)
@@ -1131,6 +1154,9 @@ extension GestureDirection {
         case .doubleTap: return "hand.tap"
         case .tipTapLeft: return "hand.point.left"
         case .tipTapRight: return "hand.point.right"
+        case .circleClockwise: return "arrow.clockwise.circle"
+        case .circleCounterclockwise: return "arrow.counterclockwise.circle"
+        case .polyline: return "point.topleft.down.to.point.bottomright.curvepath"
         case .rotateLeft: return "rotate.left"
         case .rotateRight: return "rotate.right"
         case .pinch: return "arrow.down.right.and.arrow.up.left"
@@ -1141,6 +1167,62 @@ extension GestureDirection {
         case .swipeRight: return "arrow.right"
         case .swipeUp: return "arrow.up"
         case .swipeDown: return "arrow.down"
+        }
+    }
+}
+
+
+/// Keep every edit a complete, bindable path. Changing the first axis rotates
+/// the remaining legs with it, preserving the user's sequence of turns.
+private struct StrokeEditor: View {
+    @Binding var code: String
+
+    private func choices(at index: Int) -> [String] {
+        if index == 0 { return ["U", "R", "D", "L"] }
+        let previous = Array(code)[index - 1]
+        return "UD".contains(previous) ? ["L", "R"] : ["U", "D"]
+    }
+
+    private func select(_ letter: String, at index: Int) {
+        var steps = Array(code)
+        guard steps.indices.contains(index), let next = letter.first else { return }
+        if index == 0 && "UD".contains(next) != "UD".contains(steps[0]) {
+            let order = Array("URDL")
+            if let old = order.firstIndex(of: steps[0]), let new = order.firstIndex(of: next) {
+                steps = steps.map { order[((order.firstIndex(of: $0) ?? 0) + new - old + 4) % 4] }
+            }
+        }
+        steps[index] = next
+        code = String(steps)
+    }
+
+    var body: some View {
+        LabeledContent(L("Path", "折线路径")) {
+            HStack(spacing: 4) {
+                ForEach(Array(code.enumerated()), id: \.offset) { index, step in
+                    Menu {
+                        ForEach(choices(at: index), id: \.self) { option in
+                            Button(StrokePattern.arrows(option)) { select(option, at: index) }
+                        }
+                    } label: {
+                        Text(StrokePattern.arrows(String(step))).font(.title3.weight(.medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 38)
+                    .accessibilityLabel(L("Segment \(index + 1)", "第 \(index + 1) 段"))
+                    .accessibilityValue(StrokePattern.arrows(String(step)))
+                }
+                ControlGroup {
+                    Button { code = String(code.dropLast()) } label: {
+                        Label(L("Remove segment", "移除末段"), systemImage: "minus")
+                    }.disabled(code.count <= StrokePattern.segmentCount.lowerBound)
+                    Button { code += choices(at: code.count)[0] } label: {
+                        Label(L("Add segment", "添加一段"), systemImage: "plus")
+                    }.disabled(code.count >= StrokePattern.segmentCount.upperBound)
+                }
+                .labelStyle(.iconOnly)
+                .fixedSize()
+            }
         }
     }
 }
