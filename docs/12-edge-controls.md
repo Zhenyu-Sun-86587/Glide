@@ -12,8 +12,14 @@ Configure edge bindings in **Preferences → Edge Controls**.
    - **Right Edge** *(default: System Volume):* Slide up to raise volume; slide down to lower volume.
    - **Left Edge** *(default: Display Brightness):* Slide up to brighten the display; slide down to dim it.
    - **Top / Bottom Edges** *(optional):* Assign to Keyboard Backlight, Microphone Input Gain, Night Shift, Scroll, or App Switcher scrub.
-2. **Native OSD Bezels:** Glide triggers native macOS system display bezels (identical to the overlays displayed by physical media keys). This operates with 0.0% CPU overhead and zero latency.
+2. **Native OSD Bezels:** Glide triggers native macOS system display bezels (identical to the overlays displayed by physical media keys).
 3. **Tactile Haptic Ticks:** Each adjustment increment delivers a subtle tactile tap via the trackpad Taptic Engine.
+
+## Split an edge
+
+Each edge has an optional split at its midpoint. On a vertical edge, the upper half uses the primary action and the lower half uses the secondary action. On a horizontal edge the primary half is on the left. The landing position selects the action for the whole slide. Crossing the midpoint after landing keeps that action.
+
+For example, assign volume to the top half of the right edge and brightness to the bottom half. Leave a half unassigned to keep normal pointer movement there. The corner exclusions still apply.
 
 ## Edge Scrolling
 
@@ -62,7 +68,7 @@ Freezing alone is not quite enough, though. The travel that *earned* the commit 
 Edge Controls apply several independent filters to separate rim gestures from ordinary pointer navigation. A touch has to pass all of them:
 
 - **Edge-Origin Only:** Touches must start on the outer perimeter. A contact that begins on the main trackpad surface is excluded from edge actions for its entire lifetime, so sweeping into an edge never triggers anything.
-- **Rim Proximity, with hysteresis:** The finger must start within the border zone (**Edge Margin Depth**, default 12 mm, adjustable 3–30 mm). Once a gesture has committed it keeps 10 mm more room than that before being dropped — see below.
+- **Rim Proximity, with hysteresis:** The finger must start within the border zone (**Edge Margin Depth**, default 12 mm, adjustable 3–35 mm). Once a gesture has committed it keeps 10 mm more room than that before being dropped — see below.
 - **No Corners:** A gesture cannot start in a corner. With any real margin the four edge zones overlap there, so "which edge is this?" has no correct answer — and corners are also where the TrackPoint's corner activation lives. The exclusion is at least 12 mm, always at least as deep as the margin (which is what makes the four zones provably non-overlapping), and grows to clear the TrackPoint's zone when corner activation is in use.
 - **Activation Travel:** The finger must slide a minimum distance *along* the edge before anything fires (**Activation Travel**, default 4 mm). This is the main dial if edge controls are triggering when you did not mean them to.
 - **Direction Purity:** Travel along the edge must be at least twice any drift across it, so the slide has to run roughly parallel to the rim — within about 27°. A diagonal sweep away from the edge keeps steering the cursor no matter how much along-edge distance it covers, which is the most common source of accidental triggers.
@@ -83,12 +89,12 @@ Both dials live under **Preferences → Edge Controls → Sensitivity & Margin**
 
 | Setting | Meaning |
 |---|---|
-| **Edge Margin Depth** | How far inward from the rim a gesture may begin, and how far it may drift before being handed back (default 12 mm, range 3–30 mm). A deeper margin also keeps a long slide alive instead of cancelling partway, which itself shows up as the cursor starting to move again. |
+| **Edge Margin Depth** | How far inward from the rim a gesture may begin, and how far it may drift before being handed back (default 12 mm, range 3–35 mm). A deeper margin also keeps a long slide alive instead of cancelling partway, which itself shows up as the cursor starting to move again. |
 | **Activation Travel** | How far you must slide along an edge before it takes over (default 4 mm, range 2–15 mm). |
 
 If edge controls fire when you did not intend them to, raise **Activation Travel** first — it is the most direct lever. If gestures cancel partway through a slide, raise **Edge Margin Depth**. If they feel slow or reluctant to engage, move both the other way.
 
-Note that raising the margin also deepens the corner exclusion, since the two are tied together to keep the edge zones from overlapping. At the maximum 30 mm margin the left and right edges still leave about 38 mm of usable strip.
+Note that raising the margin also deepens the corner exclusion, since the two are tied together to keep the edge zones from overlapping.
 
 ---
 [← Previous: Troubleshooting](11-troubleshooting.md) · [Back to manual](../USAGE.md)

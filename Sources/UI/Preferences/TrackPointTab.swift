@@ -9,7 +9,7 @@ import SwiftUI
 
 struct TrackPointTab: View {
     @EnvironmentObject var store: PreferencesStore
-    @State private var showAdvanced = false
+    @ViewState private var showAdvanced = false
 
     private var settings: TrackPointSettings { store.trackPoint }
 

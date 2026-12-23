@@ -82,12 +82,12 @@ final class SplashOverlay: NSPanel {
 private struct SplashView: View {
     let onComplete: () -> Void
 
-    @State private var backgroundOpacity: CGFloat = 0
-    @State private var ambientOpacity: CGFloat = 0
-    @State private var logoScale: CGFloat = 0.8
-    @State private var logoOpacity: CGFloat = 0
-    @State private var titleOpacity: CGFloat = 0
-    @State private var taglineOpacity: CGFloat = 0
+    @ViewState private var backgroundOpacity: CGFloat = 0
+    @ViewState private var ambientOpacity: CGFloat = 0
+    @ViewState private var logoScale: CGFloat = 0.8
+    @ViewState private var logoOpacity: CGFloat = 0
+    @ViewState private var titleOpacity: CGFloat = 0
+    @ViewState private var taglineOpacity: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -193,7 +193,7 @@ private struct DriftingGradient: View {
         Blob(color: .teal,   size: 480, from: .trailing,       to: .leading,        duration: 13),
     ]
 
-    @State private var animate = false
+    @ViewState private var animate = false
 
     var body: some View {
         GeometryReader { geo in

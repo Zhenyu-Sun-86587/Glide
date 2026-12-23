@@ -15,11 +15,11 @@ private enum RuleFilter: Hashable {
 
 struct GesturesTab: View {
     @EnvironmentObject var store: PreferencesStore
-    @State private var selectedRule: GestureRule.ID? = nil
-    @State private var searchText = ""
-    @State private var filter: RuleFilter = .all
-    @State private var renameTarget: GestureRule.ID? = nil
-    @State private var renameText = ""
+    @ViewState private var selectedRule: GestureRule.ID? = nil
+    @ViewState private var searchText = ""
+    @ViewState private var filter: RuleFilter = .all
+    @ViewState private var renameTarget: GestureRule.ID? = nil
+    @ViewState private var renameText = ""
 
     private func matches(_ rule: GestureRule) -> Bool {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
@@ -302,8 +302,8 @@ struct RuleEditor: View {
     var onDelete: () -> Void = {}
     var onDuplicate: () -> Void = {}
     @EnvironmentObject var store: PreferencesStore
-    @State private var showMenuPicker = false
-    @State private var showConditions = false
+    @ViewState private var showMenuPicker = false
+    @ViewState private var showConditions = false
 
     private var autoName: String {
         var copy = rule
@@ -967,10 +967,10 @@ struct MenuItemPickerSheet: View {
     @Binding var selectedPath: [String]?
     @Environment(\.dismiss) private var dismiss
 
-    @State private var searchText = ""
-    @State private var options: [MenuItemOption] = []
-    @State private var failureReason: String?
-    @State private var didLoad = false
+    @ViewState private var searchText = ""
+    @ViewState private var options: [MenuItemOption] = []
+    @ViewState private var failureReason: String?
+    @ViewState private var didLoad = false
 
     private var filtered: [MenuItemOption] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()

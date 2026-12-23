@@ -638,45 +638,54 @@ final class HapticEngine {
     /// originating trackpad when macOS suppresses native deep-click actuation.
     /// Skips the pulse rather than vibrating another device if the target actuator
     /// could not be bound cleanly (L2).
-    func playForceDetent() {
+    func playForceDetent(level: Double = HapticLevel.default) {
         guard Settings.shared.hapticFeedbackEnabled else { return }
-        let ok = pulseDeviceBound(.strong)
+        cancelPending()
+        let ok = pulseDeviceBound(.strong, intensity: Self.fallbackIntensity(level))
         AppLogger.diagnostic("[Haptic] Synthetic force detent (ok=\(ok))")
     }
 
     /// Plays a multi-step pattern strictly bound to the originating input trackpad's
     /// actuator. If the binding is absent or disappears before a delayed step fires,
     /// that step is skipped rather than falling back to another pad or untargeted performer (L2).
-    func playDeviceBound(_ pattern: HapticPattern) {
+    func playDeviceBound(_ pattern: HapticPattern, level: Double = HapticLevel.default) {
         guard Settings.shared.hapticFeedbackEnabled, pattern != .none else { return }
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { self.playDeviceBound(pattern) }
+            DispatchQueue.main.async { self.playDeviceBound(pattern, level: level) }
             return
         }
         pulseLock.lock()
         let boundDeviceID = hasStrictActuatorBinding ? actuatorDeviceID : 0
         pulseLock.unlock()
         guard boundDeviceID != 0 else { return }
-        for step in pattern.steps {
-            if step.ms == 0 {
-                _ = pulseDeviceBound(step.strength, expectedDeviceID: boundDeviceID)
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(step.ms)) { [weak self] in
-                    _ = self?.pulseDeviceBound(step.strength, expectedDeviceID: boundDeviceID)
-                }
+        cancelPending()
+        let g = bumpGeneration()
+        if let segments = pattern.segments, waveformsAvailable {
+            waveQueue.async { [weak self] in
+                self?.playSegments(segments, gain: HapticLevel.gain(level), generation: g, expectedDeviceID: boundDeviceID)
             }
+            return
+        }
+        let intensity = Self.fallbackIntensity(level)
+        for step in pattern.steps {
+            let fire = { [weak self] in
+                guard let self, self.isCurrent(g), Settings.shared.hapticFeedbackEnabled else { return }
+                _ = self.pulseDeviceBound(step.strength, intensity: intensity, expectedDeviceID: boundDeviceID)
+            }
+            if step.ms == 0 { fire() }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(step.ms), execute: fire) }
         }
     }
 
     @discardableResult
-    private func pulseDeviceBound(_ strength: HapticStrength, expectedDeviceID: UInt64 = 0) -> Bool {
+    private func pulseDeviceBound(_ strength: HapticStrength, intensity: Double, expectedDeviceID: UInt64 = 0) -> Bool {
         pulseLock.lock()
         let ok: Bool
         if hasStrictActuatorBinding,
            let actuator,
            let actuate = fnActuate,
            (expectedDeviceID == 0 || actuatorDeviceID == expectedDeviceID) {
-            ok = actuate(actuator, strength.actuationID, 0, 0, 0) == KERN_SUCCESS
+            ok = actuate(actuator, strength.actuationID, 0, strength.actuationScale(intensity: intensity), 0) == KERN_SUCCESS
         } else {
             ok = false
         }
@@ -809,7 +818,7 @@ final class HapticEngine {
     /// Runs on `waveQueue`. Each segment is created and fired in turn; the
     /// blocking actuate call paces the chain, `gapAfterMS` adds silence.
     // ponytail: rebuilds each CFDictionary per play; cache per (pattern, gain) if it ever shows in a profile.
-    private func playSegments(_ segments: [WaveSegment], gain: Double, generation g: Int) {
+    private func playSegments(_ segments: [WaveSegment], gain: Double, generation g: Int, expectedDeviceID: UInt64 = 0) {
         guard currentActuator != nil, let fromDict = fnWaveFromDict, let actuate = fnWaveActuate else { return }
         for seg in segments {
             guard isCurrent(g) else { return }
@@ -818,10 +827,13 @@ final class HapticEngine {
             // The actuator is re-read under the lock, so a wake re-acquire
             // swapping the handle mid-play can never actuate on the closed one.
             pulseLock.lock()
-            pulseCount += 1
-            if let actuator {
-                _ = actuate(wave, actuator, 0, 1, 1)
+            guard let actuator, isCurrent(g),
+                  expectedDeviceID == 0 || (hasStrictActuatorBinding && actuatorDeviceID == expectedDeviceID) else {
+                pulseLock.unlock()
+                return
             }
+            totalPulses += 1
+            _ = actuate(wave, actuator, 0, 1, 1)
             pulseLock.unlock()
             if seg.gapAfterMS > 0 { usleep(useconds_t(seg.gapAfterMS * 1000)) }
         }
@@ -830,12 +842,16 @@ final class HapticEngine {
     /// Serializes concurrent actuator calls — surface-feel pulses from the MT
     /// thread can race discrete pattern pulses from main.
     private let pulseLock = NSLock()
-    private(set) var pulseCount: Int = 0
+    private var totalPulses = 0
+    var pulseCount: Int {
+        pulseLock.lock(); defer { pulseLock.unlock() }
+        return totalPulses
+    }
 
     func resetPulseCount() {
         cancelPending()
         pulseLock.lock()
-        pulseCount = 0
+        totalPulses = 0
         pulseLock.unlock()
     }
 
@@ -847,7 +863,7 @@ final class HapticEngine {
     /// SurfaceFeelEngine, which snapshots it for the MT thread.
     func pulse(_ strength: HapticStrength, intensity: Double = 0) {
         pulseLock.lock()
-        pulseCount += 1
+        totalPulses += 1
         let ok: Bool
         if let actuator, let actuate = fnActuate {
             ok = actuate(actuator, strength.actuationID, 0,

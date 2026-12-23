@@ -335,7 +335,7 @@ final class PreferencesStore: ObservableObject {
             reload()
             configAlert = .importSuccess
         } else {
-            configAlert = .error(L("File is not a valid Glide config.", "文件不是有效的 Glide 配置。"))
+            configAlert = .error(L("Could not save the imported config. Previous settings restored.", "无法保存导入的配置，已恢复原设置。"))
         }
     }
 

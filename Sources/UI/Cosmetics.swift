@@ -32,7 +32,7 @@ extension View {
 private struct Shimmer: ViewModifier {
     var active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = -1
+    @ViewState private var phase: CGFloat = -1
 
     func body(content: Content) -> some View {
         content.overlay {

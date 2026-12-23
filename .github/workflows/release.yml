@@ -3,14 +3,30 @@ name: Release
 on:
   workflow_dispatch:
   push:
-    branches: ['codex/macos27']
     tags: ['v*']
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - name: Skip tags already published from a verified local build
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]] && gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
   build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: xcode-27
     timeout-minutes: 25
     env:

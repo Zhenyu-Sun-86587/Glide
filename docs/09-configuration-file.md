@@ -8,6 +8,8 @@ Every gesture, filter, and tuning value is stored in a single plain-text file:
 ~/Library/Application Support/Glide/config.yaml
 ```
 
+On the first save of a pre-2.6 file, Glide keeps the original bytes alongside it as `config.before-2.6.yaml`. Subsequent saves leave this backup alone. Import it through Preferences to restore those settings.
+
 The configuration uses YAML format, making it clean to read and edit directly. Glide's parser handles missing or reordered keys gracefully. The **Backup** section of **Preferences → General** provides tools to manage this file:
 
 - **Open in Finder:** Navigates directly to the configuration directory.

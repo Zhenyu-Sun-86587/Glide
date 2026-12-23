@@ -12,9 +12,9 @@ import SwiftUI
 
 struct TuningTab: View {
     @EnvironmentObject var store: PreferencesStore
-    @State private var showAdvanced = false
-    @State private var selectedPressureFingers: Int = 3
-    @State private var selectedHapticFingers: Int = 3
+    @ViewState private var showAdvanced = false
+    @ViewState private var selectedPressureFingers: Int = 3
+    @ViewState private var selectedHapticFingers: Int = 3
 
     var body: some View {
         PreferencesPage(symbol: "slider.horizontal.3",
@@ -651,7 +651,7 @@ struct TrackpadPreview: View {
     let edgeLeft, edgeRight, edgeTop, edgeBottom: Double
     let forceLeft, forceRight, forceTop, forceBottom: Double
 
-    @State private var dotPosition: CGPoint? = nil
+    @ViewState private var dotPosition: CGPoint? = nil
 
     var body: some View {
         GeometryReader { geo in

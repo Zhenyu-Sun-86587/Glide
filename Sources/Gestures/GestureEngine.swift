@@ -1545,7 +1545,7 @@ final class GestureEngine {
         // the user can abort by holding. Keep distinct sessions independent.
         cancelHoldTimer()
         if testActionObserver == nil {
-            rememberPressFeedback(rule, at: downUptime)
+            rememberPressFeedback(rule, at: downUptime, key: resolvedKey)
             Haptic.forRule(rule)
         }
         if n >= 3 && belongsToCurrent { touchSessionHadDiscreteAction = true }
@@ -1582,16 +1582,16 @@ final class GestureEngine {
         }
     }
 
-    private var depressedClick: (time: TimeInterval, level: Double, pattern: HapticPattern)?
+    private var depressedClick: (time: TimeInterval, level: Double, pattern: HapticPattern, key: PhysicalSessionKey?)?
     var isClickDepressed: Bool { depressedClick != nil }
     var isClickPending: Bool { !pendingClicks.isEmpty }
 
-    private func rememberPressFeedback(_ rule: GestureRule, at time: TimeInterval?) {
+    private func rememberPressFeedback(_ rule: GestureRule, at time: TimeInterval?, key: PhysicalSessionKey?) {
         let time = time ?? ProcessInfo.processInfo.systemUptime
         guard time >= (depressedClick?.time ?? 0) else { return }
         let pattern = Haptic.patternForRule(rule)
         if Settings.shared.hapticFeedbackEnabled && pattern != .none {
-            depressedClick = (time, Haptic.levelForRule(rule), pattern)
+            depressedClick = (time, Haptic.levelForRule(rule), pattern, key)
         }
     }
 
@@ -1655,10 +1655,12 @@ final class GestureEngine {
                              sessionStartUptime: TimeInterval? = nil,
                              cycleID: UInt64? = nil) {
         let time = uptime ?? ProcessInfo.processInfo.systemUptime
-        inputManager.cancelPendingPressureClick(at: time)
+        inputManager.cancelPendingPressureClick(at: time, generation: sessionBridgeGeneration, start: sessionStartUptime)
         flushPendingClick(at: time, sessionBridgeGeneration: sessionBridgeGeneration,
                           sessionStartUptime: sessionStartUptime, cycleID: cycleID)
         guard let press = depressedClick, time >= press.time else { return }
+        if let g = sessionBridgeGeneration, let start = sessionStartUptime, let key = press.key,
+           g != key.bridgeGeneration || start != key.sessionStartUptime { return }
         depressedClick = nil
         HapticEngine.shared.endBuildUpScrub()
         if Settings.shared.hapticFeedbackEnabled {
@@ -1679,7 +1681,9 @@ final class GestureEngine {
                 self.armPendingClickSafetyTimeout(forCycleID: cycleID)
             } else {
                 if self.pendingClicks.last?.cycleID == cycleID {
-                    self.processClickRelease(cycleID: cycleID)
+                    self.processClickRelease(sessionBridgeGeneration: pending.sessionKey?.bridgeGeneration,
+                                             sessionStartUptime: pending.sessionKey?.sessionStartUptime,
+                                             cycleID: cycleID)
                 } else {
                     self.flushPendingClick(at: ProcessInfo.processInfo.systemUptime, cycleID: cycleID)
                 }
@@ -1702,14 +1706,10 @@ final class GestureEngine {
             matchedIndex = pendingClicks.firstIndex(where: { $0.cycleID == cycleID })
         } else if let g = sessionBridgeGeneration, let s = sessionStartUptime, g != 0, s > 0 {
             let upKey = PhysicalSessionKey(bridgeGeneration: g, sessionStartUptime: s)
-            if let exact = pendingClicks.lastIndex(where: {
-                $0.sessionKey == upKey && (upUptime == nil || $0.downUptime <= upUptime!)
-            }) {
-                matchedIndex = exact
-            } else if let upUptime {
-                matchedIndex = pendingClicks.lastIndex(where: { $0.downUptime <= upUptime })
-            } else {
-                matchedIndex = nil
+            // A duplicate release for A may arrive after B has pressed. Only use
+            // timestamp matching when the release itself has no physical key.
+            matchedIndex = pendingClicks.lastIndex { pending in
+                pending.sessionKey == upKey && (upUptime.map { pending.downUptime <= $0 } ?? true)
             }
         } else if let upUptime {
             matchedIndex = pendingClicks.lastIndex(where: { $0.downUptime <= upUptime })
@@ -1856,7 +1856,7 @@ final class GestureEngine {
         }
 
         if testActionObserver == nil {
-            rememberPressFeedback(rule, at: eventUptime)
+            rememberPressFeedback(rule, at: eventUptime, key: resolvedKey)
             Haptic.forRule(rule)
         }
         fireClickRule(rule, label: "Force Click", fingerCount: n, sessionKey: resolvedKey,

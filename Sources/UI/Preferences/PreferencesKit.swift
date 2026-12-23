@@ -1,6 +1,10 @@
 import SwiftUI
 import AppKit
 
+// Select SwiftUI's native property wrapper explicitly. The unqualified @State
+// also names an Xcode-only macro in the macOS 27 SDK.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 // ─────────────────────────────────────────────
 // MARK: - PreferencesKit
 //
@@ -94,7 +98,7 @@ struct Hint: View {
 /// ⓘ that opens the longer explanation on click (and as a tooltip).
 struct InfoButton: View {
     let text: String
-    @State private var shown = false
+    @ViewState private var shown = false
 
     var body: some View {
         Button { shown.toggle() } label: {

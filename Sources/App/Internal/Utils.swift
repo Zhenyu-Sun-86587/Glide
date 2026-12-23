@@ -20,7 +20,7 @@ enum Haptic {
     /// - Explicit custom rule pattern → plays that pattern directly.
     static func resolveHardwareForceFeedback(for rule: GestureRule, masterEnabled: Bool) -> HardwareForceHaptic {
         guard masterEnabled else { return .silent }
-        if let pattern = rule.hapticPattern {
+        if let pattern = rule.hapticPattern ?? Settings.shared.gestureHapticPattern(cellKey(rule.direction, fingers: rule.fingers)) {
             return pattern == .none ? .silent : .pattern(pattern)
         }
         return .forceDetent
@@ -31,9 +31,9 @@ enum Haptic {
         case .silent:
             return
         case .forceDetent:
-            HapticEngine.shared.playForceDetent()
+            HapticEngine.shared.playForceDetent(level: levelForRule(rule))
         case .pattern(let pattern):
-            HapticEngine.shared.playDeviceBound(pattern)
+            HapticEngine.shared.playDeviceBound(pattern, level: levelForRule(rule))
         }
     }
 
@@ -83,27 +83,36 @@ enum Haptic {
     }
 
     static func automaticPattern(for action: GestureAction) -> HapticPattern {
+        guard let event = event(for: action) else { return .none }
+        return Settings.shared.hapticPattern(for: event)
+    }
+
+    private static func event(for action: GestureAction) -> HapticEvent? {
         switch action {
         case .doNothing:
-            return .none
+            return nil
         case .quitApp, .forceQuitApp, .quitFrontmost, .closeWindow, .emptyTrash:
-            return Settings.shared.hapticPattern(for: .destructiveAction)
+            return .destructiveAction
         case .snapLeft, .snapRight, .snapTopLeft, .snapTopRight,
              .snapBottomLeft, .snapBottomRight:
-            return Settings.shared.hapticPattern(for: .windowSnap)
+            return .windowSnap
         case .minimizeWindow, .minimizeAllApps, .restoreMinimizedApps,
              .maximizeWindow, .restoreWindow, .nativeZoom,
              .enterFullscreen, .exitFullscreen, .toggleFullscreen,
              .centerWindow, .moveNextDisplay:
-            return Settings.shared.hapticPattern(for: .windowAction)
+            return .windowAction
         default:
-            return Settings.shared.hapticPattern(for: .otherAction)
+            return .otherAction
         }
     }
 
-    /// Intensity resolution, same order as the pattern: gesture, Tuning cell, default.
+    /// Rule overrides cell, which overrides the action category.
     static func levelForRule(_ rule: GestureRule) -> Double {
-        rule.hapticIntensity ?? Settings.shared.hapticLevel(for: cellKey(rule.direction, fingers: rule.fingers))
+        if let level = rule.hapticIntensity { return level }
+        let key = cellKey(rule.direction, fingers: rule.fingers)
+        if let level = Settings.shared.hapticLevels[key] { return level }
+        guard let category = event(for: rule.action) else { return HapticLevel.default }
+        return Settings.shared.hapticLevel(for: category.rawValue)
     }
 
     /// Dynamically scales intensity to match the configured pressure threshold for `fingers`:
@@ -129,16 +138,17 @@ enum Haptic {
     /// `updateSwipeBuildUp`). Holds and continuous swipes play whole.
     static func forRule(_ rule: GestureRule) {
         let pattern = patternForRule(rule), level = levelForRule(rule)
-        if rule.direction != .tapHold && !rule.continuous {
+        let hasBuildUp = rule.direction.hasSpeed || rule.direction == .click || rule.direction == .forceClick
+        if rule.fingers >= 3 && hasBuildUp && !rule.continuous {
             HapticEngine.shared.playHit(pattern, level: level)
         } else {
             HapticEngine.shared.play(pattern, level: level)
         }
     }
 
-    /// Continuous-gesture steps: no rule context, so the automatic pattern at default intensity.
+    /// Continuous-gesture steps: no rule context, so the automatic pattern at the category intensity.
     static func forAction(_ action: GestureAction) {
-        HapticEngine.shared.play(automaticPattern(for: action))
+        if let category = event(for: action) { HapticEngine.shared.play(event: category) }
     }
 
     static func switcherStep()   { HapticEngine.shared.play(event: .switcherStep) }

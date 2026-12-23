@@ -27,7 +27,7 @@ xattr -cr /Applications/Glide.app
 Refer to the [Installation guide](../README.md#installation) for complete setup steps.
 
 **Assistance and reporting:**
-If an issue persists, [submit a report on GitHub](https://github.com/Vatsal057/Glide/issues) with your macOS version, trackpad model, and gesture configuration.
+If an issue persists, [submit a report on GitHub](https://github.com/Zhenyu-Sun-86587/Glide/issues) with your macOS version, trackpad model, and gesture configuration.
 
 ---
 [← Previous: Permissions Glide asks for](10-permissions.md) · [Back to manual](../USAGE.md)

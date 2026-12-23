@@ -6,7 +6,7 @@ struct GeneralTab: View {
     @EnvironmentObject var store: PreferencesStore
     @ObservedObject private var updater = UpdateChecker.shared
 
-    @State private var logActionFeedback: String?
+    @ViewState private var logActionFeedback: String?
 
     var body: some View {
         Form {

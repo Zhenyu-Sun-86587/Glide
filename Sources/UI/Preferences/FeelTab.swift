@@ -9,7 +9,7 @@ import SwiftUI
 
 struct FeelTab: View {
     @EnvironmentObject var store: PreferencesStore
-    @State private var showAdvanced = false
+    @ViewState private var showAdvanced = false
 
     private var settings: SurfaceFeelSettings { store.surfaceFeel }
     private var reduceMotion: Bool {
@@ -368,11 +368,11 @@ private struct ResponseMapView: View {
     let specLine: String
     var onAuditionCell: ((Float, Float) -> Void)? = nil
 
-    @State private var hoverPoint: CGPoint? = nil
-    @State private var isTouching = false
-    @State private var lastCell: (Int, Int)? = nil
-    @State private var lastAuditionTime: CFAbsoluteTime = 0
-    @State private var lastAuditionLocation: CGPoint? = nil
+    @ViewState private var hoverPoint: CGPoint? = nil
+    @ViewState private var isTouching = false
+    @ViewState private var lastCell: (Int, Int)? = nil
+    @ViewState private var lastAuditionTime: CFAbsoluteTime = 0
+    @ViewState private var lastAuditionLocation: CGPoint? = nil
 
     private let canvasDimension: CGFloat = 300
 

@@ -78,6 +78,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Restore native click feedback even if Quit arrives with the pad depressed.
+        GLDTSetButtonStateCallback(nil, nil)
+        MultitouchBridge.shared.stop()
         GlideConfigStore.shared.flushPendingSave()
     }
 
@@ -199,6 +202,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             exit(1)
         }
 
+        let replay = EdgeGestureEngine.Replay()
+
         // 1. Verify TickAccumulator quantization & rate limiting
         let accumulator = TickAccumulator(configuration: TickConfiguration(stepSize: 5.0, maximumTickRate: 24.0))
         let now = ProcessInfo.processInfo.systemUptime
@@ -216,7 +221,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             leftAction: .brightness,
             rightAction: .volume,
             marginMm: 10.0
-        ))
+        ), replay: replay)
 
         // Center touch (x: 0.5, y: 0.5) must NOT start edge gesture
         let centerPoint = GLDTouchPoint(identifier: 1, state: 3, x: 0.5, y: 0.5, vx: 0, vy: 0, size: 1)
@@ -276,7 +281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 rightAction: action,
                 marginMm: 10.0,
                 activationTravelMm: 4.0
-            ))
+            ), replay: replay)
             let start = GLDTouchPoint(identifier: id, state: 3, x: 0.99, y: 0.5, vx: 0, vy: 0, size: 1)
             engine.consume(touch: start, contacts: 1, timestamp: now + offset)
             assert(engine.activeEdge == .right, "Touch on the right edge must be a candidate")
@@ -328,7 +333,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             topAction: .none, bottomAction: .none, leftAction: .none, rightAction: .volume,
             marginMm: 10.0,
             activationTravelMm: 12.0
-        ))
+        ), replay: replay)
         let strictStart = GLDTouchPoint(identifier: 25, state: 3, x: 0.99, y: 0.5, vx: 0, vy: 0, size: 1)
         strict.consume(touch: strictStart, contacts: 1, timestamp: now + 0.75)
         let strictMove = GLDTouchPoint(identifier: 25, state: 4, x: 0.99, y: 0.57, vx: 0, vy: 0, size: 1)
@@ -348,7 +353,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 topAction: .none, bottomAction: .none, leftAction: .none, rightAction: action,
                 marginMm: 6.5,
                 activationTravelMm: 4.0
-            ))
+            ), replay: replay)
         }
 
         // Every action, not just scroll — the cursor drifts the same way regardless.
@@ -405,7 +410,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 topAction: .none, bottomAction: .none, leftAction: .none, rightAction: .scroll,
                 marginMm: 6.5,
                 activationTravelMm: 4.0
-            ))
+            ), replay: replay)
             // Land on the rim and commit with a clean 6.8mm slide.
             let start = GLDTouchPoint(identifier: id, state: 3, x: 0.995, y: 0.5, vx: 0, vy: 0, size: 1)
             engine.consume(touch: start, contacts: 1, timestamp: now + offset)
@@ -441,7 +446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             topAction: .volume, bottomAction: .volume, leftAction: .volume, rightAction: .volume,
             marginMm: 12.0,
             activationTravelMm: 4.0
-        ))
+        ), replay: replay)
         // 1.6mm from the right edge and 2.9mm from the bottom: inside both zones.
         let cornerTouch = GLDTouchPoint(identifier: 40, state: 3, x: 0.99, y: 0.03, vx: 0, vy: 0, size: 1)
         cornerEngine.consume(touch: cornerTouch, contacts: 1, timestamp: now + 1.00)
@@ -463,7 +468,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 marginMm: 12.0,
                 activationTravelMm: 4.0,
                 trackPointCornerZone: cornerZone
-            ))
+            ), replay: replay)
             let touch = GLDTouchPoint(identifier: id, state: 3, x: 0.99, y: y, vx: 0, vy: 0, size: 1)
             engine.consume(touch: touch, contacts: 1, timestamp: now + 1.06)
             let accepted = engine.activeEdge == .right
@@ -481,54 +486,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 2e. Committing must undo the pointer drift the pre-commit travel caused.
         // Suppression only stops drift from the commit onward; the events that moved
         // the cursor while the gesture was being recognised are already delivered.
-        if let originalCursor = CGEvent(source: nil)?.location {
-            CursorDriver.shared.warp(to: originalCursor)
-            usleep(60_000)
-            let landed = CGEvent(source: nil)?.location ?? originalCursor
+        do {
+            let landed = replay.cursor
 
             let restoreEngine = EdgeGestureEngine(config: EdgeGestureEngine.Configuration(
                 isEnabled: true,
                 topAction: .none, bottomAction: .none, leftAction: .none, rightAction: .volume,
                 marginMm: 12.0,
                 activationTravelMm: 4.0
-            ))
+            ), replay: replay)
             let restoreStart = GLDTouchPoint(identifier: 45, state: 3, x: 0.99, y: 0.5, vx: 0, vy: 0, size: 1)
             restoreEngine.consume(touch: restoreStart, contacts: 1, timestamp: now + 1.10)
             assert(restoreEngine.activeEdge == .right)
 
             // Stand in for the drift those first few millimetres would produce.
-            CursorDriver.shared.warp(to: CGPoint(x: landed.x + 60, y: landed.y + 40))
-            usleep(60_000)
-            let drifted = CGEvent(source: nil)?.location ?? landed
+            replay.cursor = CGPoint(x: landed.x + 60, y: landed.y + 40)
+            let drifted = replay.cursor
             let driftedBy = hypot(drifted.x - landed.x, drifted.y - landed.y)
             assert(driftedBy > 20, "test setup: the cursor should have moved, moved \(driftedBy)")
 
             let restoreCommit = GLDTouchPoint(identifier: 45, state: 4, x: 0.99, y: 0.56, vx: 0, vy: 0, size: 1)
             restoreEngine.consume(touch: restoreCommit, contacts: 1, timestamp: now + 1.12)
             assert(restoreEngine.hasCommittedGesture, "test setup: the gesture should have committed")
-            usleep(60_000)
-            let restored = CGEvent(source: nil)?.location ?? .zero
+            let restored = replay.cursor
             let offBy = hypot(restored.x - landed.x, restored.y - landed.y)
             assert(offBy < 3.0,
                    "Committing must put the cursor back where the finger landed, off by \(offBy)")
 
             restoreEngine.consume(touch: nil, contacts: 0, timestamp: now + 1.14)
-            CursorDriver.shared.warp(to: originalCursor)
             print("[TEST-EDGE] Pre-commit cursor drift is undone on commit.")
         }
 
         // 2f. Pre-commit cursor lock & bidirectional scrubbing
-        if let originalCursor = CGEvent(source: nil)?.location {
-            CursorDriver.shared.warp(to: originalCursor)
-            usleep(60_000)
-            let baseLoc = CGEvent(source: nil)?.location ?? originalCursor
+        do {
+            let baseLoc = replay.cursor
 
             let lockEngine = EdgeGestureEngine(config: EdgeGestureEngine.Configuration(
                 isEnabled: true,
                 topAction: .none, bottomAction: .none, leftAction: .none, rightAction: .volume,
                 marginMm: 12.0,
                 activationTravelMm: 4.0
-            ))
+            ), replay: replay)
             let landTouch = GLDTouchPoint(identifier: 48, state: 3, x: 0.99, y: 0.5, vx: 0, vy: 0, size: 1)
             lockEngine.consume(touch: landTouch, contacts: 1, timestamp: now + 1.15)
             assert(lockEngine.isSuppressingPointer, "Must suppress pointer immediately on edge touch")
@@ -538,8 +536,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             assert(!lockEngine.hasCommittedGesture, "Must not have committed yet")
             assert(lockEngine.isSuppressingPointer, "Must maintain pointer suppression while trying to trigger")
 
-            usleep(60_000)
-            let midLoc = CGEvent(source: nil)?.location ?? baseLoc
+            let midLoc = replay.cursor
             let driftPreCommit = hypot(midLoc.x - baseLoc.x, midLoc.y - baseLoc.y)
             assert(driftPreCommit < 3.0, "Cursor must not move while trying to trigger gesture, drifted \(driftPreCommit)")
 
@@ -555,7 +552,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             lockEngine.consume(touch: nil, contacts: 0, timestamp: now + 1.19)
             assert(!lockEngine.isSuppressingPointer, "Pointer must be released when gesture finishes")
-            CursorDriver.shared.warp(to: originalCursor)
             print("[TEST-EDGE] Pre-commit cursor lock and bidirectional scrubbing passed.")
         }
 
@@ -614,7 +610,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             leftAction: .none,
             rightAction: .scroll,
             marginMm: 10.0
-        ))
+        ), replay: replay)
         let scrollStart = GLDTouchPoint(identifier: 10, state: 3, x: 0.98, y: 0.5, vx: 0, vy: 0, size: 1)
         scrollEngine.consume(touch: scrollStart, contacts: 1, timestamp: now + 0.30)
         assert(scrollEngine.activeEdge == .right, "Scroll edge touch must start the gesture")
@@ -816,7 +812,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             rightSecondaryAction: .brightness,
             marginMm: 12.0,
             activationTravelMm: 4.0
-        ))
+        ), replay: replay)
 
         // Right edge top half: normalized y = 0.8 (>= 0.5) must trigger primary action (.volume)
         let rightTopHalf = GLDTouchPoint(identifier: 80, state: 3, x: 0.99, y: 0.8, vx: 0, vy: 0, size: 1)
@@ -1204,6 +1200,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let quit3 = GestureRule(name: "Quit 3", fingers: 3, direction: .swipeDown, action: .quitApp)
             Settings.shared.gestureHaptics = [:]; Settings.shared.hapticLevels = [:]
             let auto = (Haptic.patternForRule(quit4), Haptic.levelForRule(quit4))
+            Settings.shared.hapticLevels = [HapticEvent.destructiveAction.rawValue: 0.65]
+            let category = Haptic.levelForRule(quit4)
             Settings.shared.gestureHaptics = [key: .spring]; Settings.shared.hapticLevels = [key: 0.8]
             let cell = (Haptic.patternForRule(quit4), Haptic.levelForRule(quit4))
             let neighbour = (Haptic.patternForRule(quit3), Haptic.levelForRule(quit3))
@@ -1222,7 +1220,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             print("[TEST-CLICK] Haptic resolution: auto=\(auto) cell=\(cell) neighbour=\(neighbour) own=\(own) gains=\(gains)")
             print("[TEST-CLICK] Haptic config round trip: \(trip)")
-            let ok = auto == (.falling, HapticLevel.default) && cell == (.spring, 0.8)
+            let ok = category == 0.65 && auto == (.falling, HapticLevel.default) && cell == (.spring, 0.8)
                 && neighbour == (.falling, HapticLevel.default) && own == (.rebound, 0.2)
                 && abs(gains[0] - 0.25) < 1e-9 && abs(gains[1] - 1) < 1e-9 && abs(gains[2] - 8) < 1e-9
                 && trip.0 == "spring" && trip.1 == 0.8 && trip.2 == .rebound && trip.3 == 0.2
@@ -1670,6 +1668,55 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        do {
+            var config = GlideConfig()
+            check(!config.toSurfaceFeel().enabled && config.toEdgeControls().marginMm == 12,
+                  "New textures must be opt-in and the original edge width must survive")
+            config.preferences.language = AppLanguage.chineseSimplified.rawValue
+            config.surfaceFeel.enabled = true
+            config.surfaceFeel.contactScope = "scroll"
+            config.surfaceFeel.material = "brushedMetal"
+            config.surfaceFeel.materials = ["brushedMetal": ["tooth_mm": 1.125, "burst": 1e30]]
+            config.hapticLevels["window_snap"] = 0.73
+            var rule = GestureRule(name: "单指右上角", fingers: 1, direction: .tap, action: .nativeZoom)
+            rule.zone = .topRight
+            rule.hapticPattern = .deepThunk
+            config.gestures = GlideConfig.gestures(from: [rule])
+            guard let decoded = GlideConfigParser.parse(yaml: GlideConfigSerializer.serialize(config)) else {
+                check(false, "Combined fork and upstream configuration failed to parse")
+                return
+            }
+            let feel = decoded.toSurfaceFeel()
+            let restored = decoded.toRules().first
+            check(feel.enabled && feel.contactScope == .scroll && feel.material == "brushedmetal" &&
+                  feel.resolvedGlobalMaterial().toothMM == 1.125 && feel.resolvedGlobalMaterial().burst == 32,
+                  "Texture settings and bounded material overrides must round trip")
+            check(decoded.preferences.language == config.preferences.language && decoded.hapticLevels["window_snap"] == 0.73 &&
+                  restored?.zone == .topRight && restored?.action == .nativeZoom && restored?.hapticPattern == .deepThunk,
+                  "Corner rule, native zoom, language and haptic category must round trip together")
+            let fields = Material.presets.map { HapticField.sampleGrid(material: $0.name, nx: 31, ny: 23) }
+            check(fields.count == 10 && Set(fields).count == fields.count &&
+                  fields.allSatisfy { $0.allSatisfy { $0.isFinite && (0...1).contains($0) } },
+                  "Each surface must have a distinct, finite relief field")
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let url = directory.appendingPathComponent("config.yaml")
+                let backup = directory.appendingPathComponent("config.before-2.6.yaml")
+                let old = Data("# Original\ntouchpad:\n".utf8)
+                try old.write(to: url)
+                try GlideConfigStore.preservePreviousConfig(at: url)
+                try Data("changed".utf8).write(to: url)
+                try GlideConfigStore.preservePreviousConfig(at: url)
+                let saved = try Data(contentsOf: backup)
+                check(saved == old, "The first backup must remain byte-identical after later saves")
+            } catch {
+                check(false, "Could not verify upgrade backup: \(error)")
+            }
+            print("[TEST-DISCRETE] Combined configuration, backup and ten texture fields passed.")
+        }
+
         var activeStart: TimeInterval?
         func frame(
             gen: UInt64 = 1,
@@ -1965,6 +2012,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             point.state = 4
             point.x = 0.05
             point.y = 0.05
+            TouchTracker.recordKeyboardActivity()
             let hold = DiscreteHoldSchedule(sessionID: 1, bridgeGeneration: gen, sessionStartUptime: 2,
                                             contactID: point.identifier, deadlineUptime: 2.5)
             glideMTCallback(&point, 1, 100, 2, 0, GLDTFrameInfo(), context)
@@ -4615,6 +4663,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   "Defect #2b: Session A's late release must fire A's Click")
             check(!engine.testHasLegacyThreeFingerClaim,
                   "Defect #2b: Session A's late release must NOT claim Session B or flush B's Click")
+            // The hardware callback can repeat A's release with a later receipt time.
+            engine.processClickRelease(at: 346.125, sessionBridgeGeneration: TouchTracker.currentBridgeGeneration(),
+                                       sessionStartUptime: 346.000)
+            check(actions.count == 1 && engine.isClickPending,
+                  "A keyed duplicate release must not consume the next physical press")
             // Session B escalates to Force Click -> MUST fire Force Click!
             engine.processForceClick(fingerCount: 3)
             check(actions.count == 2 && actions[1].rule.direction == .forceClick,
@@ -4663,6 +4716,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                      sessionStartUptime: legacyKeyA?.sessionStartUptime)
             check(actions.count == 1,
                   "Sign-off #2c: A's release after A's delayed stage 2 must NOT also fire Click (got \(actions.map(\.rule.direction.rawValue)))")
+            engine.processClickRelease(at: nowB + 0.002, sessionBridgeGeneration: legacyKeyA?.bridgeGeneration,
+                                       sessionStartUptime: legacyKeyA?.sessionStartUptime)
+            check(actions.count == 1 && engine.isClickPending,
+                  "A late duplicate release for A must not consume B's keyed click")
             // Session B escalates to Force Click -> MUST succeed!
             engine.processForceClick(fingerCount: 3, eventUptime: nowB + 0.005,
                                      sessionBridgeGeneration: legacyKeyB?.bridgeGeneration,

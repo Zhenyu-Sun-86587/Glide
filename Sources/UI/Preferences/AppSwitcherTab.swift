@@ -44,7 +44,7 @@ private struct AppSwitcherPreviewDeckShape: Shape {
 
 struct AppSwitcherTab: View {
     @EnvironmentObject var store: PreferencesStore
-    @State private var screenCaptureGranted = CGPreflightScreenCaptureAccess()
+    @ViewState private var screenCaptureGranted = CGPreflightScreenCaptureAccess()
 
     var body: some View {
         PreferencesPage(symbol: "rectangle.2.swap",

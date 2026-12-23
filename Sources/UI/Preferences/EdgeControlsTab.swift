@@ -10,7 +10,7 @@ import SwiftUI
 struct EdgeControlsTab: View {
     @EnvironmentObject var store: PreferencesStore
     @ObservedObject private var controller = EdgeControlsController.shared
-    @State private var selectedEdge: TrackpadPhysicalEdge = .right
+    @ViewState private var selectedEdge: TrackpadPhysicalEdge = .right
 
     private var settings: EdgeControlsSettings { store.edgeControls }
 

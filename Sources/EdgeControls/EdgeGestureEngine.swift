@@ -137,7 +137,16 @@ final class EdgeGestureEngine {
     /// was checking the activation gate when it was really checking suppression.
     var hasCommittedGesture: Bool { activeGesture?.isSwiping == true }
 
-    init(config: Configuration = Configuration()) {
+    /// Geometry replays exercise the same state machine without posting system events.
+    final class Replay {
+        var cursor = CGPoint(x: 400, y: 300)
+        var ticks: [EdgeAction] = []
+    }
+
+    private let replay: Replay?
+
+    init(config: Configuration = Configuration(), replay: Replay? = nil) {
+        self.replay = replay
         self.config = config
     }
 
@@ -210,7 +219,7 @@ final class EdgeGestureEngine {
             isSwiping: false,
             accumulator: accumulator,
             switcherSession: nil,
-            cursorOrigin: CGEvent(source: nil)?.location
+            cursorOrigin: replay?.cursor ?? CGEvent(source: nil)?.location
         )
         activeEdge = edge
 
@@ -317,17 +326,18 @@ final class EdgeGestureEngine {
             // frame or two of native motion can slip through before it bites, and this
             // puts the cursor back where the finger landed.
             if let origin = updated.cursorOrigin {
-                CursorDriver.shared.warp(to: origin)
+                if let replay { replay.cursor = origin }
+                else { CursorDriver.shared.warp(to: origin) }
             }
 
-            if updated.action == .appSwitcher && updated.switcherSession == nil {
+            if replay == nil && updated.action == .appSwitcher && updated.switcherSession == nil {
                 let switcher = EdgeAppSwitcherSession()
                 let movingForward = alongAxisMm > 0
                 if switcher.begin(movingForward: movingForward) {
                     updated.switcherSession = switcher
                 }
             }
-            if updated.action == .scroll {
+            if replay == nil && updated.action == .scroll {
                 EdgeScrollSession.shared.begin(pointsPerMm: Settings.shared.edgeControls.scrollSpeed)
             }
         }
@@ -340,7 +350,7 @@ final class EdgeGestureEngine {
         // 4. Continuous actions map travel straight onto output and skip the tick
         // quantizer entirely — see EdgeAction.isContinuous for why.
         if updated.action.isContinuous {
-            feedScroll(travelMm: travelMm)
+            if replay == nil { feedScroll(travelMm: travelMm) }
             activeGesture = updated
             return
         }
@@ -356,7 +366,7 @@ final class EdgeGestureEngine {
             for _ in 0..<outcome.count {
                 dispatchAction(updated.action, directionPositive: isPositive, session: updated.switcherSession)
             }
-            if updated.action.wantsHapticTicks {
+            if replay == nil && updated.action.wantsHapticTicks {
                 HapticEngine.shared.play(outcome.isAttenuated ? .softTick : .tap)
             }
         }
@@ -380,6 +390,7 @@ final class EdgeGestureEngine {
     private func beginPointerSuppression() {
         guard !isSuppressingPointer else { return }
         isSuppressingPointer = true
+        guard replay == nil else { return }
         let manager = GestureEngine.shared.inputManager
         manager?.lockedCursorPosition = activeGesture?.cursorOrigin
         manager?.setPointerSuppression(true, owner: .edgeControls)
@@ -397,6 +408,7 @@ final class EdgeGestureEngine {
     private func endPointerSuppression() {
         guard isSuppressingPointer else { return }
         isSuppressingPointer = false
+        guard replay == nil else { return }
         GestureEngine.shared.inputManager?.setPointerSuppression(false, owner: .edgeControls)
         EdgeScrollSession.shared.end(momentum: Settings.shared.edgeControls.scrollMomentum)
         AppLogger.diagnostic("[Edge] released — pointer returned")
@@ -432,6 +444,7 @@ final class EdgeGestureEngine {
     // MARK: - Action Dispatch
 
     private func dispatchAction(_ action: EdgeAction, directionPositive: Bool, session: EdgeAppSwitcherSession?) {
+        if let replay { replay.ticks.append(action); return }
         switch action {
         case .none:
             break

@@ -4,10 +4,10 @@ import AppKit
 /// Click-to-record control that captures the next key combination.
 struct ShortcutRecorderView: View {
     @Binding var shortcut: KeyboardShortcut?
-    @State private var isRecording = false
-    @State private var monitor: Any?
-    @State private var eventTapRecorder: ShortcutEventTapRecorder?
-    @State private var pendingModifierShortcut: KeyboardShortcut?
+    @ViewState private var isRecording = false
+    @ViewState private var monitor: Any?
+    @ViewState private var eventTapRecorder: ShortcutEventTapRecorder?
+    @ViewState private var pendingModifierShortcut: KeyboardShortcut?
 
     var body: some View {
         HStack(spacing: 8) {

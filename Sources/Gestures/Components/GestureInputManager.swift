@@ -754,7 +754,10 @@ final class GestureInputManager {
         lastPressureEventTime = 0
     }
 
-    func cancelPendingPressureClick(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    func cancelPendingPressureClick(at time: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                    generation: UInt64? = nil, start: TimeInterval? = nil) {
+        if let generation, let start, let down = lastDownSession,
+           generation != down.generation || start != down.start { return }
         if time >= (pendingPressureClick?.down ?? lastPressureEventTime) { resetPressureState() }
     }
 
@@ -780,6 +783,8 @@ final class GestureInputManager {
         let start = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
         if let generation, let start {
             if lastDownSession?.generation == generation, lastDownSession?.start == start { return true }
+            // Do not promote a missed release from A when pressure arrives for B.
+            pendingPressureClick = nil
             lastDownSession = (generation, start)
         } else if time - lastClickTime <= clickCooldown { return true }
         lastClickTime = time

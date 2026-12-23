@@ -679,6 +679,7 @@ enum TouchTracker {
         _newestFingerAge = 0
         _lastFingerLiftTime = 0
         _thumbTouching = false
+        _lastKeyboardActivity = 0
         _trackPointAnchoredID = -1
         _edgeControlsStreaming = false
         edgeContactID = nil
@@ -714,6 +715,7 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     )
 
     var activeTouches: [GLDTouchPoint] = []
+    var thumbDetected = false
     var rawSumX: Float = 0
     var rawSumY: Float = 0
     var rawCentroidCount: Int = 0
@@ -722,10 +724,13 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
         TouchTracker.stateLock.lock()
         let edge = TouchTracker._edgeMarginEnabled
         let m = TouchTracker._edgeMargin
+
+        let typing = TouchTracker._activeTouches == 0 &&
+            received - TouchTracker._lastKeyboardActivity < TouchTracker.typingLockoutDelay
         TouchTracker.stateLock.unlock()
 
-        var rawValid: [GLDTouchPoint] = []
-        rawValid.reserveCapacity(n)
+        activeTouches.reserveCapacity(n)
+        var lowest = 0
         for i in 0..<n {
             let t = points[i]
             guard t.state >= 3 && t.state <= 4 else { continue }
@@ -738,49 +743,18 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
             // Palm rejection: large contact size (palm or side of hand)
             if t.size > 2.5 { continue }
             if t.size > 2.0 && (t.x < 0.08 || t.x > 0.92) { continue }
-            rawValid.append(t)
+            // Only reject likely wrist contacts during typing. Always deliver raw
+            // boundaries and preserve intentional multi-finger landings.
+            if typing && n < 3 && t.size > 2.0 { continue }
+            if !activeTouches.isEmpty && t.y < activeTouches[lowest].y { lowest = activeTouches.count }
+            activeTouches.append(t)
         }
 
-        // Resting thumb rejection: bottom ~15% when multiple contacts are present
-        var thumbDetected = false
-        if rawValid.count >= 2 {
-            var lowestIdx = -1
-            var lowestY: Float = 1.0
-            for (idx, touch) in rawValid.enumerated() {
-                if touch.y < lowestY {
-                    lowestY = touch.y
-                    lowestIdx = idx
-                }
-            }
-            if lowestIdx >= 0 && lowestY < 0.15 {
-                var othersAreHigher = true
-                for (idx, touch) in rawValid.enumerated() {
-                    if idx == lowestIdx { continue }
-                    if touch.y < 0.30 || (touch.y - lowestY) < 0.16 {
-                        othersAreHigher = false
-                        break
-                    }
-                }
-                if othersAreHigher {
-                    thumbDetected = true
-                    for (idx, touch) in rawValid.enumerated() {
-                        if idx != lowestIdx {
-                            activeTouches.append(touch)
-                        }
-                    }
-                } else {
-                    activeTouches = rawValid
-                }
-            } else {
-                activeTouches = rawValid
-            }
-        } else {
-            activeTouches = rawValid
+        if activeTouches.count >= 2, activeTouches[lowest].y < 0.15 {
+            let cutoff = max(0.30, activeTouches[lowest].y + 0.16)
+            thumbDetected = activeTouches.indices.allSatisfy { $0 == lowest || activeTouches[$0].y >= cutoff }
+            if thumbDetected { activeTouches.remove(at: lowest) }
         }
-
-        TouchTracker.stateLock.lock()
-        TouchTracker._thumbTouching = thumbDetected
-        TouchTracker.stateLock.unlock()
     }
 
     var sessionCX: Float? = nil
@@ -813,20 +787,9 @@ let glideMTCallback: GLDTFrameCallback = { points, count, timestamp, sessionStar
     TouchTracker.updateDeviceFingerCount(device: dummyDevice, count: activeTouches.count)
 
     let activeCount = Int32(activeTouches.count)
-    let nowTs = ProcessInfo.processInfo.systemUptime
-
+    let nowTs = received
     TouchTracker.stateLock.lock()
-    let currentlyActive = TouchTracker._activeTouches
-    let lockout = (nowTs - TouchTracker._lastKeyboardActivity) < TouchTracker.typingLockoutDelay
-    TouchTracker.stateLock.unlock()
-
-    // Typing lockout: if no touches were already active and keyboard was recently used,
-    // suppress accidental wrist contact initiation.
-    if currentlyActive == 0 && lockout && activeCount > 0 {
-        return
-    }
-
-    TouchTracker.stateLock.lock()
+    TouchTracker._thumbTouching = thumbDetected
     TouchTracker._acquisitionSequence &+= 1
     let sequence = TouchTracker._acquisitionSequence
     TouchTracker._lastMTTimestamp = nowTs

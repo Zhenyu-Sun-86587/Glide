@@ -217,19 +217,8 @@ done
 
 echo "Compiling…"
 
-SDK_PATH="$(xcrun --show-sdk-path)"
-
-# xcrun can resolve to a CommandLineTools SDK whose Swift module
-# was built by a newer compiler than the installed swiftc.
-#
-# The active Xcode bundles an SDK matching its own swiftc, so
-# prefer it when present; fall back to xcrun on CLT-only machines.
-XCODE_SDK="$(
-    xcode-select -p 2>/dev/null
-)/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-
-[[ -d "$XCODE_SDK" ]] && SDK_PATH="$XCODE_SDK"
-
+# Honor DEVELOPER_DIR so the compiler, plug-ins and SDK come from one Xcode.
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 
 # ─────────────────────────────────────────────────────────────
 # Determine build mode
@@ -245,12 +234,12 @@ done
 
 if [[ "$IS_RELEASE" == 1 ]]; then
     ARCHS=(arm64 x86_64)
-    SWIFT_OPT="-O"
+    SWIFT_OPT="-O -whole-module-optimization"
 
     echo "Mode: Release (Universal, Optimized)"
 else
     ARCHS=($(uname -m))
-    SWIFT_OPT="-Onone"
+    SWIFT_OPT="-Onone -whole-module-optimization"
 
     echo "Mode: Debug (Native arch only, Fast build)"
 fi
@@ -271,7 +260,7 @@ for arch in "${ARCHS[@]}"; do
     # Multitouch bridge
     c_out="$BUILD_DIR/GlideMultitouchBridge-$arch.o"
 
-    clang \
+    xcrun clang \
         -O3 \
         -target "$arch-apple-macosx27.0" \
         -isysroot "$SDK_PATH" \
@@ -282,7 +271,7 @@ for arch in "${ARCHS[@]}"; do
     # WindowServer bridge
     c2_out="$BUILD_DIR/GlideWindowServerBridge-$arch.o"
 
-    clang \
+    xcrun clang \
         -O3 \
         -target "$arch-apple-macosx27.0" \
         -isysroot "$SDK_PATH" \
@@ -290,7 +279,7 @@ for arch in "${ARCHS[@]}"; do
         "$SCRIPT_DIR/Sources/Actions/Components/GlideWindowServerBridge.c" \
         -o "$c2_out"
 
-    if swiftc \
+    if xcrun swiftc \
         $SWIFT_OPT \
         -target "$arch-apple-macosx27.0" \
         -sdk "$SDK_PATH" \
@@ -364,7 +353,7 @@ IDENTITY="${DEV_ID_CERT:--}"
 if [[ "$IDENTITY" == "-" ]]; then
 
     echo "⚠️  No Developer ID or Apple Development cert — ad-hoc signing."
-    echo "    Downloaded copies need Settings → Privacy & Security → Open Anyway (once)."
+    echo "    This build is not notarized."
 
     codesign \
         --force \
@@ -427,23 +416,22 @@ if [[ "${1:-}" == "--dmg" ]]; then
     ln -s /Applications "$DMG_STAGE/Applications"
 
     cat > "$DMG_STAGE/READ ME - How to Install.txt" <<'EOF'
-How to install Glide
+Glide 2.6 · macOS 27
 ====================
 
-1. Drag Glide.app onto the Applications folder icon.
+Quit Glide, then drag Glide.app to Applications. This build uses an ad-hoc
+signature and has not been notarized by Apple. Check the SHA-256 file
+published alongside the DMG before installing.
 
-2. Glide is a free open-source app and is not notarized by Apple,
-   so macOS blocks it on first launch. It is NOT damaged. To open it
-   (needed only once):
+Grant Accessibility access to Glide in System Settings → Privacy & Security.
+Screen recording is optional for window thumbnails. Open the hand icon in
+the menu bar to adjust gestures, edge controls and haptics.
 
-   - Double-click Glide. macOS says it was "Not Opened" - click Done.
-   - Open System Settings -> Privacy & Security, scroll down to
-     "Glide.app was blocked", and click "Open Anyway".
+请先退出旧版 Glide，再将 Glide.app 拖到「应用程序」。此版本使用临时签名，
+未经 Apple 公证。安装前请核对与 DMG 一同发布的 SHA-256 校验文件。
 
-3. Open Glide from Applications. When prompted, grant Accessibility
-   access in System Settings -> Privacy & Security -> Accessibility.
-
-4. Look for the hand icon in your menu bar. Enjoy!
+请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Glide。只有使用窗口
+缩略图时才需要屏幕录制权限。点击菜单栏手掌图标即可调整手势和触感。
 EOF
 
     hdiutil create \

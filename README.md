@@ -6,19 +6,26 @@
 
 **Free, lightweight trackpad gestures, physical edge sliders, TrackPoint mode, and global shortcuts for macOS.**
 
-[![Release](https://img.shields.io/github/v/release/Vatsal057/Glide?label=release)](https://github.com/Vatsal057/Glide/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Zhenyu-Sun-86587/Glide?label=release)](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black)](#installation)
+[![macOS 27+](https://img.shields.io/badge/macOS-27%2B-black)](#installation)
 
-[Download DMG](https://github.com/Vatsal057/Glide/releases/latest) · [Usage Manual](USAGE.md) · [Report an Issue](https://github.com/Vatsal057/Glide/issues)
+[Download DMG](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest) · [Usage Manual](USAGE.md) · [Report an Issue](https://github.com/Zhenyu-Sun-86587/Glide/issues)
 
 </div>
 
 ---
 
-Glide turns your Mac trackpad into a customizable control surface for window management, 2D app switching, physical edge sliders, and the first true TrackPoint pointing stick engine for macOS.
+## Glide for macOS 27
 
-Written in pure Swift using low-level `MultitouchSupport` and `WindowServer` APIs, Glide idles at 0.0% CPU, uses ~25 MB of RAM, and runs entirely event-driven with zero idle battery drain.
+这是基于 [Vatsal057/Glide](https://github.com/Vatsal057/Glide) 的独立分支。2.6.0 合入上游 2.5.0 的新功能，保留原有的中英文界面、自定义触发区和窗口操作。旧版用户请从本仓库下载一次，之后应用内检查更新会指向这里。
+
+- 单指角落轻点、按下、重按和长按支持独立调整触发区宽度和高度。保留双指长按与重按、多指轻点、双击、TipTap、旋转、捏合与张开，以及鼠标中键和原生窗口缩放。
+- 每条边可以分成两段。默认边宽仍为 12 mm，沿用原有角落避让和触发距离。手指从中间划入边缘不会启动滑条。
+- 三至五指分别调整点击和重按阈值。按住超过长按时间会取消待触发的普通点击。触感可以按动作、手势和单条规则设置。
+- 表面触感默认关闭。可在偏好设置中选择十种纹理、单指或双指滚动范围，按需开启纹理音效。
+
+This macOS 27 fork combines the [upstream project](https://github.com/Vatsal057/Glide) with the Stage 1–5 gesture extensions. It includes English and Simplified Chinese, configurable corner zones, native window zoom, middle click, split edge controls and optional surface textures. See the [changelog](CHANGELOG.md) and [gesture acceptance guide](docs/stage1-4-manual-acceptance.md).
 
 ## Demo
 
@@ -52,26 +59,6 @@ Glide runs quietly in the menu bar (`hand.draw` icon). These inputs work out of 
 
 Everything is customizable. Press `⌘,` with the app focused or click the menu bar icon to open **Preferences**.
 
-## Why Glide?
-
-macOS limits trackpad gestures to a few fixed actions. The traditional alternative, BetterTouchTool, has been a paid utility with unnecessary CPU drain and battery usage.
-
-Glide provides deep trackpad and desktop control: advanced touchpad gestures, edge sliders, feature-rich app switching, revolutionary TrackPoint for macOS, and global macros in a lean, open-source utility that runs ideally at 0.0% CPU.
-
-| Capability | Glide | BetterTouchTool | macOS Default |
-| :--- | :--- | :--- | :--- |
-| **License** | **Free & Open Source (MIT)** | Paid ($10 to $24+) | Built-in |
-| **Idle Memory** | **~25 MB RAM** | 150–300+ MB RAM | Negligible |
-| **Idle CPU / Battery** | **0.0% CPU (event-driven, zero idle drain)** | Ongoing background polling | None |
-| **Physical Edge Sliders** | **Hardware rim sliders (volume, brightness, scrub)** | Requires custom scripting | None |
-| **Window State Ladders** | **State-adaptive chaining (maximize → fullscreen)** | Manual multi-rule setup | None |
-| **Reverse Action Gestures** | **Automatic opposite-direction undo** | Manual inverse rule setup | None |
-| **2D Spatial App Switcher** | **Horizontal app flow + vertical window decks** | 1D switcher | ⌘Tab (apps only) |
-| **TrackPoint Mode** | **Exclusive to Glide on Mac: pointer stick + 2-finger scroll** | None | None |
-| **Global Shortcuts Engine** | **Hotkeys, menu items, key sequences, scripts** | Supported | Shortcuts app (limited) |
-| **Configuration UI** | **Native SwiftUI with live animated previews** | Dense multi-pane menus | System Settings |
-| **Telemetry & Privacy** | **100% offline, zero telemetry** | Proprietary closed-source | Apple diagnostics |
-
 ## Core Features
 
 - **Multi-Finger Gestures:** 3, 4, and 5-finger swipes, clicks, force-clicks, and holds with configurable flick vs. glide speed classification.
@@ -87,25 +74,17 @@ Glide provides deep trackpad and desktop control: advanced touchpad gestures, ed
 
 ### Direct Download (Recommended)
 
-1. Download the latest **Glide-vX.Y.Z.dmg** from the [Releases page](https://github.com/Vatsal057/Glide/releases/latest).
-2. Open the DMG and drag **Glide** into your **Applications** folder.
-3. Launch Glide from Applications. Because Glide is an independent open-source app distributed outside the App Store, macOS Gatekeeper may prompt on first launch:
-   - **Right-click** (or Control-click) Glide in Applications and select **Open**, then click **Open**.
-   - On **macOS 15 (Sequoia)**: If Open is unavailable, launch Glide once, go to **System Settings → Privacy & Security**, and click **Open Anyway**.
-   - If macOS reports *"Glide is damaged and can't be opened"*, clear the quarantine flag in Terminal:
-     ```sh
-     xattr -cr /Applications/Glide.app
-     ```
-4. Grant **Accessibility** permission when prompted (**System Settings → Privacy & Security → Accessibility**). Glide requires this to read trackpad touches and manage window positions.
-
-> **Optional Permissions:** Screen Recording is optional for window thumbnails in the App Switcher (falls back to app icons if omitted). Automation is requested only if you run custom AppleScripts or menu commands.
+1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.6.0.dmg.sha256` there for version 2.6.0.
+2. Quit Glide and drag the app from the disk image to Applications. The release uses an ad-hoc signature and has no Apple notarization.
+3. Grant Accessibility access in System Settings → Privacy & Security. Screen recording is optional for window thumbnails.
+4. Open Preferences from the hand icon. The first save of an older configuration preserves the original as `~/Library/Application Support/Glide/config.before-2.6.yaml`.
 
 ### Build from Source
 
-Requirements: macOS 13+ and Xcode Command Line Tools.
+Build on macOS 27 with Xcode 27.2 or the standalone Command Line Tools 27.3.
 
 ```sh
-git clone https://github.com/Vatsal057/Glide.git
+git clone https://github.com/Zhenyu-Sun-86587/Glide.git
 cd Glide
 ./build.sh
 ```
@@ -119,21 +98,6 @@ To create a release DMG:
 ### In-App Updates
 
 Glide includes built-in release checking. Open **Preferences → General** and click **Check for Updates**, or select **Check for Updates…** from the menu bar icon. Updates download, verify checksums, and relaunch automatically in place.
-
-## Why I Built This
-
-About five months ago, I got my first MacBook. The trackpad hardware was easily the best I had ever used, but macOS barely let me do anything with it. I couldn't snap windows, adjust volume with a swipe, or switch between open windows without memorizing shortcuts or lifting my hands from the pad. The traditional tool, BetterTouchTool, felt heavy—ongoing background CPU drain, battery hit, and a paid license for a kitchen-sink utility.
-
-So I opened an editor and started building Glide with the help of AI.
-
-Looking back through the commit history, what started as a simple weekend experiment turned into a five-month journey down the macOS low-level API rabbit hole:
-
-- **The Early Days:** It began with basic 3-finger swipes. Quickly, edge cases piled up—pinch-to-zoom conflicts, accidental Mission Control triggers, and dropped click events. To solve this properly, I had to drop standard AppKit event handling and build a C-based bridge into Apple's private `MultitouchSupport` framework with per-gesture event suppression.
-- **The App Switcher Obsession:** I wanted a visual 2D switcher where you swipe horizontally across apps and vertically through their window decks. Standard macOS Accessibility APIs were far too slow across multiple Spaces, causing noticeable lag. I spent weeks rewriting the engine to query window IDs directly from `WindowServer` (`GLDWCopyWindowIDsForProcess`) and remote AX tokens, tuning caching until window switching was instant.
-- **TrackPoint Mode (A First on macOS):** Standard trackpads force you to swipe, lift, and swipe again just to traverse high-resolution multi-monitor setups. Windows and Linux ThinkPad users have long relied on the red pointing stick for continuous cursor velocity without repositioning fingers, but macOS has never had anything like it. I brought velocity-driven vector physics to Apple's glass trackpad: anchor a finger, push outward from the origin to accelerate the cursor continuously in any direction, and drop a second finger to instantly transition into high-speed directional scrolling.
-- **Physical Rim Sliders:** I wanted to adjust volume and brightness without looking at the keyboard. The challenge was preventing accidental triggers during normal cursor navigation. The solution was strict touch-origin filtering: controls only engage if the contact begins directly on the outer 10mm hardware rim of the trackpad.
-
-Five months of daily dogfooding turned Glide into the tool I wanted on day one: deep trackpad control, pure Swift, zero telemetry, and an event-driven engine that idles at 0.0% CPU.
 
 ## Documentation
 
@@ -155,7 +119,7 @@ Detailed documentation is available in the [docs/](docs/) directory:
 
 ## Contributing
 
-Bug reports, feature requests, and pull requests are welcome. Please check [open issues](https://github.com/Vatsal057/Glide/issues) before opening a new issue.
+Bug reports, feature requests, and pull requests are welcome. Please check [open issues](https://github.com/Zhenyu-Sun-86587/Glide/issues) before opening a new issue.
 
 ## License
 

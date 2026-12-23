@@ -74,7 +74,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
 
 private struct OnboardingView: View {
     var onFinish: () -> Void
-    @State private var page = 0
+    @ViewState private var page = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let pageCount = 4
 
@@ -251,7 +251,7 @@ private struct OnboardingView: View {
 // ─────────────────────────────────────────────
 
 private struct PermissionStepView: View {
-    @State private var granted = AXIsProcessTrusted()
+    @ViewState private var granted = AXIsProcessTrusted()
     // Tolerance lets macOS coalesce this wakeup with others instead of scheduling
     // its own. A permission check has no deadline, so drift is free.
     private let poll = Timer.publish(every: 1.0, tolerance: 0.25, on: .main, in: .common).autoconnect()
@@ -345,9 +345,9 @@ struct TrackpadDemoView: View {
                     travel: CGSize(width: 0, height: -0.42), isClick: false),
     ]
 
-    @State private var demoIndex = 0
-    @State private var progress: CGFloat = 0   // 0 → 1 finger travel
-    @State private var pressed = false
+    @ViewState private var demoIndex = 0
+    @ViewState private var progress: CGFloat = 0   // 0 → 1 finger travel
+    @ViewState private var pressed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let tick = Timer.publish(every: 2.4, tolerance: 0.3, on: .main, in: .common).autoconnect()
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.0 · macOS 27 fork
+
+- Integrated upstream 2.5.0 with the Stage 1–5 gesture recognizers, native zoom, middle click, corner zones, TrackPoint and English / Simplified Chinese preferences.
+- Added independent actions for each half of a trackpad edge. The existing 12 mm default, landing rules and corner exclusions remain in effect.
+- Added pressure thresholds for three to five fingers, click cancellation on long presses, pressure and swipe build-up, per-rule intensity, window snap feedback and actuator recovery after sleep.
+- Exposed the upstream experimental Surface Feel panel. Ten textures and optional sound are available. The feature is off by default.
+- Moved window thumbnails to ScreenCaptureKit, adopted native glass and reduced background preview work. Preferences release their content on close.
+- Preserve the original configuration on first upgrade, write exports atomically and restore previous settings if an import cannot be saved.
+- Update checks now use this fork. Users of earlier builds should download this release manually once.
+
 ## 2.5.0
 
 ### Haptics
