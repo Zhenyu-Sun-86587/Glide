@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.7.0 · Unreleased
+## 2.7.0 · macOS 27 fork
 
 - Added clockwise and counterclockwise circles for one or two fingers. Parallel movement of the pair traces a loop, while turning the fingers around their midpoint still uses the rotation rules.
 - Added a two-to-five-segment polyline editor with directional arrows and animated previews. Matching on lift lets short and long paths coexist.
