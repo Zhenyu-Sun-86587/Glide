@@ -1,8 +1,6 @@
 import SwiftUI
 import Cocoa
 import ApplicationServices
-// Timer.publish returns a Combine type used in a stored property below; without
-// this import the compiler warns that the type isn't visible in this file.
 import Combine
 
 // ─────────────────────────────────────────────
@@ -61,10 +59,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         if let closing = notification.object as? NSWindow {
             PreferencesWindowController.restoreAccessoryPolicy(closing: closing)
         }
-        if !AXIsProcessTrusted() {
-            let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
-            AXIsProcessTrustedWithOptions(options)
-        }
+        EngineBridge.shared.refreshAccess()
     }
 }
 
@@ -251,70 +246,10 @@ private struct OnboardingView: View {
 // ─────────────────────────────────────────────
 
 private struct PermissionStepView: View {
-    @ViewState private var granted = AXIsProcessTrusted()
-    // Tolerance lets macOS coalesce this wakeup with others instead of scheduling
-    // its own. A permission check has no deadline, so drift is free.
-    private let poll = Timer.publish(every: 1.0, tolerance: 0.25, on: .main, in: .common).autoconnect()
-
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: granted ? "checkmark.shield.fill" : "hand.raised.fill")
-                .font(.system(size: 56))
-                .foregroundStyle(granted ? Color.accentColor : Color.orange)
-                .accessibilityHidden(true)
-
-            Text(granted ? "You're all set" : "One permission needed")
-                .font(.system(.title, design: .rounded, weight: .bold))
-
-            Text(granted
-                 ? "Glide can now see your trackpad gestures. Hit Continue to learn the moves."
-                 : "Glide reads trackpad touches and controls windows through macOS Accessibility. Nothing leaves your Mac — there's no network access, no analytics.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 400)
-
-            if !granted {
-                VStack(alignment: .leading, spacing: 12) {
-                    stepRow(1, "Click the button below.")
-                    stepRow(2, "Find **Glide** in the list and switch it on.")
-                    stepRow(3, "Come back here — this page updates by itself.")
-                }
-                .padding(.vertical, 4)
-
-                Button {
-                    let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
-                    AXIsProcessTrustedWithOptions(options)
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                        NSWorkspace.shared.open(url)
-                    }
-                } label: {
-                    Label("Open Accessibility Settings", systemImage: "gear")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 40)
-        .onReceive(poll) { _ in
-            guard !granted else { return }
-            let now = AXIsProcessTrusted()
-            if now != granted {
-                withAnimation { granted = now }
-                if now { PreferencesStore.shared.refreshAccessibilityStatus() }
-            }
-        }
-    }
-
-    private func stepRow(_ n: Int, _ text: LocalizedStringKey) -> some View {
-        HStack(spacing: 10) {
-            Text("\(n)")
-                .font(.caption.bold())
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(Color.accentColor.opacity(0.15)))
-            Text(text)
-        }
+        ControlAccessView()
+            .frame(maxWidth: 440, alignment: .leading)
+            .padding(24)
     }
 }
 

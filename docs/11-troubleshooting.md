@@ -3,7 +3,8 @@
 # Troubleshooting
 
 **Gestures are not registering:**
-Verify the status card in the Preferences sidebar. It indicates whether gesture recognition is active and whether Accessibility permission has been granted. If permission appears inactive, enable it under **System Settings → Privacy & Security → Accessibility**. Toggling the checkbox off and back on may be required following an application update.
+In Glide → Preferences → General, check [control scope and input status](10-permissions.md). If you only allowed selected apps, global gestures stay off. After changes in System Settings, return to Glide and use **Check Again**. If the listener is unavailable, check Input Monitoring. If the device is missing, reconnect the trackpad. Confirm that Enable Gestures is on.
+
 
 **A gesture triggers an unintended action or appears ignored:**
 Check the Gestures list in **Preferences → Gestures**. Rules sharing an identical trigger display a warning badge, indicating that a rule lower in the list takes precedence.

@@ -202,7 +202,7 @@ final class GestureEngine {
     // MARK: - Lifecycle
 
     func start() {
-        guard AXIsProcessTrusted() else { AppLogger.diagnostic("[Engine] Not trusted"); return }
+        guard ControlAccess.read().canStart else { return }
         guard !isRunning else { return }
 
         TouchTracker.resetGlobalMTState()
@@ -242,14 +242,20 @@ final class GestureEngine {
         syncDiscreteGestureSettings()
         SurfaceFeelEngine.settingsDidChange()
         inputManager.setupTaps()
-        MultitouchBridge.shared.start(callback: glideMTCallback)
-        refreshTrackpadAspectScale()
-        HapticEngine.shared.syncActuator(preferredDeviceID: GLDTGetActiveDeviceID())
-        inputManager.installMonitors()
         inputManager.setDiscreteInputObservation(
             pressure: discreteRecognizer.capabilities.observesPressureInput,
             pressActions: discreteRecognizer.capabilities.observesPressActions
         )
+        guard inputManager.tapsReady else {
+            inputManager.teardownTaps()
+            inputManager.removeMonitors()
+            AppLogger.diagnostic("[Engine] Input ports unavailable")
+            return
+        }
+        MultitouchBridge.shared.start(callback: glideMTCallback)
+        refreshTrackpadAspectScale()
+        HapticEngine.shared.syncActuator(preferredDeviceID: GLDTGetActiveDeviceID())
+        inputManager.installMonitors()
         AppSwitcherState.shared.startMRUTracking()
 
         isRunning = true
@@ -360,9 +366,13 @@ final class GestureEngine {
         isRunning = false
     }
 
-    func stop() {
+    func stop(cancelActions: Bool = false) {
         guard isRunning else { return }
 
+        if cancelActions {
+            if case .switchingApps = phase { cancelAppSwitcher() }
+            phase = .idle
+        }
         finishIfNeeded()
         TrackPointController.shared.engineWillStop()
         EdgeControlsController.shared.reset()
@@ -793,7 +803,7 @@ final class GestureEngine {
     }
 
     private func isAXTrustedOrTest() -> Bool {
-        testBypassAXTrust || AXIsProcessTrusted()
+        testBypassAXTrust || ControlAccess.hasGlobalControl
     }
 
     /// Resolves a matching rule for pinch/spread triggers ONCE before commit so the

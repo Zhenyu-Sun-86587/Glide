@@ -2372,7 +2372,7 @@ private final class LiveNativeZoomAXBackend: NativeZoomBackend {
         self.targeting = targeting
     }
 
-    func isTrusted() -> Bool { AXIsProcessTrusted() }
+    func isTrusted() -> Bool { ControlAccess.hasGlobalControl }
 
     func currentCursorQuartzPoint() -> CGPoint { targeting.currentCursorQuartzPoint() }
 

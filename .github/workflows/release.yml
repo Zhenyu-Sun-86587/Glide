@@ -30,7 +30,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 25
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
       - name: Verify target and version
@@ -45,7 +45,7 @@ jobs:
       - name: Build with assertions and run regression suites
         run: |
           ./build.sh
-          for test in discrete-gestures gestures click-pressure click-hold click-haptics edge-controls; do
+          for test in permissions discrete-gestures gestures click-pressure click-hold click-haptics edge-controls; do
             echo "::group::$test"
             build/Glide.app/Contents/MacOS/Glide "--test-$test"
             echo "::endgroup::"
@@ -53,6 +53,7 @@ jobs:
       - name: Build optimized disk image and verify its contents
         run: |
           ./build.sh --dmg
+          build/Glide.app/Contents/MacOS/Glide --test-permissions
           build/Glide.app/Contents/MacOS/Glide --test-discrete-gestures
           cd build
           image="Glide-v$VERSION.dmg"
@@ -69,7 +70,7 @@ jobs:
             codesign --verify --strict -a "$arch" "$app"
           done
           test "$VERSION" = "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
-          test "27.0" = "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          test "27.3" = "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
       - uses: actions/upload-artifact@v4
         with:
           name: Glide-macOS

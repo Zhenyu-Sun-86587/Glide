@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Zhenyu-Sun-86587/Glide?label=release)](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![macOS 27+](https://img.shields.io/badge/macOS-27%2B-black)](#installation)
+[![macOS 27.3+](https://img.shields.io/badge/macOS-27.3%2B-black)](#installation)
 
 [Download DMG](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest) · [Usage Manual](USAGE.md) · [Report an Issue](https://github.com/Zhenyu-Sun-86587/Glide/issues)
 
@@ -16,17 +16,18 @@
 
 ---
 
-## Glide for macOS 27
+## Glide for macOS 27.3+
 
 这是基于 [Vatsal057/Glide](https://github.com/Vatsal057/Glide) 的独立分支。2.6.0 合入上游 2.5.0 的新功能，保留原有的中英文界面、自定义触发区和窗口操作。旧版用户请从本仓库下载一次，之后应用内检查更新会指向这里。
 
+- 2.7.2 起需要 macOS 27.3 或更高版本。在「偏好设置 → 通用」查看[控制范围与监听状态](docs/10-permissions.md)，按需选择指定 App 或请求全局控制。
 - 2.7.0 新增[单指与双指画圈、折线手势](docs/13-drawing-gestures.md)。在「偏好设置 → 手势」中自行绑定，抬手触发。
 - 单指角落轻点、按下、重按和长按支持独立调整触发区宽度和高度。保留双指长按与重按、多指轻点、双击、TipTap、旋转、捏合与张开，以及鼠标中键和原生窗口缩放。
 - 每条边可以分成两段。默认边宽仍为 12 mm，沿用原有角落避让和触发距离。手指从中间划入边缘不会启动滑条。
 - 三至五指分别调整点击和重按阈值。按住超过长按时间会取消待触发的普通点击。触感可以按动作、手势和单条规则设置。
 - 表面触感默认关闭。可在偏好设置中选择十种纹理、单指或双指滚动范围，按需开启纹理音效。
 
-This macOS 27 fork combines the [upstream project](https://github.com/Vatsal057/Glide) with the Stage 1–5 gesture extensions. It includes English and Simplified Chinese, configurable corner zones, native window zoom, middle click, split edge controls and optional surface textures. See the [changelog](CHANGELOG.md) and [gesture acceptance guide](docs/stage1-4-manual-acceptance.md).
+This macOS 27.3 fork combines the [upstream project](https://github.com/Vatsal057/Glide) with the Stage 1–5 gesture extensions. It includes English and Simplified Chinese, configurable corner zones, native window zoom, middle click, split edge controls and optional surface textures. See the [changelog](CHANGELOG.md) and [gesture acceptance guide](docs/stage1-4-manual-acceptance.md).
 
 ## Demo
 
@@ -75,14 +76,14 @@ Everything is customizable. Press `⌘,` with the app focused or click the menu 
 
 ### Direct Download (Recommended)
 
-1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.7.1.dmg.sha256` there for version 2.7.1.
+1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.7.2.dmg.sha256` there for version 2.7.2.
 2. Quit Glide and drag the app from the disk image to Applications. The release uses an ad-hoc signature and has no Apple notarization.
-3. Grant Accessibility access in System Settings → Privacy & Security. Screen recording is optional for window thumbnails.
+3. Review [System & App Protection Override](docs/10-permissions.md) in Glide → Preferences → General. Screen recording is optional for window thumbnails.
 4. Open Preferences from the hand icon. The first save of an older configuration preserves the original as `~/Library/Application Support/Glide/config.before-2.6.yaml`.
 
 ### Build from Source
 
-Build on macOS 27 with Xcode 27.2 or the standalone Command Line Tools 27.3.
+Build on macOS 27.3 or later with the macOS 27.3 SDK or later. The standalone Command Line Tools 27.3 are sufficient.
 
 ```sh
 git clone https://github.com/Zhenyu-Sun-86587/Glide.git
@@ -114,7 +115,7 @@ Detailed documentation is available in the [docs/](docs/) directory:
 - [Tuning & Calibration](docs/07-tuning.md) — Sensitivity, diagonal strictness, and palm rejection.
 - [General Preferences](docs/08-general-preferences.md) — Window targeting, haptics, and system gesture conflicts.
 - [Configuration File](docs/09-configuration-file.md) — Editing, exporting, and importing `config.yaml`.
-- [Permissions](docs/10-permissions.md) — Why Accessibility and Screen Recording permissions are used.
+- [Permissions](docs/10-permissions.md) — Control scope, input status and screen recording.
 - [Troubleshooting](docs/11-troubleshooting.md) — Common questions and resolution steps.
 - [Trackpad Edge Controls](docs/12-edge-controls.md) — Edge slider architecture and sensitivity tuning.
 

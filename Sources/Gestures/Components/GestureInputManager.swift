@@ -187,6 +187,18 @@ final class GestureInputManager {
         _ = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
     }
 
+    // Suppression ports deliberately sleep until a gesture owns them. The
+    // listen-only mouse port, in contrast, must always be receiving events.
+    var tapsReady: Bool {
+        func ready(_ port: CFMachPort?, required: Bool) -> Bool {
+            guard let port, CFMachPortIsValid(port) else { return false }
+            return !required || CGEvent.tapIsEnabled(tap: port)
+        }
+        return clickTapInstalled && ready(clickObservationTap, required: true)
+            && ready(suppressionTap, required: suppressionEnabled)
+            && ready(trackPointTap, required: trackPointSuppressionEnabled)
+    }
+
     func setupTaps() {
         setupSuppressionTap()
         setupClickObservationTap()

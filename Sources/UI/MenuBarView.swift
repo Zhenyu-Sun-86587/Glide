@@ -17,17 +17,17 @@ struct MenuBarView: View {
 
         Toggle(L("Enable Gestures", "启用手势"), isOn: $engineBridge.isEnabled)
 
-        if !preferencesStore.accessibilityGranted {
-            Button(L("⚠️ Grant Accessibility Access…", "⚠️ 授予辅助功能权限…")) {
-                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-                NSWorkspace.shared.open(url)
+        if engineBridge.status != .ready && engineBridge.isEnabled {
+            Button(engineBridge.status.title + "…") {
+                PreferencesWindowController.shared.show(tab: .general)
             }
+            Button(L("Check Access Again", "重新检测权限")) { engineBridge.refreshAccess() }
         }
 
         Divider()
 
         let activeCount = preferencesStore.rules.filter { $0.isActive && !$0.isKeyboardBinding }.count
-        Text(L("\(activeCount) active gestures", "\(activeCount) 个生效手势"))
+        Text(L("\(activeCount) configured gestures", "已配置 \(activeCount) 个手势"))
             .foregroundStyle(.secondary)
 
         Divider()

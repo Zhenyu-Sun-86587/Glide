@@ -163,7 +163,7 @@ struct PreferencesWindow: View {
 
     /// Engine status pinned under the sidebar — visible from every tab.
     private var sidebarStatus: some View {
-        let ready = engineBridge.isEnabled && preferencesStore.accessibilityGranted
+        let ready = engineBridge.status == .ready
         return VStack(alignment: .leading, spacing: 8) {
             Divider()
             HStack(spacing: 8) {
@@ -171,11 +171,9 @@ struct PreferencesWindow: View {
                     .foregroundStyle(ready ? Color.accentColor : (engineBridge.isEnabled ? Color.orange : Color.secondary))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(engineBridge.isEnabled
-                         ? (preferencesStore.accessibilityGranted ? L("Glide is on", "Glide 已启用") : L("Needs permission", "需要辅助功能权限"))
-                         : L("Glide is paused", "Glide 已暂停"))
+                    Text(engineBridge.status.title)
                         .font(.callout.weight(.medium))
-                    Text(L("\(preferencesStore.rules.filter(\.isActive).count) gestures active", "已启用 \(preferencesStore.rules.filter(\.isActive).count) 条手势"))
+                    Text(L("\(preferencesStore.rules.filter(\.isActive).count) gestures configured", "已配置 \(preferencesStore.rules.filter(\.isActive).count) 条手势"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

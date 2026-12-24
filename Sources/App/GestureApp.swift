@@ -59,10 +59,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         EngineBridge.shared.startEngine()
-        if OnboardingController.shouldShow {
+        // An explicit one-time launch request, never persisted for login or updates.
+        if CommandLine.arguments.contains("--request-global-control") {
+            PreferencesWindowController.shared.show(tab: .general)
+            EngineBridge.shared.requestGlobalControl()
+        } else if OnboardingController.shouldShow {
             SplashOverlay.present { OnboardingController.shared.show() }
-        } else {
-            checkAccessibilityPermission()
         }
         // Re-assert on launch — System Settings may have re-enabled native gestures.
         SystemGestureManager.reconcileIfAutoEnabled()
@@ -82,15 +84,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         GLDTSetButtonStateCallback(nil, nil)
         MultitouchBridge.shared.stop()
         GlideConfigStore.shared.flushPendingSave()
-    }
-
-    private func checkAccessibilityPermission() {
-        if AXIsProcessTrusted() { return }
-
-        // Prompt the user — passing `kAXTrustedCheckOptionPrompt` shows the
-        // native macOS dialog and opens Accessibility in System Settings.
-        let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(options)
     }
 
     @MainActor
@@ -6007,7 +6000,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 9. Live call in untrusted offline test process safely returns .permissionDenied without crashing
-        if !AXIsProcessTrusted() {
+        if !ControlAccess.hasGlobalControl {
             check(WindowTargeting.shared.performNativeZoom() == .permissionDenied,
                   "Stage 4: live performNativeZoom without AX trust must safely return permissionDenied")
         }
@@ -6171,6 +6164,10 @@ struct GestureApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     init() {
+        if CommandLine.arguments.contains("--test-permissions") {
+            ControlAccess.verify()
+            exit(0)
+        }
         if CommandLine.arguments.contains("--test-discrete-gestures") {
             AppDelegate.runDiscreteGestureVerification()
             exit(0)
@@ -6211,16 +6208,12 @@ final class EngineBridge: ObservableObject {
     static let shared = EngineBridge()
     private init() {}
 
-    @Published var isEnabled: Bool = true {
-        didSet {
-            if isEnabled {
-                GestureEngine.shared.start()
-            } else {
-                GestureEngine.shared.stop()
-            }
-            syncTapHealthTimer()
-        }
+    @Published var isEnabled = true {
+        didSet { refreshAccess() }
     }
+    @Published private(set) var access = ControlAccess.unknown
+    @Published private(set) var status = ControlAccess.Status.needsAccess
+    private var settingsObserver: NSObjectProtocol?
 
     private var sleepObserver: NSObjectProtocol?
     private var wakeObservers: [NSObjectProtocol] = []
@@ -6239,12 +6232,7 @@ final class EngineBridge: ObservableObject {
         guard !started else { return }
         started = true
 
-        let engine = GestureEngine.shared
-        if isEnabled {
-            engine.start()
-        }
-        syncTapHealthTimer()
-
+        refreshAccess()
         startAccessibilityMonitoring()
 
         // Global keyboard-shortcut bindings (independent of the trackpad event tap).
@@ -6270,7 +6258,6 @@ final class EngineBridge: ObservableObject {
                 NSLog("[App] Sleep — stopping engine")
                 self.suspendedForSleep = true
                 self.enabledBeforeSleep = self.isEnabled
-                GestureEngine.shared.stop()
                 self.isEnabled = false
             }
         }
@@ -6318,8 +6305,7 @@ final class EngineBridge: ObservableObject {
     @MainActor
     private func restartEngine() {
         GestureEngine.shared.stop()
-        GestureEngine.shared.start()
-        syncTapHealthTimer()
+        refreshAccess()
     }
 
     /// The wake notification arrives before the trackpad has necessarily come back,
@@ -6332,111 +6318,104 @@ final class EngineBridge: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
             Task { @MainActor in
                 guard let self, self.isEnabled, GestureEngine.shared.isRunning else { return }
-                GestureEngine.shared.checkHealth()
+                self.refreshAccess()
                 self.verifyDeviceAfterWake(attemptsRemaining: attemptsRemaining - 1)
             }
         }
     }
 
-    /// Event taps get silently disabled by macOS (timeouts, permission churn). The
-    /// tap callbacks re-enable themselves on a plain disable, so this periodic check
-    /// is only a backstop for the rarer case where the Mach port goes invalid and the
-    /// tap has to be torn down and rebuilt.
-    ///
-    /// It only has anything to check while the engine is actually running its taps,
-    /// so it lives and dies with the engine: no wake-ups while gestures are toggled
-    /// off or while the machine sleeps. Previously this was a 5s repeating timer
-    /// created once and never invalidated — it fired ~17k times a day for the life of
-    /// the process even with gestures disabled. Now it is engine-scoped, at 30s with
-    /// generous slack so macOS can fold each check into a wake it was already making.
-    private func syncTapHealthTimer() {
-        if GestureEngine.shared.isRunning {
-            guard tapHealthTimer == nil else { return }
-            let timer = Timer(timeInterval: 30.0, repeats: true) { _ in
-                Task { @MainActor in
-                    GestureEngine.shared.checkHealth()
-                }
-            }
-            timer.tolerance = 10.0
-            RunLoop.main.add(timer, forMode: .common)
-            tapHealthTimer = timer
-        } else {
+    /// Re-read the OS grant on every transition. A grant alone is not evidence
+    /// that the event ports were created or the trackpad opened successfully.
+    func refreshAccess() {
+        let current = ControlAccess.read()
+        let engine = GestureEngine.shared
+        let enabled = isEnabled && !suspendedForSleep
+        switch current.transition(enabled: enabled, running: engine.isRunning) {
+        case .wait: break
+        case .stop: engine.stop(cancelActions: !current.canStart)
+        case .start: engine.start()
+        case .checkHealth:
+            engine.checkHealth()
+            if !engine.inputManager.tapsReady { engine.stop(cancelActions: true) }
+        }
+        let state = current.status(enabled: enabled,
+            taps: engine.isRunning && engine.inputManager.tapsReady,
+            device: engine.isRunning && MultitouchBridge.shared.isDeviceRunning)
+        if access != current { access = current }
+        if status != state {
+            status = state
+            AppLogger.diagnostic("[Access] scope=\(current.scope.rawValue) post=\(current.canPost) listen=\(current.canListen) status=\(state)")
+        }
+        if current.canStart || !enabled {
+            accessibilityPollTimer?.invalidate()
+            accessibilityPollTimer = nil
+        }
+        // Retry a failed tap attachment as well as checking a running engine.
+        if !enabled || !current.canStart {
             tapHealthTimer?.invalidate()
             tapHealthTimer = nil
+        } else if tapHealthTimer == nil {
+            let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshAccess() }
+            }
+            timer.tolerance = 5
+            RunLoop.main.add(timer, forMode: .common)
+            tapHealthTimer = timer
         }
     }
 
     private func startAccessibilityMonitoring() {
-        guard !AXIsProcessTrusted() else {
-            PreferencesStore.shared.refreshAccessibilityStatus()
-            return
-        }
-
+        // Keep both observers after a grant so revocation and later re-grants work.
         accessibilityActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.resumeEngineIfAccessibilityGranted()
-            }
+            Task { @MainActor in self?.refreshAccess() }
         }
-
-        // Poll briskly while the user is plausibly in System Settings granting
-        // access, then back off. Without this the timer kept firing twice a
-        // second for the entire life of the process on any Mac where
-        // Accessibility is never granted — the `didBecomeActive` observer above
-        // already catches the common "grant it, then come back" path.
-        accessibilityPollStart = Date()
-        scheduleAccessibilityPoll(interval: 0.5)
+        settingsObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.apple.systempreferences" else { return }
+            Task { @MainActor in self?.refreshAccess() }
+        }
+        if !access.canStart { watchGrant() }
     }
 
-    private var accessibilityPollStart: Date?
-    /// How long to poll at the fast interval before easing off.
-    private static let accessibilityFastPollWindow: TimeInterval = 60
-
-    private func scheduleAccessibilityPoll(interval: TimeInterval) {
+    /// Only poll during a short permission flow. Returning to Glide or leaving
+    /// System Settings also triggers a fresh check after the timer has expired.
+    func watchGrant() {
         accessibilityPollTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.resumeEngineIfAccessibilityGranted()
-                // Still not trusted and past the fast window — stop polling entirely.
-                // A user grants Accessibility right after the launch prompt, which the
-                // fast poll catches; a later grant is caught by the didBecomeActive
-                // observer above when they next interact with Glide. Re-arming a 5s
-                // timer here meant a Mac that never grants access woke the CPU every
-                // five seconds for the entire life of the process.
-                if let start = self.accessibilityPollStart,
-                   Date().timeIntervalSince(start) > Self.accessibilityFastPollWindow {
+                self.refreshAccess()
+                if ProcessInfo.processInfo.systemUptime >= deadline {
                     self.accessibilityPollTimer?.invalidate()
                     self.accessibilityPollTimer = nil
                 }
             }
         }
-        timer.tolerance = interval / 2
+        timer.tolerance = 0.25
         accessibilityPollTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func stopAccessibilityMonitoring() {
-        accessibilityPollTimer?.invalidate()
-        accessibilityPollTimer = nil
-        if let observer = accessibilityActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-            accessibilityActiveObserver = nil
+    func openControlSettings() {
+        watchGrant()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 
-    private func resumeEngineIfAccessibilityGranted() {
-        guard AXIsProcessTrusted() else { return }
-
-        stopAccessibilityMonitoring()
-        PreferencesStore.shared.refreshAccessibilityStatus()
-
-        guard isEnabled else { return }
-        GestureEngine.shared.start()
-        syncTapHealthTimer()
+    func requestGlobalControl() {
+        watchGrant()
+        if !ControlAccess.hasGlobalControl {
+            _ = ControlAccess.check(target: kAXTrustedCheckTargetAllApplications, prompt: true)
+        } else if !CGPreflightPostEventAccess() {
+            _ = CGRequestPostEventAccess()
+        }
+        refreshAccess()
     }
 
     deinit {
@@ -6445,6 +6424,7 @@ final class EngineBridge: ObservableObject {
         if let observer = accessibilityActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let settingsObserver { NSWorkspace.shared.notificationCenter.removeObserver(settingsObserver) }
         if let o = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         for o in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
     }

@@ -4,7 +4,7 @@
 
 **Preferences → General** controls application-wide behavior:
 
-- **Accessibility Permission:** Status indicator confirming whether Glide has accessibility access, including a direct link to the corresponding macOS System Settings pane.
+- **System & App Protection Override** shows control scope, event posting and gesture listener status. Choose a specific app, request global control or recheck the current grant.
 - **Window Targeting:** Selects whether window management actions target the currently focused window or the window located directly under the cursor.
 - **Debug Logging:** Directs detailed gesture diagnostic logs to the system Console.
 - **Launch at Login:** Configures Glide to start automatically upon user login.

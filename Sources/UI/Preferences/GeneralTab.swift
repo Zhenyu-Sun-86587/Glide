@@ -106,43 +106,9 @@ struct GeneralTab: View {
         }
     }
 
-    // MARK: - Accessibility Card
-
-    // MARK: - Permission
-
     private var permissionSection: some View {
-        Section {
-            HStack(spacing: 14) {
-                Image(systemName: store.accessibilityGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    .font(.title2)
-                    .foregroundStyle(store.accessibilityGranted ? Color.accentColor : Color.orange)
-                    .frame(width: 44, height: 44)
-                    .background((store.accessibilityGranted ? Color.accentColor : Color.orange).opacity(0.14),
-                                in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(store.accessibilityGranted ? L("Glide has the access it needs", "Glide 已获得所需权限") : L("Glide needs Accessibility access", "Glide 需要辅助功能权限"))
-                        .font(.title3.weight(.semibold))
-                    Text(store.accessibilityGranted
-                         ? L("Nothing leaves your Mac.", "手势数据仅在本机处理。")
-                         : L("Turn Glide on in System Settings.", "请前往系统设置启用 Glide。"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer()
-
-                if !store.accessibilityGranted {
-                    Button(L("Open System Settings", "打开系统设置")) {
-                        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-                        NSWorkspace.shared.open(url)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .padding(.vertical, 6)
+        Section(L("System & App Protection Override", "系统与 App 保护覆盖")) {
+            ControlAccessView().padding(.vertical, 6)
         }
     }
 

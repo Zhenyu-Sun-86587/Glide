@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.2 · macOS 27.3+
+
+- Adopted macOS 27.3 target-specific access checks. Glide distinguishes selected apps from global control and requests access only after a user action.
+- Added bilingual controls for individual app access, system-wide control, event posting and listener health in setup and General. Menu scans and menu commands check the actual target app.
+- Verify the event taps and trackpad before reporting that gestures are ready. Recheck after permission changes and wake without undoing a manual pause.
+- Requires macOS 27.3 or later. Users on 27.0–27.2 should stay on 2.7.1.
+
 ## 2.7.1 · macOS 27 fork
 
 - Fixed a regression that blocked native three-finger dragging even when Glide had no matching click or force-click rule. Glide now checks the finger count, modifiers, app, window state and force-click zone before taking a press.

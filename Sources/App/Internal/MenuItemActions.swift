@@ -23,13 +23,6 @@ enum MenuItemCatalog {
 
     @MainActor
     static func scanAsync(bundleID: String?) async -> MenuItemScanResult {
-        guard AXIsProcessTrusted() else {
-            return MenuItemScanResult(
-                options: [],
-                failureReason: "Glide needs Accessibility access. Open System Settings → Privacy & Security → Accessibility and enable Glide."
-            )
-        }
-
         guard let app = resolveRunningApp(bundleID: bundleID) else {
             return MenuItemScanResult(
                 options: [],
@@ -37,6 +30,11 @@ enum MenuItemCatalog {
             )
         }
 
+        guard ControlAccess.allowsApp(app.bundleIdentifier) else {
+            return MenuItemScanResult(options: [], failureReason:
+                L("Allow this app in Glide → Preferences → General → Choose App.",
+                  "请在 Glide「偏好设置 → 通用 → 选择 App」中授权此 App。"))
+        }
         app.activate(options: [])
         try? await Task.sleep(nanoseconds: 250_000_000)
 
@@ -45,7 +43,7 @@ enum MenuItemCatalog {
         let pid = app.processIdentifier
 
         let scanResult: MenuItemScanResult = await Task.detached(priority: .userInitiated) {
-            if let fromScript = optionsViaAppleScript(processName: processName, bundleID: bundle), !fromScript.isEmpty {
+            if ControlAccess.hasGlobalControl, let fromScript = optionsViaAppleScript(processName: processName, bundleID: bundle), !fromScript.isEmpty {
                 return MenuItemScanResult(
                     options: fromScript.sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending },
                     failureReason: nil
@@ -60,6 +58,11 @@ enum MenuItemCatalog {
                 )
             }
 
+            if !ControlAccess.hasGlobalControl {
+                return MenuItemScanResult(options: [], failureReason:
+                    L("No menu items available. Check access for this app and refresh with it in front.",
+                      "未能读取菜单。请确认已允许此 App，并在它位于前台时刷新。"))
+            }
             return MenuItemScanResult(
                 options: [],
                 failureReason: """
@@ -302,6 +305,7 @@ enum MenuItemExecutor {
             return
         }
 
+        guard ControlAccess.allowsApp(app.bundleIdentifier) else { return }
         app.activate(options: [])
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
 
@@ -313,6 +317,7 @@ enum MenuItemExecutor {
 
         let processName = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
         let bundle = app.bundleIdentifier ?? ""
+        guard ControlAccess.hasGlobalControl else { return }
         let clause = MenuItemCatalog.buildClickClause(path: path)
         runClickScript(processName: processName, bundleID: bundle, clause: clause, path: path)
     }

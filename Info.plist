@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>com.glide.app</string>
     <key>CFBundleVersion</key>
-    <string>2.7.1</string>
+    <string>2.7.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.7.1</string>
+    <string>2.7.2</string>
     <key>CFBundleExecutable</key>
     <string>Glide</string>
     <key>CFBundlePackageType</key>
@@ -27,9 +27,9 @@
     <key>NSHighResolutionCapable</key>
     <true/>
 	<key>LSMinimumSystemVersion</key>
-	<string>27.0</string>
+	<string>27.3</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Glide requires Accessibility access to detect gestures and control windows.</string>
+    <string>Glide uses System &amp; App Protection Override for global gestures and window control. You can allow individual apps for menu commands.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Glide runs the AppleScript actions you configure, and reads app menus so you can assign menu items to gestures.</string>
 </dict>

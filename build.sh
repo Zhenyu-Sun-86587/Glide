@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────
 #  Glide — build.sh
 #  Compiles all Swift sources and produces Glide.app
-#  Requires macOS 27 and Xcode 27
+#  Requires macOS 27.3 and the macOS 27.3 SDK or later
 #
 #  Usage:
 #    ./build.sh
@@ -262,7 +262,7 @@ for arch in "${ARCHS[@]}"; do
 
     xcrun clang \
         -O3 \
-        -target "$arch-apple-macosx27.0" \
+        -target "$arch-apple-macosx27.3" \
         -isysroot "$SDK_PATH" \
         -c \
         "$SCRIPT_DIR/Sources/Gestures/Components/GlideMultitouchBridge.c" \
@@ -273,7 +273,7 @@ for arch in "${ARCHS[@]}"; do
 
     xcrun clang \
         -O3 \
-        -target "$arch-apple-macosx27.0" \
+        -target "$arch-apple-macosx27.3" \
         -isysroot "$SDK_PATH" \
         -c \
         "$SCRIPT_DIR/Sources/Actions/Components/GlideWindowServerBridge.c" \
@@ -281,7 +281,7 @@ for arch in "${ARCHS[@]}"; do
 
     if xcrun swiftc \
         $SWIFT_OPT \
-        -target "$arch-apple-macosx27.0" \
+        -target "$arch-apple-macosx27.3" \
         -sdk "$SDK_PATH" \
         -import-objc-header "$SCRIPT_DIR/Sources/App/Internal/Glide-Bridging-Header.h" \
         -framework Cocoa \
@@ -416,21 +416,24 @@ if [[ "${1:-}" == "--dmg" ]]; then
     ln -s /Applications "$DMG_STAGE/Applications"
 
     cat > "$DMG_STAGE/READ ME - How to Install.txt" <<'EOF'
-Glide · macOS 27
+Glide · macOS 27.3+
 ====================
 
 Quit Glide, then drag Glide.app to Applications. This build uses an ad-hoc
 signature and has not been notarized by Apple. Check the SHA-256 file
 published alongside the DMG before installing.
 
-Grant Accessibility access to Glide in System Settings → Privacy & Security.
+Open Glide → Preferences → General to review System & App Protection Override.
+Selected apps allow targeted menu commands. Global gestures require system-wide
+control, which can access your data. Only grant it to a build you trust.
 Screen recording is optional for window thumbnails. Open the hand icon in
 the menu bar to adjust gestures, edge controls and haptics.
 
 请先退出旧版 Glide，再将 Glide.app 拖到「应用程序」。此版本使用临时签名，
 未经 Apple 公证。安装前请核对与 DMG 一同发布的 SHA-256 校验文件。
 
-请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Glide。只有使用窗口
+在 Glide「偏好设置 → 通用」查看「系统与 App 保护覆盖」。按 App 授权可操作
+指定 App 的菜单。全局手势需要整机控制权，可访问所有数据，请仅授权可信版本。只有使用窗口
 缩略图时才需要屏幕录制权限。点击菜单栏手掌图标即可调整手势和触感。
 EOF
 
@@ -496,10 +499,7 @@ echo ""
 
 echo "Next steps:"
 echo "  1. Run:  open \"$APP_BUNDLE\""
-echo "  2. macOS will prompt for Accessibility permission."
-echo "  3. Go to System Settings → Privacy & Security → Accessibility"
-echo "     and enable Glide."
-echo "  4. The hand icon will appear in your menu bar."
+echo "  2. Open Glide → Preferences → General to review control access and input status."
 
 echo ""
 echo "Optional — move to Applications:"

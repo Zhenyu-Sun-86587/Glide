@@ -227,7 +227,7 @@ enum AppLogger {
         let ec = s.edgeControls
         let t = s.tuning
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        diagnostic("[Diag] \(reason) | Glide \(version) | AX=\(AXIsProcessTrusted()) | engineRunning=\(GestureEngine.shared.isRunning)")
+        diagnostic("[Diag] \(reason) | Glide \(version) | AX=\(ControlAccess.hasGlobalControl) | engineRunning=\(GestureEngine.shared.isRunning)")
         diagnostic("[Diag] Discrete caps: tap=\(caps.tapZones.map(\.rawValue).sorted()) hold=\(caps.holdZones.map(\.rawValue).sorted()) click=\(caps.clickZones.map(\.rawValue).sorted()) force1=\(caps.forceClickZones.map(\.rawValue).sorted()) force2=\(caps.twoFingerForceZones.map(\.rawValue).sorted()) pinch2=\(caps.twoFingerPinch) spread2=\(caps.twoFingerSpread) pinch3=\(caps.threeFingerPinch) spread3=\(caps.threeFingerSpread) | cornerW=\(String(format: "%.2f", t.singleFingerCornerWidth)) cornerH=\(String(format: "%.2f", t.singleFingerCornerHeight)) | targetMode=\(s.windowTargetingMode.rawValue)")
         diagnostic("[Diag] TrackPoint: enabled=\(tp.enabled) mode=\(tp.activationMode.rawValue) delay=\(String(format: "%.2f", tp.activationDelay))s move=\(String(format: "%.3f", tp.activationMovement)) doubleTapWin=\(String(format: "%.2f", tp.doubleTapWindow))s | EdgeControls: enabled=\(ec.enabled)")
     }

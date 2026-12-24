@@ -41,7 +41,6 @@ final class PreferencesStore: ObservableObject {
     @Published private(set) var debugLoggingEnabled = false
     @Published private(set) var launchAtLoginEnabled = false
     @Published private(set) var language: AppLanguage = .system
-    @Published private(set) var accessibilityGranted = false
     @Published private(set) var diagnostics = RuleDiagnostics()
     @Published private(set) var autoDisableNativeGestures = false
     @Published private(set) var nativeConflicts: [SystemGestureManager.Conflict] = []
@@ -73,14 +72,9 @@ final class PreferencesStore: ObservableObject {
         if s.launchAtLoginEnabled != actuallyRegistered {
             Settings.shared.launchAtLoginEnabled = actuallyRegistered
         }
-        refreshAccessibilityStatus()
         diagnostics = buildDiagnostics(for: rules)
         autoDisableNativeGestures = s.autoDisableNativeGestures
         refreshNativeConflicts()
-    }
-
-    func refreshAccessibilityStatus() {
-        accessibilityGranted = AXIsProcessTrusted()
     }
 
     @discardableResult

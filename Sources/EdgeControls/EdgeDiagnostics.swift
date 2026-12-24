@@ -55,9 +55,8 @@ enum EdgeDiagnostics {
         ─────────────────────────────────────────────────────────────
         """)
 
-        guard AXIsProcessTrusted() else {
-            print(" Accessibility permission missing — cannot install taps. Grant it to this")
-            print(" binary, or run the diagnostic from the app you already granted.")
+        guard ControlAccess.read().canStart else {
+            print(" Global input control is unavailable. Review System & App Protection Override for Glide.")
             return
         }
 
