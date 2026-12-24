@@ -75,7 +75,7 @@ Everything is customizable. Press `⌘,` with the app focused or click the menu 
 
 ### Direct Download (Recommended)
 
-1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.7.0.dmg.sha256` there for version 2.7.0.
+1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.7.1.dmg.sha256` there for version 2.7.1.
 2. Quit Glide and drag the app from the disk image to Applications. The release uses an ad-hoc signature and has no Apple notarization.
 3. Grant Accessibility access in System Settings → Privacy & Security. Screen recording is optional for window thumbnails.
 4. Open Preferences from the hand icon. The first save of an older configuration preserves the original as `~/Library/Application Support/Glide/config.before-2.6.yaml`.

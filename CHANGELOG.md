@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.1 · macOS 27 fork
+
+- Fixed a regression that blocked native three-finger dragging even when Glide had no matching click or force-click rule. Glide now checks the finger count, modifiers, app, window state and force-click zone before taking a press.
+- Mouse releases are suppressed only for a corresponding mouse down handled by Glide. Changing a rule during a native drag no longer steals its release.
+
 ## 2.7.0 · macOS 27 fork
 
 - Added clockwise and counterclockwise circles for one or two fingers. Parallel movement of the pair traces a loop, while turning the fingers around their midpoint still uses the rotation rules.

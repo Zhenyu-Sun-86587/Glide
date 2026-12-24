@@ -1391,6 +1391,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 4. Normal click gating.
         var clickRule = GestureRule(name: "Test Click", fingers: 3, direction: .click, action: .runShellCommand, script: "true")
         clickRule.hapticPattern = .knock
+        // A native three-finger drag starts with an ordinary left mouse down.
+        func button(_ down: Bool, _ number: Int64) -> Bool {
+            im.consumeLeftButton(down: down, number: number, at: ProcessInfo.processInfo.systemUptime, location: .zero)
+        }
+        engine.testModifiersOverride = CapturedModifiers([])
+        var disabled = clickRule, otherApp = clickRule, optionOnly = clickRule, otherCount = clickRule
+        var cornerOnly = forceRule
+        disabled.isEnabled = false
+        otherApp.appFilter = "invalid.glide.test.unmatched"
+        optionOnly.modifierFilter = .optionHeld
+        otherCount.fingers = 4
+        cornerOnly.zone = .topLeft
+        for rules in [[], [disabled, otherApp, optionOnly, otherCount, cornerOnly]] {
+            Settings.shared.rules = rules
+            if im.handleClickDown() || button(true, 11) { fail("unbound three-finger drag lost its native mouse down") }
+            Settings.shared.rules = [clickRule]
+            if button(false, 11) { fail("a rule change stole the native mouse up") }
+            if engine.isClickPending || im.isPressureClickPending { fail("native drag armed a Glide click") }
+        }
+        Settings.shared.rules = [forceRule]
+        if !button(true, 12) || button(false, 11) || !button(false, 12) || button(false, 12) {
+            fail("a bound force click must consume exactly its own mouse pair")
+        }
+        Settings.shared.rules = []
+        if button(true, 13) || button(false, 13) { fail("click cooldown stole an unbound drag") }
+        settle()
+        engine.testModifiersOverride = nil
+        print("[TEST-PRESSURE] Native three-finger drag, filtered bindings and matched mouse pairs passed.")
         Settings.shared.rules = [clickRule]
         func clickPulses(_ body: () -> Void) -> Int {
             TouchTracker.updateDeviceFingerCount(device: UnsafeMutableRawPointer(bitPattern: 1)!, count: 3)

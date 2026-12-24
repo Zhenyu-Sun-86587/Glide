@@ -19,19 +19,22 @@ final class GestureRuleResolver {
         bundleIDOverride: String? = nil,
         windowStateOverride: (isFullscreen: Bool, isMaximized: Bool)? = nil
     ) -> [GestureRule] {
-        let bid = bundleIDOverride ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let isFullscreen = windowStateOverride?.isFullscreen ?? WindowTargeting.shared.isFrontmostWindowFullscreen()
-        let isMaximized  = windowStateOverride?.isMaximized ?? WindowTargeting.shared.isFrontmostWindowMaximized()
-
-        return Settings.shared.rules.filter { rule in
-            rule.isActive
-                && !rule.isKeyboardBinding
-                && rule.fingers == fingers
+        // The HID tap also resolves presses. Don't query the foreground app
+        // or its accessibility tree for unbound or unconditional gestures.
+        let candidates = Settings.shared.rules.filter { rule in
+            rule.fingers == fingers
                 && ruleDirection(rule.direction, matchesActual: direction)
-                && matchesWindowState(rule, isFullscreen: isFullscreen, isMaximized: isMaximized)
-                && matchesAppFilter(rule, bundleID: bid)
+                && !rule.isKeyboardBinding && rule.isActive
                 && modifiers.matches(rule.modifierFilter)
         }
+        guard candidates.contains(where: { $0.windowStateFilter != .any || $0.appFilter?.isEmpty == false })
+        else { return candidates }
+        let bid = bundleIDOverride ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let appRules = candidates.filter { matchesAppFilter($0, bundleID: bid) }
+        guard appRules.contains(where: { $0.windowStateFilter != .any }) else { return appRules }
+        let isFullscreen = windowStateOverride?.isFullscreen ?? WindowTargeting.shared.isFrontmostWindowFullscreen()
+        let isMaximized  = windowStateOverride?.isMaximized ?? WindowTargeting.shared.isFrontmostWindowMaximized()
+        return appRules.filter { matchesWindowState($0, isFullscreen: isFullscreen, isMaximized: isMaximized) }
     }
 
     /// Evaluates window-state and app-filter conditions without requiring a gesture

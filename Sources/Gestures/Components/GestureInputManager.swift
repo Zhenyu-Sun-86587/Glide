@@ -58,6 +58,7 @@ final class GestureInputManager {
     var suppressionTap: CFMachPort?
     var suppressionSource: CFRunLoopSource?
     private(set) var suppressionEnabled = false
+    private var suppressedDownNumber: Int64?
 
     /// During the zoom double-tap window the tap stays active, but gesture-class
     /// events are passed through so macOS can recognize the tap. Scroll is always
@@ -103,6 +104,7 @@ final class GestureInputManager {
     private var seenLegacyForceSessions: [(gen: UInt64, start: TimeInterval)] = []
 
     func resetLegacyForceDedup() {
+        suppressedDownNumber = nil
         seenLegacyForceSessions.removeAll(keepingCapacity: true)
         lastForceClickTime = 0
         lastDownSession = nil
@@ -240,28 +242,12 @@ final class GestureInputManager {
                 if GestureInputManager.isSecureInputActive {
                     return Unmanaged.passUnretained(cgEvent)
                 }
-                if type == .leftMouseDown {
-                    if TouchTracker.glideActiveTouches >= 3 {
-                        TouchTracker.glideClickFingerCount = TouchTracker.glideActiveTouches
-                        let now = ProcessInfo.processInfo.systemUptime
-                        if GestureEngine.shared.inputManager.handleClickDown(
-                            at: EventClock.uptime(raw: cgEvent.timestamp, received: now) ?? now, location: cgEvent.location) {
-                            return nil
-                        }
-                    }
-                    return Unmanaged.passUnretained(cgEvent)
-                }
-                if type == .leftMouseUp {
-                    if TouchTracker.glideActiveTouches >= 3 {
-                        let count = TouchTracker.getThreeFingerCount()
-                        let peak = TouchTracker.getSessionPeakActiveTouches()
-                        if TouchTracker.clickGestureMatchesFingerState(count: count, peak: peak) {
-                            let now = ProcessInfo.processInfo.systemUptime
-                            GestureEngine.shared.inputManager.releaseClick(at: EventClock.uptime(raw: cgEvent.timestamp, received: now) ?? now)
-                            return nil
-                        }
-                    }
-                    return Unmanaged.passUnretained(cgEvent)
+                if type == .leftMouseDown || type == .leftMouseUp {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let consumed = GestureEngine.shared.inputManager.consumeLeftButton(
+                        down: type == .leftMouseDown, number: cgEvent.getIntegerValueField(.mouseEventNumber),
+                        at: EventClock.uptime(raw: cgEvent.timestamp, received: now) ?? now, location: cgEvent.location)
+                    return consumed ? nil : Unmanaged.passUnretained(cgEvent)
                 }
                 let isScroll = type.rawValue == CGEventType.scrollWheel.rawValue
                 if isScroll {
@@ -324,12 +310,14 @@ final class GestureInputManager {
 
     func setSuppressionActive(_ active: Bool) {
         let shouldBeActive = active || isMomentumScrollBlocked
+        if !shouldBeActive { suppressedDownNumber = nil }
         guard shouldBeActive != suppressionEnabled, let tap = suppressionTap else { return }
         suppressionEnabled = shouldBeActive
         CGEvent.tapEnable(tap: tap, enable: shouldBeActive)
     }
 
     func teardownSuppressionTap() {
+        suppressedDownNumber = nil
         if let tap = suppressionTap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let src = suppressionSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
         // Dropping the last Swift reference is not enough to take the tap down: the
@@ -761,6 +749,23 @@ final class GestureInputManager {
         if time >= (pendingPressureClick?.down ?? lastPressureEventTime) { resetPressureState() }
     }
 
+    // Only the suppressing tap owns a mouse pair. Neither the hardware
+    // callback nor the listen-only tap can tell whether macOS saw the down.
+    func consumeLeftButton(down: Bool, number: Int64, at time: TimeInterval, location: CGPoint) -> Bool {
+        if down {
+            suppressedDownNumber = nil
+            guard TouchTracker.glideActiveTouches >= 3 else { return false }
+            TouchTracker.glideClickFingerCount = TouchTracker.glideActiveTouches
+            guard handleClickDown(at: time, location: location) else { return false }
+            suppressedDownNumber = number
+        } else {
+            guard suppressedDownNumber == number else { return false }
+            suppressedDownNumber = nil
+            releaseClick(at: time)
+        }
+        return true
+    }
+
     private func releaseClick(at time: TimeInterval) {
         let session = TouchTracker.physicalSessionKey(at: time)
         DispatchQueue.main.async { [weak self] in
@@ -779,6 +784,15 @@ final class GestureInputManager {
         let sample = TouchTracker.discreteFrame(at: time)?.frame
         guard engine.allowsLegacyPress(for: sample) else { return false }
         let ctx = TouchTracker.physicalSessionContext(at: time)
+        // macOS three-finger drag also sends a left down. Decide ownership
+        // before deduplication: the observation tap may have run first.
+        engine.cancelHoldTimer()
+        let modifiers = engine.captureModifiers()
+        guard TouchTracker.areClickTouchesSimultaneous(),
+              GestureRuleResolver.bestRule(fingers: count, direction: .click, modifiers: modifiers) != nil ||
+              GestureRuleResolver.forceClickRule(fingers: count, cx: ctx?.cx ?? engine.currentCentroidX,
+                  cy: ctx?.cy ?? engine.currentCentroidY, margin: Settings.shared.tuning.forceClickMargin,
+                  modifiers: modifiers) != nil else { return false }
         let generation = sample?.bridgeGeneration ?? ctx?.bridgeGeneration
         let start = sample?.sessionStartUptime ?? ctx?.sessionStartUptime
         if let generation, let start {
@@ -788,7 +802,6 @@ final class GestureInputManager {
             lastDownSession = (generation, start)
         } else if time - lastClickTime <= clickCooldown { return true }
         lastClickTime = time
-        engine.cancelHoldTimer()
         let target: NativeZoomCapture = engine.hasActiveLegacyPressNativeZoomRule()
             ? WindowTargeting.shared.captureNativeZoomTargetAtPress(cursorQuartzPoint: location)
             : .resolveAtDispatch
