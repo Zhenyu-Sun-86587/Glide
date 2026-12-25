@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.1 · macOS 27.3+
+
+- Match recorded strokes with bounded tilt correction and elastic alignment. Simple loops can start at different points. Existing templates still work.
+- Allow smaller, quicker and slower custom strokes, up to 3.5 seconds. Give two fingers more time to land and lift together without changing the timing of built-in gestures.
+- Save the template immediately and show whether the binding has an action. Test a saved stroke without overwriting it. Preview warns about common conflicts with other drawing rules.
+- Exercise live edits and varied strokes in the gesture suite. An independent [shape comparison](Verification/StrokeVariation/main.swift) covers 2,400 synthetic variations and their reversals.
+
 ## 2.8.0 · macOS 27.3+
 
 - Record one- or two-finger strokes in Preferences → Gestures. Preview the trace and test it without firing an action. Saved rules store only the normalized shape in the local configuration.

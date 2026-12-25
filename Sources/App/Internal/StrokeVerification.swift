@@ -18,6 +18,26 @@ enum StrokeVerification {
         return path
     }
 
+    // Compare imperfect repetitions, not just scaled copies of a template.
+    static func freehandMark() -> [XY] {
+        var result = [XY]()
+        for i in 0...36 {
+            let t = Float(i) / 36
+            let y: Float = t < 0.45 ? 0.19 - 0.48 * t / 0.45 : -0.29 + 0.56 * (t - 0.45) / 0.55
+            let p = XY(t - 0.5, y + 0.018 * cos(t * 14))
+            let tilted = XY(0.96 * p.x - 0.28 * p.y, 0.28 * p.x + 0.96 * p.y)
+            result.append(tilted * 0.122 + XY(-0.08, 0.045))
+        }
+        return result
+    }
+
+    static func offsetLoop(_ sign: Float) -> [XY] {
+        (0...48).map { i in
+            let angle = 2.65 + sign * Float(i) * 0.123
+            return XY(0.073 * cos(angle), 0.09 * sin(angle))
+        }
+    }
+
     static func legs(_ code: String) -> [XY] {
         var result: [XY] = [.zero]
         for letter in code {

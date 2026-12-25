@@ -5,11 +5,13 @@
 ## 自定义轨迹
 
 1. 前往「偏好设置 → 手势」，新增规则，选 1 指或 2 指，选择「自定义轨迹」并点击「录制轨迹…」。
-2. 抬手，等提示出现，在触控板中间一笔画个对勾或 S 形。双指需一起移动。两秒内画完并抬手，不要按下触控板。
+2. 抬手，等提示出现，在触控板中间一笔画个对勾或 S 形。双指需一起移动。在 3.5 秒内画完并抬手，不要按下触控板。
 3. 点击「试画」验证这一笔，或「重新录制」。采集和试画期间暂停 Glide 的触控手势动作，指针和系统滚动仍可用。切换到其他 App 或超时会停止采集。
-4. 点击「保存」，选择动作。建议给规则起名并配合 ⌥ 使用。取消重录会保留之前保存的轨迹。
+4. 点击「保存轨迹」，在下方选择动作。看到「已启用」和动作名称后，抬手即可触发。建议给规则起名并配合 ⌥ 使用。取消重录会保留之前保存的轨迹。
 
-日常使用时，从图形的同一端沿相同方向画，位置、大小和速度可以有变化。直线或过短的轨迹无法录制。符合当前修饰键、应用和窗口条件的内置画圈、折线优先。两条候选轨迹过于相似时不会触发，可调整形状或分配不同的修饰键。试画只比对当前模板。
+日常使用时，沿相同方向画。允许倾斜、长宽比例变化和拐点偏移。对勾、S 形等开放轨迹从同一端起笔，圆环等简单闭合图形可以换起点。直线或过短的轨迹无法录制。符合当前修饰键、应用和窗口条件的内置画圈、折线优先。两条候选轨迹过于相似时不会触发，可调整形状或分配不同的修饰键。
+
+**试画能通过，日常没反应时**　点击「试画已保存轨迹」检查形状和常见的规则冲突。试画不会执行动作。确认规则已启用、已配置动作并满足修饰键、应用和窗口限制。检查「通用」里的监听状态，避开边缘滑条和小红点触发区。
 
 本地配置只保存 32 个等距采样的归一化点，不含落指位置、时间或设备标识。导出配置时会包含这些模板。
 
@@ -32,9 +34,9 @@
 
 # Drawing gestures
 
-For a custom shape, choose **Preferences → Gestures**, add a one- or two-finger rule and select **Custom Stroke → Record Stroke…**. Lift, wait for the prompt and draw a check mark or S on the trackpad in one motion. Choose **Try It** to compare with the current sample without firing a Glide action. Save and assign an action. Cancel keeps the original binding.
+For a custom shape, choose **Preferences → Gestures**, add a one- or two-finger rule and select **Custom Stroke → Record Stroke…**. Lift, wait for the prompt and draw a check mark or S on the trackpad in one motion. Choose **Try It** to compare with the current sample without firing a Glide action. Choose **Save Stroke**, assign an action and check for **Active**. Use **Try Saved Stroke** to verify the saved shape without running the action. Cancel keeps the original binding.
 
-Repeat the stroke in the same direction. Size, speed and position can vary. Avoid short or straight lines. Eligible built-in shapes take priority and close ties between recordings do nothing. A modifier or app filter helps distinguish similar strokes.
+Repeat the stroke in the same direction within 3.5 seconds. Size, tilt, speed and turn positions may vary. Simple loops can start at any point. Avoid short or straight lines. Eligible built-in shapes take priority and close ties between recordings do nothing. A modifier or app filter helps distinguish similar strokes.
 
 In **Preferences → Gestures**, add a rule, choose one or two fingers, then select **Draw Circle Clockwise**, **Draw Circle Counterclockwise** or **Draw Polyline**. Pick an action to activate the rule.
 

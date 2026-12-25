@@ -593,8 +593,8 @@ struct RuleEditor: View {
                                     Text(L("Draw 2–5 straight segments with right-angle turns. Lift at the end.",
                                            "连续画 2 至 5 段直线，每次转直角，画完抬手。"))
                                 } else if rule.direction == .recorded {
-                                    Text(L("Repeat the stroke from the same end and in the same direction. Size and speed may vary.",
-                                           "从同一端起笔，按录制方向画一笔。大小和速度可以变化。"))
+                                    Text(L("Draw in the same direction. Loops can start anywhere. Finish within 3.5 seconds.",
+                                           "按录制方向画一笔，闭合图案可以换起点。请在 3.5 秒内完成。"))
                                 } else {
                                     Text(L("Draw a circle about 2–3 cm across. Slight ovals and small gaps are fine.",
                                            "画一个直径约 2 至 3 厘米的圈，稍微椭圆或首尾留有间隙也可以。"))

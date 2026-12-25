@@ -3920,7 +3920,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         return rule
                     }
                     var time = 800.0
-                    func draw(_ path: [StrokeVerification.XY], _ count: Int, stagger: Bool = false,
+                    func draw(_ path: [StrokeVerification.XY], _ count: Int, stagger: Bool = false, interval: Double = 0.016,
                               distort: (Int, inout [GLDTouchPoint]) -> Void = { _, _ in }) {
                         let before = actions.count
                         var last: [GLDTouchPoint] = []
@@ -3935,7 +3935,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             distort(i, &contacts)
                             inject(time, contacts)
                             if i.isMultiple(of: 8) { drainMain() }
-                            time += 0.016
+                            time += interval
                             last = contacts
                         }
                         drainMain()
@@ -3989,6 +3989,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     check(RecordedStroke(samples: StrokeVerification.legs("R")) == nil &&
                           RecordedStroke(samples: mark.map { $0 * 0.2 }) == nil, "Reject lines and tiny strokes")
                     for n in 1...2 {
+                        // The user saves a new recording while other rules are already
+                        // running. Exercise the settings update without restarting the engine.
+                        let neighbors = [chordRule(1, .circleCounterclockwise), chordRule(2, .rotateLeft)]
+                        setupEngine(rules: neighbors)
+                        var draft = GestureRule.newDraft()
+                        draft.fingers = n
+                        draft.direction = .recorded
+                        draft.recordedStroke = RecordedStroke(samples: mark)
+                        Settings.shared.rules = neighbors + [draft]
+                        draw(mark, n)
+                        check(fired.isEmpty, "Recording without an action must not dispatch")
+                        draft.action = .middleClick
+                        draft.isDraft = false
+                        Settings.shared.rules = neighbors + [draft]
+                        let informal = StrokeVerification.freehandMark()
+                        draw(informal, n, stagger: n == 2, interval: 0.078)
+                        draw(informal, n, interval: 0.0035)
+                        draw(Array(informal.reversed()), n)
+                        draw(StrokeVerification.legs("D"), n)
+                        draw(StrokeVerification.legs("DR"), n)
+                        draw(informal, n) { i, p in if i == 8 { p[0].size = 3.2 } }
+                        check(fired == [.recorded, .recorded] && actions.allSatisfy { $0.rule.id == draft.id },
+                              "Live edit, freehand tilt, changed corner, small scale, slow/fast stroke or rejection failed for \(n)F: \(fired)")
+                        draft.recordedStroke = RecordedStroke(samples: StrokeVerification.circle(-1))
+                        Settings.shared.rules = [draft]
+                        draw(StrokeVerification.offsetLoop(-1), n)
+                        draw(StrokeVerification.offsetLoop(1), n)
+                        check(fired == [.recorded, .recorded, .recorded],
+                              "A loop may start elsewhere but must retain its direction")
+                        setupEngine(rules: [draft, chordRule(n, .circleClockwise)])
+                        draw(StrokeVerification.circle(-1), n, interval: 0.071)
+                        check(fired == [.recorded], "A custom time window must not expand a built-in rule")
+
                         var rule = chordRule(n, .recorded)
                         rule.recordedStroke = RecordedStroke(samples: mark)
                         var similar = rule
@@ -4033,7 +4066,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         draw(StrokeVerification.circle(-1), n)
                         check(fired == [.recorded], "Filtered circle cannot mask a custom binding")
                     }
-                    print("[TEST-DISCRETE] Recorded strokes, persistence, ambiguity and circle priority passed.")
+                    print("[TEST-DISCRETE] Live custom rules, freehand variation, loop phase, persistence, ambiguity and priority passed.")
 
                     var filtered = pathRule(1, "DR")
                     filtered.modifierFilter = .optionHeld

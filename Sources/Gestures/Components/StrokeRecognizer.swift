@@ -57,6 +57,9 @@ final class StrokeRecognizer {
     private var initialSeparation = Point.zero
     private(set) var points: [Point] = []
     private var travel: Float = 0
+    private var builtInEligible = true
+    private var customOne = false
+    private var customTwo = false
     private(set) var finished = true
 
     func cancel() {
@@ -67,14 +70,18 @@ final class StrokeRecognizer {
     func ingest(_ frame: ContactFrameSnapshot, rules: [Int: Set<StrokePattern>],
                 scale: Float, blocked: Bool,
                 canCommit: ((DiscreteGestureTrigger) -> Bool)? = nil) -> DiscreteGestureTrigger? {
+        if frame.sessionStartUptime > start {
+            customOne = rules[1]?.contains(where: { $0.direction == .recorded }) == true
+            customTwo = rules[2]?.contains(where: { $0.direction == .recorded }) == true
+        }
         guard let count = track(frame, acceptsOne: rules[1] != nil, acceptsTwo: rules[2] != nil,
-                                scale: scale, blocked: blocked) else { return nil }
+                                scale: scale, blocked: blocked, customOne: customOne, customTwo: customTwo) else { return nil }
         defer { cancel() }
         guard let enabled = rules[count] else { return nil }
         // Only an eligible built-in binding takes priority. A modifier or app
         // filter may leave the same shape available for a recorded rule.
         if enabled.contains(where: { $0.direction != .recorded }),
-           let shape = classify(), enabled.contains(shape) {
+           let shape = builtInPattern, enabled.contains(shape) {
             let trigger = DiscreteGestureTrigger.drawing(fingers: count, pattern: shape)
             if canCommit?(trigger) != false { return trigger }
         }
@@ -89,7 +96,7 @@ final class StrokeRecognizer {
     /// Recording and recognition must use exactly the same contact and lift rules.
     /// Returns the finger count once, at all-up. Points remain available to the caller.
     func track(_ frame: ContactFrameSnapshot, acceptsOne: Bool, acceptsTwo: Bool,
-               scale: Float, blocked: Bool) -> Int? {
+               scale: Float, blocked: Bool, customOne: Bool, customTwo: Bool) -> Int? {
         if frame.sessionStartUptime > start {
             start = frame.sessionStartUptime
             lastTime = -.infinity
@@ -98,6 +105,7 @@ final class StrokeRecognizer {
             firstLift = nil
             remainingID = nil
             finished = false
+            builtInEligible = true
             travel = 0
             points.removeAll(keepingCapacity: true)
         }
@@ -106,19 +114,25 @@ final class StrokeRecognizer {
         // The C bridge marks the landing interval invalid after the first
         // finger lifts. A short 2 → 1 → 0 tail is still a valid end to a stroke.
         let lifting = n == 1 && secondID != nil
+        let custom = (n == 2 || secondID != nil) ? customTwo : customOne
+        let liftWindow = custom ? 0.24 : 0.12
         guard !blocked, frame.timestamp.isFinite, frame.timestamp >= lastTime,
               frame.hostUptime.isFinite, frame.hostUptime >= start,
-              (lifting || (0...2.2).contains(frame.landingInterval)), frame.contacts.count == n,
+              (lifting || (0...(custom ? 3.5 : 2.2)).contains(frame.landingInterval)), frame.contacts.count == n,
               (0...2).contains(n), (secondID != nil || !frame.leadingContactMoved) else { cancel(); return nil }
         lastTime = frame.timestamp
 
         if n == 0 {
             finished = true
             let count = secondID == nil ? 1 : 2
-            guard (count == 1 ? acceptsOne : acceptsTwo), frame.landingInterval >= 0.15,
-                  firstLift.map({ frame.timestamp - $0 <= 0.12 }) ?? true,
-                  travel >= 0.17, points.count >= 6 else { return nil }
-            return count
+            let tail = firstLift.map { frame.timestamp - $0 } ?? 0
+            guard (count == 1 ? acceptsOne : acceptsTwo) else { return nil }
+            // A recorded binding must not relax coexisting built-in gestures.
+            builtInEligible = builtInEligible && (0.15...2.2).contains(frame.landingInterval)
+                && tail <= 0.12 && travel >= 0.17 && travel <= 1.85 && points.count >= 6
+            let customEligible = custom && frame.landingInterval >= 0.09 && tail <= liftWindow
+                && points.count >= 5 && travel >= 0.115
+            return builtInEligible || customEligible ? count : nil
         }
 
         guard frame.contacts.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y)
@@ -131,17 +145,17 @@ final class StrokeRecognizer {
                 // Do not append the remaining fingertip as a false final segment.
                 guard a.id == firstID || a.id == secondID else { cancel(); return nil }
                 if let firstLift {
-                    if a.id != remainingID || frame.timestamp - firstLift > 0.12 { cancel() }
+                    if a.id != remainingID || frame.timestamp - firstLift > liftWindow { cancel() }
                 } else {
                     firstLift = frame.timestamp
                     remainingID = a.id
                 }
                 return nil
             }
-            guard firstID == a.id, acceptsOne || frame.landingInterval <= 0.15 else {
+            guard firstID == a.id, acceptsOne || frame.landingInterval <= (customTwo ? 0.24 : 0.15) else {
                 cancel(); return nil
             }
-            append(position)
+            append(position, custom: custom)
             return nil
         }
 
@@ -152,7 +166,9 @@ final class StrokeRecognizer {
         let partner = firstID == a.id ? b.id : a.id
         let separation = firstID == a.id ? other - position : position - other
         if secondID == nil {
-            guard frame.landingInterval <= 0.15, travel < 0.032, length(separation) > 0.035 else {
+            builtInEligible = frame.landingInterval <= 0.15 && travel < 0.032
+            guard (builtInEligible || (customTwo && frame.landingInterval <= 0.24 && travel < 0.045)),
+                  length(separation) > 0.035 else {
                 cancel(); return nil
             }
             secondID = partner
@@ -161,19 +177,21 @@ final class StrokeRecognizer {
             travel = 0
         }
         // Parallel travel is intentional. Pinches, pivoting and finger swaps are not.
-        guard partner == secondID,
-              length(separation - initialSeparation) <= min(0.068, length(initialSeparation) * 0.46)
+        let drift = length(separation - initialSeparation)
+        let spacing = length(initialSeparation)
+        if drift > min(0.068, spacing * 0.46) { builtInEligible = false }
+        guard partner == secondID, builtInEligible || (customTwo && drift <= min(0.085, spacing * 0.60))
         else { cancel(); return nil }
-        append((position + other) * 0.5)
+        append((position + other) * 0.5, custom: custom)
         return nil
     }
 
-    private func append(_ point: Point) {
+    private func append(_ point: Point, custom: Bool) {
         if let last = points.last {
             let distance = length(point - last)
             guard distance >= 0.007 else { return } // Ignore sensor noise, roughly one mm.
             travel += distance
-            guard distance <= 0.115, travel <= 1.85, points.count < 256 else { cancel(); return }
+            guard distance <= 0.115, travel <= (custom ? 2.6 : 1.85), points.count < 256 else { cancel(); return }
         }
         points.append(point)
     }
@@ -225,7 +243,8 @@ final class StrokeRecognizer {
         return StrokePattern.isValid(code) ? code : nil
     }
 
-    private func classify() -> StrokePattern? {
+    var builtInPattern: StrokePattern? {
+        guard builtInEligible, finished, points.count >= 6 else { return nil }
         if let code = polyline() { return .polyline(code) }
         guard points.count >= 10, travel >= 0.315 else { return nil }
         var low = points[0], high = points[0]

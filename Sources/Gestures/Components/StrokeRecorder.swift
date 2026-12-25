@@ -30,6 +30,8 @@ final class StrokeRecorder: ObservableObject {
     @Published private(set) var template: RecordedStroke?
     @Published private(set) var message = ""
     @Published private(set) var verified = false
+    private(set) var attempted: RecordedStroke?
+    private(set) var builtIn: StrokePattern?
     private var tester = false
     private var fingers = 1
     private(set) var scale: Float = 0.625
@@ -37,8 +39,8 @@ final class StrokeRecorder: ObservableObject {
     private var startAfter: TimeInterval = 0
     private var timeout: Task<Void, Never>?
 
-    func arm(fingers: Int, test: Bool) {
-        guard !sampling, Self.active == nil, !test || template != nil else { return }
+    func arm(fingers: Int, test: Bool, saved: RecordedStroke? = nil) {
+        guard !sampling, Self.active == nil, !test || saved != nil || template != nil else { return }
         guard ControlAccess.read().canStart, EngineBridge.shared.isEnabled else {
             message = L("Check control access and enable gestures in General first.",
                         "请先确认全局控制权限并启用手势。")
@@ -46,7 +48,9 @@ final class StrokeRecorder: ObservableObject {
         }
         self.fingers = fingers
         tester = test
-        if !test { template = nil }
+        template = test ? (saved ?? template) : nil
+        attempted = nil
+        builtIn = nil
         verified = false
         matcher = StrokeRecognizer()
         preview = []
@@ -79,7 +83,7 @@ final class StrokeRecorder: ObservableObject {
         guard sampling, frame.sessionStartUptime >= startAfter else { return }
         guard NSApp.isActive else { cancel(); return }
         let count = matcher.track(frame, acceptsOne: fingers == 1, acceptsTwo: fingers == 2,
-                                  scale: scale, blocked: pressed)
+                                  scale: scale, blocked: pressed, customOne: fingers == 1, customTwo: fingers == 2)
         if frame.rawActiveCount > 0 {
             if matcher.points.count != preview.count {
                 preview = matcher.points.map { $0 - SIMD2<Float>(0.5, scale / 2) }
@@ -87,14 +91,16 @@ final class StrokeRecorder: ObservableObject {
             return
         }
         guard count == fingers, let stroke = RecordedStroke(samples: matcher.points) else {
-            finish(L("Use \(fingers) finger(s). Draw a larger curve or turn within two seconds.",
-                     "请用 \(fingers) 指在两秒内画出明显的弯曲或转折，轨迹可以再大一些。"))
+            finish(L("Use \(fingers) finger(s). Draw a larger curve or turn within 3.5 seconds.",
+                     "请用 \(fingers) 指在 3.5 秒内画出明显的弯曲或转折，轨迹可以再大一些。"))
             return
         }
         if tester, let template {
+            attempted = stroke
+            builtIn = matcher.builtInPattern
             verified = stroke.closest(in: [template]) != nil
-            finish(verified ? L("Matched. No action was sent.", "匹配成功，没有执行动作。")
-                            : L("Try again from the same end and direction.", "未匹配，请从同一端按原方向再试。"))
+            finish(verified ? L("Shape matched. No action was sent.", "形状匹配，试画不会执行动作。")
+                            : L("Try again in the same direction.", "形状未匹配，请按录制方向再试。"))
         } else {
             template = stroke
             finish(L("Captured. Try it once more or save.", "已录好，可以试画或保存。"))
