@@ -509,6 +509,8 @@ struct RuleEditor: View {
 
                         if rule.direction == .polyline {
                             StrokeEditor(code: Binding(get: { rule.polylineCode }, set: { rule.strokeCode = $0 }))
+                        } else if rule.direction == .recorded {
+                            StrokeRecordingButton(rule: $rule).id(rule.id)
                         }
 
                         Picker(L("Modifier", "修饰键"), selection: Binding(
@@ -590,9 +592,12 @@ struct RuleEditor: View {
                                 if rule.direction == .polyline {
                                     Text(L("Draw 2–5 straight segments with right-angle turns. Lift at the end.",
                                            "连续画 2 至 5 段直线，每次转直角，画完抬手。"))
+                                } else if rule.direction == .recorded {
+                                    Text(L("Repeat the stroke from the same end and in the same direction. Size and speed may vary.",
+                                           "从同一端起笔，按录制方向画一笔。大小和速度可以变化。"))
                                 } else {
-                                    Text(L("Trace one full circle from any point, then lift. Aim for a diameter of at least 2–3 cm.",
-                                           "从任意位置起笔，画完一整圈再抬手。建议直径至少 2 至 3 厘米。"))
+                                    Text(L("Draw a circle about 2–3 cm across. Slight ovals and small gaps are fine.",
+                                           "画一个直径约 2 至 3 厘米的圈，稍微椭圆或首尾留有间隙也可以。"))
                                 }
                                 Text(rule.fingers == 2
                                     ? L("Move both fingers together without twisting. Scrolling stays on. Use a modifier to avoid accidental triggers.",
@@ -1157,6 +1162,7 @@ extension GestureDirection {
         case .circleClockwise: return "arrow.clockwise.circle"
         case .circleCounterclockwise: return "arrow.counterclockwise.circle"
         case .polyline: return "point.topleft.down.to.point.bottomright.curvepath"
+        case .recorded: return "scribble"
         case .rotateLeft: return "rotate.left"
         case .rotateRight: return "rotate.right"
         case .pinch: return "arrow.down.right.and.arrow.up.left"

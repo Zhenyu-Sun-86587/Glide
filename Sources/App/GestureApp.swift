@@ -129,7 +129,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let newPreviews: [(GestureDirection, Int)] = [
             (.tapHold, 2), (.tap, 3), (.doubleTap, 4), (.tipTapLeft, 2), (.tipTapRight, 3),
             (.rotateLeft, 2), (.rotateRight, 3), (.pinch, 4), (.spread, 5),
-            (.circleClockwise, 1), (.circleCounterclockwise, 2), (.polyline, 1), (.polyline, 2)
+            (.circleClockwise, 1), (.circleCounterclockwise, 2), (.polyline, 1), (.polyline, 2),
+            (.recorded, 1), (.recorded, 2)
         ]
         for (direction, fingers) in newPreviews {
             samples.append(("\(direction.rawValue)-\(fingers).png", direction, fingers, .any, .any, .normal, false, .middleClick))
@@ -157,6 +158,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     direction: sample.dir, fingerCount: sample.fingers, zone: sample.zone,
                     modifierFilter: sample.mod, speed: sample.spd, continuous: sample.cont, action: sample.act
                 )
+                if sample.dir == .recorded {
+                    view.recordedStroke = RecordedStroke(samples: StrokeVerification.checkmark())
+                }
                 var firstFrame: Data?
                 for (index, progress) in [0.12, 0.42].enumerated() {
                     view.fixedProgress = progress
@@ -3976,6 +3980,61 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         check(!cfg.toRules()[2].isActive, "An invalid path cannot activate a different action")
                     }
 
+                    let mark = StrokeVerification.checkmark()
+                    let mirrored = mark.map { StrokeVerification.XY(-$0.x, $0.y) }
+                    let variant = mark.map { StrokeVerification.XY($0.x, $0.y * 0.96) }
+                    let shifted = mark.enumerated().map { index, point in
+                        point * Float(0.80) + StrokeVerification.XY(0.11, 0.04 + 0.002 * sin(Float(index)))
+                    }
+                    check(RecordedStroke(samples: StrokeVerification.legs("R")) == nil &&
+                          RecordedStroke(samples: mark.map { $0 * 0.2 }) == nil, "Reject lines and tiny strokes")
+                    for n in 1...2 {
+                        var rule = chordRule(n, .recorded)
+                        rule.recordedStroke = RecordedStroke(samples: mark)
+                        var similar = rule
+                        similar.recordedStroke = RecordedStroke(samples: variant)
+                        similar.modifierFilter = .optionHeld
+                        var cfg = GlideConfig()
+                        cfg.gestures = GlideConfig.gestures(from: [rule])
+                        let yaml = GlideConfigSerializer.serialize(cfg)
+                        let restored = GlideConfigParser.parse(yaml: yaml)?.toRules().first
+                        let json = (try? JSONEncoder().encode(rule)).flatMap { try? JSONDecoder().decode(GestureRule.self, from: $0) }
+                        check(rule.isActive && restored?.recordedStroke == rule.recordedStroke &&
+                              json?.recordedStroke == rule.recordedStroke, "Custom stroke round trip")
+                        cfg.gestures[0].template = "v1_bad"
+                        check(!cfg.toRules()[0].isActive, "Malformed recording must stay inactive")
+                        setupEngine(rules: [rule, similar])
+                        engine.testModifiersOverride = CapturedModifiers([])
+                        draw(mark, n, stagger: n == 2)
+                        draw(shifted, n)
+                        draw(Array(mark.reversed()), n)
+                        draw(mirrored, n)
+                        draw(StrokeVerification.legs("R"), n)
+                        check(fired == [.recorded, .recorded], "Custom stroke direction, scale or modifiers failed for \(n) fingers: \(fired)")
+                        similar.modifierFilter = rule.modifierFilter
+                        setupEngine(rules: [rule, similar])
+                        draw(mark, n)
+                        check(fired.isEmpty, "Near-identical recordings must abstain")
+                        rule.recordedStroke = RecordedStroke(samples: StrokeVerification.circle(-1))
+                        setupEngine(rules: [rule, chordRule(n, .circleClockwise)])
+                        draw(StrokeVerification.circle(-1), n) { i, contacts in
+                            if n == 2 {
+                                for j in contacts.indices {
+                                    let offset: Float = contacts[j].identifier == 111 ? 0.045 : -0.045
+                                    contacts[j].y += offset * sin(Float(i) * .pi / 42)
+                                }
+                            }
+                        }
+                        check(fired == [.circleClockwise], "Built-in circle wins with mild separation drift")
+                        var scopedCircle = chordRule(n, .circleClockwise)
+                        scopedCircle.modifierFilter = .optionHeld
+                        setupEngine(rules: [rule, scopedCircle])
+                        engine.testModifiersOverride = CapturedModifiers([])
+                        draw(StrokeVerification.circle(-1), n)
+                        check(fired == [.recorded], "Filtered circle cannot mask a custom binding")
+                    }
+                    print("[TEST-DISCRETE] Recorded strokes, persistence, ambiguity and circle priority passed.")
+
                     var filtered = pathRule(1, "DR")
                     filtered.modifierFilter = .optionHeld
                     setupEngine(rules: [filtered, chordRule(2, .circleClockwise), chordRule(2, .pinch),
@@ -6330,6 +6389,10 @@ final class EngineBridge: ObservableObject {
         let current = ControlAccess.read()
         let engine = GestureEngine.shared
         let enabled = isEnabled && !suspendedForSleep
+        if let recorder = StrokeRecorder.active {
+            if !enabled || !current.canStart { recorder.cancel() }
+            return
+        }
         switch current.transition(enabled: enabled, running: engine.isRunning) {
         case .wait: break
         case .stop: engine.stop(cancelActions: !current.canStart)

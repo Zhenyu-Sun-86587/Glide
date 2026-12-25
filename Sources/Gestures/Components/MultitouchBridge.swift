@@ -17,14 +17,17 @@ final class MultitouchBridge {
 
     private(set) var isRunning = false
 
+    private var recording = false
+
     // MARK: Start
 
-    func start(callback: @escaping GLDTFrameCallback) {
+    func start(callback: @escaping GLDTFrameCallback, recording: Bool = false) {
         guard !isRunning else { return }
         // An opaque value copied by the C callback before it releases its lock.
         // An in-flight callback keeps its original generation across a restart.
         let context = UnsafeMutableRawPointer(bitPattern: UInt(TouchTracker.currentBridgeGeneration()))
         if GLDTStart(callback, context) {
+            self.recording = recording
             isRunning = true
             updateMinimumContactCount()
             AppLogger.debug("[MT] Started C-Bridge")
@@ -39,6 +42,7 @@ final class MultitouchBridge {
         guard isRunning else { return }
         GLDTStop()
         isRunning = false
+        recording = false
         AppLogger.diagnostic("[MT] Stopped C-Bridge")
     }
 
@@ -62,6 +66,7 @@ final class MultitouchBridge {
     /// Coordinates TrackPoint, Edge Controls, surface-feel, and active low-finger
     /// discrete gesture rule requirements so none overrides the other.
     func updateClickFeedback() {
+        if recording { GLDTSetClickFeedbackMask(0); return }
         var mask: UInt32 = 0
         if Settings.shared.hapticFeedbackEnabled {
             for rule in Settings.shared.rules where rule.isActive && !rule.isKeyboardBinding &&
@@ -74,6 +79,10 @@ final class MultitouchBridge {
 
     func updateMinimumContactCount() {
         updateClickFeedback()
+        if recording {
+            GLDTSetMinimumContactCount(1, true, 0, 0, false)
+            return
+        }
         let trackPointActive = Settings.shared.trackPoint.enabled
         let edgeControlsActive = Settings.shared.edgeControls.enabled && (
             Settings.shared.edgeControls.topEdge != .none ||

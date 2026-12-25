@@ -901,10 +901,16 @@ final class GestureEngine {
                 case .drawing(let fingers, let pattern):
                     guard self.isAXTrustedOrTest() else { return false }
                     if case .switchingApps = self.phase { return false }
-                    precommittedRule = GestureRuleResolver.matchingRules(
+                    let eligible = GestureRuleResolver.matchingRules(
                         fingers: fingers, direction: pattern.direction, modifiers: self.captureModifiers(),
                         bundleIDOverride: self.testBundleIDOverride
-                    ).last { StrokePattern($0) == pattern }
+                    )
+                    if case .recorded(let trace) = pattern {
+                        guard let match = trace.closest(in: eligible.compactMap(\.recordedStroke)) else { return false }
+                        precommittedRule = eligible.last { $0.recordedStroke == match }
+                    } else {
+                        precommittedRule = eligible.last { StrokePattern($0) == pattern }
+                    }
                     return precommittedRule != nil
                 case .chord(let fingers, let direction):
                     guard self.isAXTrustedOrTest() else { return false }

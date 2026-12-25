@@ -11,6 +11,13 @@ enum StrokeVerification {
             return XY(r * cos(angle), 0.85 * r * sin(angle))
         }
     }
+    static func checkmark() -> [XY] {
+        let corner = XY(-0.06, -0.09)
+        var path = (0...12).map { i in XY(-0.14, 0.02) + XY(0.08, -0.11) * (Float(i) / 12) }
+        for i in 1...22 { path.append(corner + XY(0.20, 0.19) * (Float(i) / 22)) }
+        return path
+    }
+
     static func legs(_ code: String) -> [XY] {
         var result: [XY] = [.zero]
         for letter in code {
@@ -75,9 +82,10 @@ enum StrokeVerification {
         // A real finger may lift a little before or after its starting point.
         for sign: Float in [-1, 1] {
             let expected: StrokePattern = sign < 0 ? .clockwise : .counterclockwise
-            for turns: Float in [0.94, 1, 1.06] {
+            for turns: Float in [0.86, 0.9, 0.94, 1, 1.06, 1.1, 1.14] {
                 let rec = DiscreteGestureRecognizer(capabilities: .init(drawings: [1: [expected]]))
-                for (i, p) in circle(sign, turns: turns).enumerated() {
+                let path = circle(sign, radius: 0.079, turns: turns).map { XY($0.x, $0.y * 0.72) }
+                for (i, p) in path.enumerated() {
                     let sample = frame(t: 1 + Double(i) * 0.016, start: 1,
                                        contacts: [(1, 0.5 + p.x, 0.5 + p.y / 0.625, 1)])
                     _ = rec.ingest(frame: sample)

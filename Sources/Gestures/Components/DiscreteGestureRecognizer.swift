@@ -522,8 +522,8 @@ final class DiscreteGestureRecognizer {
         if !capabilities.drawings.isEmpty,
            let candidate = stroke.ingest(frame, rules: capabilities.drawings, scale: configuration.verticalScale,
                                          blocked: blocked || zoomRetouch || edgeReserved || result.trigger != nil ||
-                                             lastConsumedStart == frame.sessionStartUptime),
-           canCommitTrigger?(candidate) != false {
+                                             lastConsumedStart == frame.sessionStartUptime,
+                                         canCommit: canCommitTrigger) {
             chord.cancel()
             consumeSession()
             result.cancelHold = true

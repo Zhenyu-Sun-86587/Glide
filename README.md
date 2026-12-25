@@ -21,7 +21,7 @@
 这是基于 [Vatsal057/Glide](https://github.com/Vatsal057/Glide) 的独立分支。2.6.0 合入上游 2.5.0 的新功能，保留原有的中英文界面、自定义触发区和窗口操作。旧版用户请从本仓库下载一次，之后应用内检查更新会指向这里。
 
 - 2.7.2 起需要 macOS 27.3 或更高版本。在「偏好设置 → 通用」查看[控制范围与监听状态](docs/10-permissions.md)，按需选择指定 App 或请求全局控制。
-- 2.7.0 新增[单指与双指画圈、折线手势](docs/13-drawing-gestures.md)。在「偏好设置 → 手势」中自行绑定，抬手触发。
+- 2.8.0 支持[单指与双指自定义轨迹、画圈和折线](docs/13-drawing-gestures.md)。在「偏好设置 → 手势 → 自定义轨迹」中录制、试画并绑定动作，抬手触发。
 - 单指角落轻点、按下、重按和长按支持独立调整触发区宽度和高度。保留双指长按与重按、多指轻点、双击、TipTap、旋转、捏合与张开，以及鼠标中键和原生窗口缩放。
 - 每条边可以分成两段。默认边宽仍为 12 mm，沿用原有角落避让和触发距离。手指从中间划入边缘不会启动滑条。
 - 三至五指分别调整点击和重按阈值。按住超过长按时间会取消待触发的普通点击。触感可以按动作、手势和单条规则设置。
@@ -76,7 +76,7 @@ Everything is customizable. Press `⌘,` with the app focused or click the menu 
 
 ### Direct Download (Recommended)
 
-1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.7.2.dmg.sha256` there for version 2.7.2.
+1. Download the DMG and matching SHA-256 file from [this fork’s releases](https://github.com/Zhenyu-Sun-86587/Glide/releases/latest). Both files should be in the same folder. Run `shasum -a 256 -c Glide-v2.8.0.dmg.sha256` there for version 2.8.0.
 2. Quit Glide and drag the app from the disk image to Applications. The release uses an ad-hoc signature and has no Apple notarization.
 3. Review [System & App Protection Override](docs/10-permissions.md) in Glide → Preferences → General. Screen recording is optional for window thumbnails.
 4. Open Preferences from the hand icon. The first save of an older configuration preserves the original as `~/Library/Application Support/Glide/config.before-2.6.yaml`.

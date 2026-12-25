@@ -95,6 +95,7 @@ extension GestureDirection {
         case .circleClockwise: return L("Draw Circle Clockwise", "顺时针画圈")
         case .circleCounterclockwise: return L("Draw Circle Counterclockwise", "逆时针画圈")
         case .polyline: return L("Draw Polyline", "画折线")
+        case .recorded: return L("Custom Stroke", "自定义轨迹")
         case .rotateRight: return L("Rotate Right", "顺时针旋转")
         case .pinch:          return L("Pinch", "捏合")
         case .spread:         return L("Spread", "张开")

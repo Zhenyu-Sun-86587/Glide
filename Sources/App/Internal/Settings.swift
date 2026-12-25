@@ -19,6 +19,7 @@ enum GestureDirection: String, Codable, CaseIterable {
     case circleClockwise = "Draw Circle Clockwise"
     case circleCounterclockwise = "Draw Circle Counterclockwise"
     case polyline = "Draw Polyline"
+    case recorded = "Custom Stroke"
     case swipeLeftRight  = "Left / Right"
     case swipeUpDown     = "Up / Down"
     case swipeLeft       = "Swipe Left"
@@ -27,7 +28,7 @@ enum GestureDirection: String, Codable, CaseIterable {
     case swipeDown       = "Swipe Down"
 
     var isDrawing: Bool {
-        self == .circleClockwise || self == .circleCounterclockwise || self == .polyline
+        self == .circleClockwise || self == .circleCounterclockwise || self == .polyline || self == .recorded
     }
 
     /// Discrete gestures have no speed tier, reciprocal or continuous mode.
@@ -43,7 +44,7 @@ enum GestureDirection: String, Codable, CaseIterable {
     /// Legal finger counts for this gesture type.
     var supportedFingers: [Int] {
         switch self {
-        case .circleClockwise, .circleCounterclockwise, .polyline:
+        case .circleClockwise, .circleCounterclockwise, .polyline, .recorded:
             return [1, 2]
         case .tap:
             return [1, 3, 4, 5]
@@ -392,6 +393,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
     var direction: GestureDirection = .click
     /// Ordered cardinal segments in trackpad coordinates, e.g. DR or LUR.
     var strokeCode: String?
+    var recordedStroke: RecordedStroke?
     var polylineCode: String { strokeCode ?? "DR" }
     /// Force Click may use any zone. Single-finger Tap and Hold require a corner.
     var zone:      TrackpadZone     = .any
@@ -469,6 +471,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         if !isEnabled || isDraft { return false }
         if isKeyboardBinding && !triggerIsRegisterable { return false }
         if !isKeyboardBinding {
+            if direction == .recorded && recordedStroke == nil { return false }
             if direction == .polyline && !StrokePattern.isValid(polylineCode) { return false }
             guard direction.supportedFingers.contains(fingers),
                   direction.availableZones(forFingers: fingers).contains(zone) else { return false }
@@ -520,7 +523,7 @@ struct GestureRule: Codable, Identifiable, Equatable {
         GestureMatchSignature(
             fingers: fingers,
             direction: direction,
-            strokeCode: direction == .polyline ? polylineCode : nil,
+            strokeCode: direction == .polyline ? polylineCode : (direction == .recorded ? recordedStroke?.code : nil),
             zone: direction.supportsZone(forFingers: fingers) ? zone : .any,
             speed: (speed == .any || !direction.hasSpeed) ? .normal : speed,
             appFilter: appFilter,
@@ -606,6 +609,8 @@ struct GestureRule: Codable, Identifiable, Equatable {
         name      = try? c.decodeIfPresent(String.self,         forKey: .name)
         fingers   = (try? c.decode(Int.self,                    forKey: .fingers))   ?? 3
         direction = (try? c.decode(GestureDirection.self,       forKey: .direction)) ?? .click
+        strokeCode = try? c.decodeIfPresent(String.self, forKey: .strokeCode)
+        recordedStroke = try? c.decodeIfPresent(RecordedStroke.self, forKey: .recordedStroke)
         zone      = (try? c.decodeIfPresent(TrackpadZone.self,  forKey: .zone))      ?? .any
         speed     = (try? c.decodeIfPresent(GestureSpeed.self,  forKey: .speed))     ?? .normal
         action    = (try? c.decode(GestureAction.self,          forKey: .action))    ?? .doNothing

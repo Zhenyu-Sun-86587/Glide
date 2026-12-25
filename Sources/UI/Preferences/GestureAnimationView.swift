@@ -22,6 +22,7 @@ import SwiftUI
 struct GestureAnimationView: View {
     var direction: GestureDirection
     var strokeCode = "DR"
+    var recordedStroke: RecordedStroke?
     var fingerCount: Int
     var zone: TrackpadZone
     var modifierFilter: ModifierFilter
@@ -49,6 +50,7 @@ struct GestureAnimationView: View {
     ) {
         self.direction = rule.direction
         self.strokeCode = rule.polylineCode
+        self.recordedStroke = rule.recordedStroke
         self.fingerCount = rule.fingers
         self.zone = rule.zone
         self.modifierFilter = rule.modifierFilter
@@ -390,7 +392,7 @@ struct GestureAnimationView: View {
         let verticalSpan: CGFloat = isZoned ? 10.0 : 22.0
 
         switch direction {
-        case .circleClockwise, .circleCounterclockwise, .polyline:
+        case .circleClockwise, .circleCounterclockwise, .polyline, .recorded:
             break // strokePreview owns both the trail and the moving cluster.
         case .tipTapLeft, .tipTapRight:
             state.tipOpacity = max(0, sin(progress * 4 * .pi))
@@ -812,6 +814,11 @@ struct GestureAnimationView: View {
 
     private var strokePath: Path {
         var path = Path()
+        if direction == .recorded {
+            guard let points = recordedStroke?.points else { return path }
+            path.addLines(points.map { CGPoint(x: CGFloat($0.x) * 80, y: -CGFloat($0.y) * 80) })
+            return path
+        }
         if direction != .polyline {
             let sign: Double = direction == .circleClockwise ? 1 : -1
             path.move(to: CGPoint(x: 0, y: -39))
@@ -854,7 +861,7 @@ struct GestureAnimationView: View {
             }
             Circle().fill(Color.accentColor).frame(width: 7, height: 7).offset(x: start.x, y: start.y)
             if progress == nil {
-                let mark: CGFloat = direction == .polyline ? 0.96 : 0.25
+                let mark: CGFloat = direction == .polyline || direction == .recorded ? 0.96 : 0.25
                 let previous = path.trimmedPath(from: 0, to: mark - 0.03).currentPoint ?? .zero
                 let end = path.trimmedPath(from: 0, to: mark).currentPoint ?? .zero
                 Image(systemName: "arrow.right").font(.body.bold()).foregroundStyle(Color.accentColor)

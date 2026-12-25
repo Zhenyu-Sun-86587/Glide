@@ -51,6 +51,7 @@ enum Haptic {
         case .circleClockwise: kind = "circle_cw"
         case .circleCounterclockwise: kind = "circle_ccw"
         case .polyline: kind = "polyline"
+        case .recorded: kind = "recorded"
         case .rotateLeft:     kind = "rotate_left"
         case .rotateRight:    kind = "rotate_right"
         case .click:          kind = "click"

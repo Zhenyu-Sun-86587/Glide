@@ -127,6 +127,7 @@ struct GlideConfig {
         var name: String? = nil     // user-given label
         var type: String            // Stable gesture identifier, e.g. "swipe" or "polyline"
         var direction: String?      // Swipe direction or ordered polyline segments
+        var template: String? = nil
         var fingers: Int
         var speed: String?          // "slow" | "normal" | "fast" — nil for click
         var action: String
@@ -344,6 +345,7 @@ extension GlideConfig {
             case .circleClockwise: typeStr = "circle_cw"
             case .circleCounterclockwise: typeStr = "circle_ccw"
             case .polyline: typeStr = "polyline"
+            case .recorded: typeStr = "recorded"
             case .rotateLeft: typeStr = "rotate_left"
             case .rotateRight: typeStr = "rotate_right"
             case .spread:               typeStr = "spread"
@@ -356,6 +358,7 @@ extension GlideConfig {
                 name:        rule.name,
                 type:        typeStr,
                 direction:   direction,
+                template:    rule.direction == .recorded ? rule.recordedStroke?.code : nil,
                 fingers:     rule.fingers,
                 speed:       rule.direction.hasSpeed ? rule.speed.rawValue.lowercased() : nil,
                 action:      rule.action.rawValue,
@@ -549,6 +552,8 @@ extension GlideConfig {
                 direction = .circleClockwise
             } else if g.type == "circle_ccw" {
                 direction = .circleCounterclockwise
+            } else if g.type == "recorded" {
+                direction = .recorded
             } else if g.type == "polyline" {
                 direction = .polyline
             } else if g.type == "rotate_left" {
@@ -608,6 +613,10 @@ extension GlideConfig {
                 triggerShortcut:   KeyboardShortcut(yamlKeyCode: g.triggerShortcutKeyCode,
                                                     modifiers: g.triggerShortcutModifiers)
             )
+            if direction == .recorded {
+                rule.recordedStroke = g.template.flatMap(RecordedStroke.init(code:))
+                if rule.recordedStroke == nil { rule.isEnabled = false }
+            }
             if direction == .polyline {
                 let code = g.direction?.uppercased() ?? ""
                 if StrokePattern.isValid(code) { rule.strokeCode = code }
@@ -643,7 +652,7 @@ extension GlideConfig {
         case .forceClick: return "none"
         case .tapHold:    return "none"
         case .pinch:      return "none"
-        case .circleClockwise, .circleCounterclockwise, .polyline: return "none"
+        case .circleClockwise, .circleCounterclockwise, .polyline, .recorded: return "none"
         case .spread, .doubleTap, .tipTapLeft, .tipTapRight, .rotateLeft, .rotateRight: return "none"
         }
     }
@@ -851,6 +860,7 @@ enum GlideConfigSerializer {
         lines.append("    - type: \(g.type)")
         if let n = g.name, !n.isEmpty { lines.append("      name: \"\(escape(n))\"") }
         if let d = g.direction { lines.append("      direction: \(d)") }
+        if let code = g.template { lines.append("      template: \(code)") }
         lines.append("      fingers: \(g.fingers)")
         if let s = g.speed { lines.append("      speed: \(s)") }
         lines.append("      enabled: \(g.enabled ? "true" : "false")")
@@ -1401,6 +1411,7 @@ enum GlideConfigParser {
             case "type":       g.type      = stringVal(val) ?? g.type
             case "name":       g.name      = stringVal(val)
             case "direction":  g.direction = stringVal(val)
+            case "template":   g.template = stringVal(val)
             case "fingers":    g.fingers   = intVal(val) ?? g.fingers
             case "speed":      g.speed     = val
             case "action":     g.action    = mapActionSynonym(stringVal(val) ?? g.action)

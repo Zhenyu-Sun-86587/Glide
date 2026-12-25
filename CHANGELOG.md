@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.0 · macOS 27.3+
+
+- Record one- or two-finger strokes in Preferences → Gestures. Preview the trace and test it without firing an action. Saved rules store only the normalized shape in the local configuration.
+- Match at lift, respecting direction, modifier, app and window filters. Eligible circles and polylines have priority. Ambiguous recordings are ignored.
+- Accept smaller circles, slight ovals, near-complete loops and some variation in finger spacing. Keep rejection of swipes, pinches, twists and double loops in the built-in circle recognizer.
+- Preserve polyline directions when decoding Codable rules.
+
 ## 2.7.2 · macOS 27.3+
 
 - Adopted macOS 27.3 target-specific access checks. Glide distinguishes selected apps from global control and requests access only after a user action.

@@ -3,13 +3,16 @@ import simd
 
 /// The same pattern identifies the editor selection, rule and recognized stroke.
 enum StrokePattern: Hashable {
-    case clockwise, counterclockwise, polyline(String)
+    case clockwise, counterclockwise, polyline(String), recorded(RecordedStroke)
 
     init?(_ rule: GestureRule) {
         switch rule.direction {
         case .circleClockwise: self = .clockwise
         case .circleCounterclockwise: self = .counterclockwise
         case .polyline: self = .polyline(rule.polylineCode)
+        case .recorded:
+            guard let template = rule.recordedStroke else { return nil }
+            self = .recorded(template)
         default: return nil
         }
     }
@@ -19,6 +22,7 @@ enum StrokePattern: Hashable {
         case .clockwise: return .circleClockwise
         case .counterclockwise: return .circleCounterclockwise
         case .polyline: return .polyline
+        case .recorded: return .recorded
         }
     }
 
@@ -43,7 +47,7 @@ enum StrokePattern: Hashable {
 /// A passive recognizer. Coordinates are in pad widths, positive Y upward.
 /// Only classify on all-up so a prefix cannot steal a longer binding.
 final class StrokeRecognizer {
-    private typealias Point = SIMD2<Float>
+    typealias Point = SIMD2<Float>
     private var start = -TimeInterval.infinity
     private var lastTime = -TimeInterval.infinity
     private var firstLift: TimeInterval?
@@ -51,7 +55,7 @@ final class StrokeRecognizer {
     private var firstID: Int32?
     private var secondID: Int32?
     private var initialSeparation = Point.zero
-    private var points: [Point] = []
+    private(set) var points: [Point] = []
     private var travel: Float = 0
     private(set) var finished = true
 
@@ -61,7 +65,31 @@ final class StrokeRecognizer {
     }
 
     func ingest(_ frame: ContactFrameSnapshot, rules: [Int: Set<StrokePattern>],
-                scale: Float, blocked: Bool) -> DiscreteGestureTrigger? {
+                scale: Float, blocked: Bool,
+                canCommit: ((DiscreteGestureTrigger) -> Bool)? = nil) -> DiscreteGestureTrigger? {
+        guard let count = track(frame, acceptsOne: rules[1] != nil, acceptsTwo: rules[2] != nil,
+                                scale: scale, blocked: blocked) else { return nil }
+        defer { cancel() }
+        guard let enabled = rules[count] else { return nil }
+        // Only an eligible built-in binding takes priority. A modifier or app
+        // filter may leave the same shape available for a recorded rule.
+        if enabled.contains(where: { $0.direction != .recorded }),
+           let shape = classify(), enabled.contains(shape) {
+            let trigger = DiscreteGestureTrigger.drawing(fingers: count, pattern: shape)
+            if canCommit?(trigger) != false { return trigger }
+        }
+        // Pass the observed trace to the rule resolver so a filtered-out
+        // template cannot hide a valid match in another app.
+        guard enabled.contains(where: { $0.direction == .recorded }),
+              let trace = RecordedStroke(samples: points) else { return nil }
+        let trigger = DiscreteGestureTrigger.drawing(fingers: count, pattern: .recorded(trace))
+        return canCommit?(trigger) == false ? nil : trigger
+    }
+
+    /// Recording and recognition must use exactly the same contact and lift rules.
+    /// Returns the finger count once, at all-up. Points remain available to the caller.
+    func track(_ frame: ContactFrameSnapshot, acceptsOne: Bool, acceptsTwo: Bool,
+               scale: Float, blocked: Bool) -> Int? {
         if frame.sessionStartUptime > start {
             start = frame.sessionStartUptime
             lastTime = -.infinity
@@ -85,13 +113,12 @@ final class StrokeRecognizer {
         lastTime = frame.timestamp
 
         if n == 0 {
-            defer { cancel() }
+            finished = true
             let count = secondID == nil ? 1 : 2
-            guard let enabled = rules[count], frame.landingInterval >= 0.15,
+            guard (count == 1 ? acceptsOne : acceptsTwo), frame.landingInterval >= 0.15,
                   firstLift.map({ frame.timestamp - $0 <= 0.12 }) ?? true,
-                  travel >= 0.17, points.count >= 6,
-                  let shape = classify(), enabled.contains(shape) else { return nil }
-            return .drawing(fingers: count, pattern: shape)
+                  travel >= 0.17, points.count >= 6 else { return nil }
+            return count
         }
 
         guard frame.contacts.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y)
@@ -111,7 +138,7 @@ final class StrokeRecognizer {
                 }
                 return nil
             }
-            guard firstID == a.id, rules[1] != nil || frame.landingInterval <= 0.15 else {
+            guard firstID == a.id, acceptsOne || frame.landingInterval <= 0.15 else {
                 cancel(); return nil
             }
             append(position)
@@ -120,7 +147,7 @@ final class StrokeRecognizer {
 
         let b = frame.contacts[1]
         let other = Point(b.x, b.y * scale)
-        guard rules[2] != nil, firstLift == nil, a.id != b.id,
+        guard acceptsTwo, firstLift == nil, a.id != b.id,
               firstID == a.id || firstID == b.id else { cancel(); return nil }
         let partner = firstID == a.id ? b.id : a.id
         let separation = firstID == a.id ? other - position : position - other
@@ -135,7 +162,7 @@ final class StrokeRecognizer {
         }
         // Parallel travel is intentional. Pinches, pivoting and finger swaps are not.
         guard partner == secondID,
-              length(separation - initialSeparation) <= min(0.065, length(initialSeparation) * 0.38)
+              length(separation - initialSeparation) <= min(0.068, length(initialSeparation) * 0.46)
         else { cancel(); return nil }
         append((position + other) * 0.5)
         return nil
@@ -200,7 +227,7 @@ final class StrokeRecognizer {
 
     private func classify() -> StrokePattern? {
         if let code = polyline() { return .polyline(code) }
-        guard points.count >= 12, travel >= 0.43 else { return nil }
+        guard points.count >= 10, travel >= 0.315 else { return nil }
         var low = points[0], high = points[0]
         for point in points {
             low = simd_min(low, point)
@@ -209,8 +236,8 @@ final class StrokeRecognizer {
         let size = high - low
         let diameter = max(size.x, size.y)
         let gap = length(points[0] - points[points.count - 1])
-        guard diameter >= 0.15, min(size.x, size.y) >= diameter * 0.65,
-              gap <= diameter * 0.32 else { return nil }
+        guard diameter >= 0.125, min(size.x, size.y) >= diameter * 0.55,
+              gap <= diameter * 0.48 else { return nil }
 
         // Normalize a slightly elliptical loop. Signed turn distinguishes direction;
         // absolute turn rejects reversals, and circularity rejects angular scribbles.
@@ -221,7 +248,7 @@ final class StrokeRecognizer {
         // double-count the overshoot when a finger travels just past the start.
         for point in points.dropFirst() {
             let current = (point - center) / size
-            guard (0.32...0.68).contains(length(current)) else { return nil }
+            guard (0.27...0.69).contains(length(current)) else { return nil }
             let cross = previous.x * current.y - previous.y * current.x
             let turn = atan2(cross, dot(previous, current))
             winding += turn
@@ -230,8 +257,8 @@ final class StrokeRecognizer {
             perimeter += length(current - previous)
             previous = current
         }
-        guard (5.55...7.02).contains(abs(winding)), rotation - abs(winding) < 0.65,
-              abs(winding * twiceArea) > 0.82 * perimeter * perimeter else { return nil }
+        guard (5.23...7.36).contains(abs(winding)), rotation - abs(winding) < 0.85,
+              abs(winding * twiceArea) > 0.80 * perimeter * perimeter else { return nil }
         return winding < 0 ? .clockwise : .counterclockwise
     }
 }
